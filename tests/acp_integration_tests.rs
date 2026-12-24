@@ -416,3 +416,63 @@ fn cdp_unreachable_returns_non_401_transport_error_code() {
     let status = child.wait().unwrap();
     assert!(status.success());
 }
+
+
+#[test]
+fn session_load_replays_history_with_google_wrapped_links_unwrapped() {
+    let dir = TempDir::new().unwrap();
+    let store = gemini_web_acp::session::SessionStore::new(dir.path()).unwrap();
+    let mut rec = store
+        .create_with_mode(
+            dir.path().to_string_lossy().to_string(),
+            gemini_web_acp::config::ModelChoice::Neon,
+            gemini_web_acp::config::SessionMode::Task,
+        )
+        .unwrap();
+    rec.history.push(gemini_web_acp::session::TurnRecord {
+        user: "List Orca items".to_string(),
+        thoughts: vec![],
+        timestamp_secs: 0,
+        assistant: "See [Item 15](https://www.google.com/search?q=item:15), [Item 16](https://www.google.com/search?q=item%3A16), and [Rust](https://www.google.com/search?q=rust+tokio).".to_string(),
+    });
+    store.save(&rec).unwrap();
+
+    let mut client = RpcClient::spawn(dir.path(), &[], 1);
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": 1 }
+    }));
+    let (_, init_resp) = client.read_until_id(1);
+    assert!(init_resp.get("result").is_some());
+
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/load",
+        "params": { "sessionId": rec.session_id }
+    }));
+    let (notifs, load_resp) = client.read_until_id(2);
+    assert!(load_resp.get("result").is_some());
+
+    let replayed_agent_text: String = notifs
+        .iter()
+        .filter(|n| {
+            n.pointer("/params/update/sessionUpdate")
+                .and_then(|v| v.as_str())
+                == Some("agent_message_chunk")
+        })
+        .filter_map(|n| {
+            n.pointer("/params/update/content/text")
+                .and_then(|v| v.as_str())
+        })
+        .collect();
+
+    assert_eq!(
+        replayed_agent_text,
+        "See [Item 15](item:15), [Item 16](item:16), and [Rust](https://www.google.com/search?q=rust+tokio)."
+    );
+
+    client.shutdown();
+}

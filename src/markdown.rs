@@ -243,17 +243,20 @@ fn render_element(el: &Element, ctx: &mut RenderCtx) {
             write_fenced_code_block(&lang, &code, ctx);
         }
         "a" => {
-            let href = el
+            let raw_href = el
                 .attrs
                 .get("href")
                 .map(|s| decode_entities(s))
                 .unwrap_or_default();
+            let href = unwrap_google_wrapped_url(&raw_href);
             let label = render_inline_fragment(&el.children);
             let label_trimmed = label.trim();
             if href.is_empty() {
                 ctx.out.push_str(label_trimmed);
             } else if label_trimmed.is_empty() {
                 ctx.out.push_str(&format!("<{}>", href));
+            } else if href != raw_href && label_trimmed == raw_href.trim() {
+                ctx.out.push_str(&format!("[{}]({})", href, href));
             } else {
                 ctx.out.push_str(&format!("[{}]({})", label_trimmed, href));
             }
@@ -1258,4 +1261,350 @@ fn parse_open_tag(
     }
 
     None
+}
+
+// --- Google Search / Redirect URL Unwrapping ---
+
+/// Unwrap Google Search (`/search?q=...`) and Google redirect (`/url?q=...` / `/url?url=...`)
+/// wrapper URLs that Gemini Web automatically prepends to non-http(s) Markdown links
+/// (such as Orca internal links `item:15`, `orca://...`, `file://...`, `mailto:...`)
+/// or nested `http(s)://` URLs.
+///
+/// Ordinary Google search queries (e.g. `q=rust+tokio`, `q=site:github.com+orca`,
+/// `q=item:15+extra+words`, `q=item:abc`) are strictly preserved untouched.
+pub fn unwrap_google_wrapped_url(url: &str) -> String {
+    let mut current = url.to_string();
+    // Bounded to 2 passes to safely unwrap nested `/url?q=https://www.google.com/search?q=item:15`
+    // without risking unbounded loops.
+    for _ in 0..2 {
+        match unwrap_google_wrapped_url_once(&current) {
+            Some(unwrapped) if unwrapped != current => current = unwrapped,
+            _ => break,
+        }
+    }
+    current
+}
+
+fn unwrap_google_wrapped_url_once(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = strip_prefix_ignore_ascii_case(trimmed, "https://")
+        .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "http://"))?;
+
+    let slash_pos = rest.find('/')?;
+    let host = &rest[..slash_pos];
+    if !host.eq_ignore_ascii_case("www.google.com") && !host.eq_ignore_ascii_case("google.com") {
+        return None;
+    }
+
+    let after_host = &rest[slash_pos..];
+    let without_frag = after_host.split('#').next().unwrap_or(after_host);
+    let (path, query) = without_frag.split_once('?')?;
+
+    let is_search = match path {
+        "/search" => true,
+        "/url" => false,
+        _ => return None,
+    };
+
+    let mut q_val: Option<&str> = None;
+    let mut url_val: Option<&str> = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "q" && q_val.is_none() {
+                q_val = Some(v);
+            } else if !is_search && k == "url" && url_val.is_none() {
+                url_val = Some(v);
+            }
+        }
+    }
+
+    let raw_target = q_val
+        .filter(|v| !v.is_empty())
+        .or_else(|| url_val.filter(|v| !v.is_empty()))?;
+
+    // `/search?q=...` uses application/x-www-form-urlencoded (`+` represents a space separator
+    // between search terms), whereas `/url?q=...` / `/url?url=...` carries a redirect target URL
+    // where literal `+` in a path should not be turned into whitespace.
+    let decoded = percent_decode_query_value(raw_target, is_search)?;
+
+    if is_unwrappable_target_uri(&decoded) {
+        Some(decoded)
+    } else {
+        None
+    }
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) {
+        let head = &s[..prefix.len()];
+        if head.eq_ignore_ascii_case(prefix) {
+            return Some(&s[prefix.len()..]);
+        }
+    }
+    None
+}
+
+fn percent_decode_query_value(raw: &str, plus_as_space: bool) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' if plus_as_space => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_unwrappable_target_uri(s: &str) -> bool {
+    if s.is_empty()
+        || s.chars().any(char::is_whitespace)
+        || s.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+
+    // 1. Orca internal item links: strictly `item:<digits>`
+    if let Some(rest) = strip_prefix_ignore_ascii_case(s, "item:") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+
+    // 2. `mailto:<local>@<domain>`
+    if let Some(rest) = strip_prefix_ignore_ascii_case(s, "mailto:") {
+        let addr = rest.split('?').next().unwrap_or("");
+        return addr
+            .split_once('@')
+            .map(|(local, domain)| !local.is_empty() && !domain.is_empty())
+            .unwrap_or(false);
+    }
+
+    // 3. Any RFC 3986 scheme with `://` (`http://`, `https://`, `orca://`, `file://`, etc.)
+    // Automatically excludes colon-only Google search operators (`site:`, `filetype:`, `inurl:`,
+    // `intitle:`, `intext:`, `related:`, `cache:`, `define:`, `info:`, `ext:`, `before:`, `after:`,
+    // `stocks:`, `weather:`, etc.) and `site:https://...` (since `:` is not a valid scheme char).
+    if let Some((scheme, after)) = s.split_once("://") {
+        let valid_scheme = !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if !valid_scheme || after.is_empty() {
+            return false;
+        }
+        if (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && after.starts_with('/')
+        {
+            return false;
+        }
+        return true;
+    }
+
+    false
+}
+
+/// Normalize Google Search / Google redirect wrapper URLs inside Markdown links
+/// (`[label](url)` and `<url>`) without touching fenced code blocks or inline code spans.
+/// Used for `session/load` history replay so previously saved sessions also emit clean links.
+pub fn unwrap_google_links_in_markdown(md: &str) -> String {
+    let lower = md.to_ascii_lowercase();
+    if !lower.contains("google.com/search") && !lower.contains("google.com/url") {
+        return md.to_string();
+    }
+
+    let mut out = String::with_capacity(md.len());
+    let mut active_fence: Option<(u8, usize)> = None;
+    let mut first_line = true;
+
+    for raw_line in md.split('\n') {
+        if !first_line {
+            out.push('\n');
+        }
+        first_line = false;
+
+        let (line, has_cr) = match raw_line.strip_suffix('\r') {
+            Some(stripped) => (stripped, true),
+            None => (raw_line, false),
+        };
+
+        let trimmed_start = line.trim_start();
+        let fence_byte = trimmed_start.as_bytes().first().copied();
+        if let Some((active_ch, active_len)) = active_fence {
+            if fence_byte == Some(active_ch) {
+                let run = trimmed_start.bytes().take_while(|&b| b == active_ch).count();
+                if run >= active_len && trimmed_start[run..].trim().is_empty() {
+                    active_fence = None;
+                }
+            }
+            out.push_str(line);
+            if has_cr {
+                out.push('\r');
+            }
+            continue;
+        } else if matches!(fence_byte, Some(b'`') | Some(b'~')) {
+            let ch = fence_byte.unwrap();
+            let run = trimmed_start.bytes().take_while(|&b| b == ch).count();
+            if run >= 3 && (ch == b'~' || !trimmed_start[run..].contains('`')) {
+                active_fence = Some((ch, run));
+                out.push_str(line);
+                if has_cr {
+                    out.push('\r');
+                }
+                continue;
+            }
+        }
+
+        unwrap_google_links_in_line(line, &mut out);
+        if has_cr {
+            out.push('\r');
+        }
+    }
+
+    out
+}
+
+fn unwrap_google_links_in_line(line: &str, out: &mut String) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        // Skip inline code spans (`...`)
+        if bytes[i] == b'`' {
+            let start = i;
+            let tick_count = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            i += tick_count;
+            let mut found_close = false;
+            while i < len {
+                if bytes[i] == b'`' {
+                    let close_count = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                    i += close_count;
+                    if close_count == tick_count {
+                        found_close = true;
+                        break;
+                    }
+                } else {
+                    let ch = line[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+            }
+            if found_close {
+                out.push_str(&line[start..i]);
+            } else {
+                out.push_str(&line[start..start + tick_count]);
+                i = start + tick_count;
+            }
+            continue;
+        }
+
+        // Markdown link destination: `](...)`
+        if bytes[i] == b']' && i + 1 < len && bytes[i + 1] == b'(' {
+            out.push_str("](");
+            i += 2;
+            let dest_start = i;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                match bytes[i] {
+                    b'\\' if i + 1 < len => {
+                        i += 2;
+                    }
+                    b'(' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        depth -= 1;
+                        if depth > 0 {
+                            i += 1;
+                        }
+                    }
+                    _ => {
+                        let ch = line[i..].chars().next().unwrap();
+                        i += ch.len_utf8();
+                    }
+                }
+            }
+            if depth == 0 {
+                let raw_dest = &line[dest_start..i];
+                let trimmed_start_len = raw_dest.len() - raw_dest.trim_start().len();
+                let leading_ws = &raw_dest[..trimmed_start_len];
+                let rest = &raw_dest[trimmed_start_len..];
+                if let Some(after_lt) = rest.strip_prefix('<') {
+                    if let Some(gt_pos) = after_lt.find('>') {
+                        let url_part = &after_lt[..gt_pos];
+                        let tail = &after_lt[gt_pos + 1..];
+                        let unwrapped = unwrap_google_wrapped_url(url_part);
+                        out.push_str(leading_ws);
+                        out.push('<');
+                        out.push_str(&unwrapped);
+                        out.push('>');
+                        out.push_str(tail);
+                    } else {
+                        out.push_str(raw_dest);
+                    }
+                } else {
+                    let split_pos = rest
+                        .find(|c: char| c.is_whitespace())
+                        .unwrap_or(rest.len());
+                    let url_part = &rest[..split_pos];
+                    let tail = &rest[split_pos..];
+                    let unwrapped = unwrap_google_wrapped_url(url_part);
+                    out.push_str(leading_ws);
+                    out.push_str(&unwrapped);
+                    out.push_str(tail);
+                }
+                out.push(')');
+                i += 1;
+            } else {
+                out.push_str(&line[dest_start..i]);
+            }
+            continue;
+        }
+
+        // Autolink: `<https://...>` or `<http://...>`
+        if bytes[i] == b'<'
+            && (strip_prefix_ignore_ascii_case(&line[i + 1..], "https://").is_some()
+                || strip_prefix_ignore_ascii_case(&line[i + 1..], "http://").is_some())
+        {
+            if let Some(gt_rel) = line[i + 1..].find('>') {
+                let inner = &line[i + 1..i + 1 + gt_rel];
+                if !inner.chars().any(char::is_whitespace) {
+                    let unwrapped = unwrap_google_wrapped_url(inner);
+                    out.push('<');
+                    out.push_str(&unwrapped);
+                    out.push('>');
+                    i += gt_rel + 2;
+                    continue;
+                }
+            }
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
 }

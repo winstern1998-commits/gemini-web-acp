@@ -1,4 +1,4 @@
-use gemini_web_acp::markdown::html_to_markdown;
+use gemini_web_acp::markdown::{html_to_markdown, unwrap_google_links_in_markdown, unwrap_google_wrapped_url};
 
 #[test]
 fn converts_headings_paragraphs_and_emphasis() {
@@ -278,6 +278,252 @@ fn optional_live_captured_blocks_verification() {
                 .collect();
             assert_eq!(table_lines.len(), 9, "expected header + separator + 7 data rows");
             println!("=== VERIFIED LIVE CONVERTED MARKDOWN ===\n{}\n=== END ===", full_markdown);
+        }
+        other => panic!("expected Done, got {:?}", other),
+    }
+}
+
+
+#[test]
+fn unwraps_google_wrapped_orca_custom_schemes_and_nested_urls() {
+    // Orca internal item links (plain and percent-encoded, www and apex, http and https)
+    assert_eq!(
+        unwrap_google_wrapped_url("https://www.google.com/search?q=item:15"),
+        "item:15"
+    );
+    assert_eq!(
+        unwrap_google_wrapped_url("https://www.google.com/search?q=item%3A16"),
+        "item:16"
+    );
+    assert_eq!(
+        unwrap_google_wrapped_url("http://www.google.com/search?q=item%3A42"),
+        "item:42"
+    );
+    assert_eq!(
+        unwrap_google_wrapped_url("https://google.com/search?hl=en&q=item:108&source=web"),
+        "item:108"
+    );
+
+    // Custom URI schemes with ://
+    assert_eq!(
+        unwrap_google_wrapped_url("https://www.google.com/search?q=orca://workspace/item/15"),
+        "orca://workspace/item/15"
+    );
+    assert_eq!(
+        unwrap_google_wrapped_url("https://www.google.com/search?q=orca%3A%2F%2Fworkspace%2F15"),
+        "orca://workspace/15"
+    );
+    assert_eq!(
+        unwrap_google_wrapped_url("https://www.google.com/search?q=file:///C:/Users/Lee/doc.md"),
+        "file:///C:/Users/Lee/doc.md"
+    );
+    assert_eq!(
+        unwrap_google_wrapped_url(
+            "https://www.google.com/search?q=file%3A%2F%2F%2Fhome%2Fuser%2Fnotes.txt"
+        ),
+        "file:///home/user/notes.txt"
+    );
+    assert_eq!(
+        unwrap_google_wrapped_url("https://www.google.com/search?q=vscode://file/D:/repo/lib.rs:10"),
+        "vscode://file/D:/repo/lib.rs:10"
+    );
+
+    // mailto:
+    assert_eq!(
+        unwrap_google_wrapped_url("https://www.google.com/search?q=mailto:alice@example.com"),
+        "mailto:alice@example.com"
+    );
+    assert_eq!(
+        unwrap_google_wrapped_url(
+            "https://www.google.com/search?q=mailto%3Abob%40example.org%3Fsubject%3DHi"
+        ),
+        "mailto:bob@example.org?subject=Hi"
+    );
+
+    // Nested HTTP(S) URLs via /url and /search
+    assert_eq!(
+        unwrap_google_wrapped_url("https://www.google.com/url?q=https://github.com/foo/bar&sa=D"),
+        "https://github.com/foo/bar"
+    );
+    assert_eq!(
+        unwrap_google_wrapped_url(
+            "https://google.com/url?url=https%3A%2F%2Fexample.com%2Fpath%3Fa%3D1%26b%3D2"
+        ),
+        "https://example.com/path?a=1&b=2"
+    );
+    assert_eq!(
+        unwrap_google_wrapped_url(
+            "https://www.google.com/search?q=https%3A%2F%2Fexample.com%2Fpath"
+        ),
+        "https://example.com/path"
+    );
+    // Literal '+' in /url redirect path is preserved intact
+    assert_eq!(
+        unwrap_google_wrapped_url("https://www.google.com/url?q=https://example.com/c++/docs"),
+        "https://example.com/c++/docs"
+    );
+    // Doubly wrapped /url -> /search -> item:15
+    assert_eq!(
+        unwrap_google_wrapped_url(
+            "https://www.google.com/url?q=https%3A%2F%2Fwww.google.com%2Fsearch%3Fq%3Ditem%253A15"
+        ),
+        "item:15"
+    );
+}
+
+#[test]
+fn preserves_legitimate_google_search_links_and_operators_untouched() {
+    let unchanged_cases = [
+        "https://www.google.com/search?q=rust+tokio",
+        "https://www.google.com/search?q=site:github.com+orca",
+        "https://www.google.com/search?q=site:github.com",
+        "https://www.google.com/search?q=filetype:pdf+paper",
+        "https://www.google.com/search?q=filetype:pdf",
+        "https://www.google.com/search?q=inurl:https://example.com",
+        "https://www.google.com/search?q=intitle:rust",
+        "https://www.google.com/search?q=intext:gemini",
+        "https://www.google.com/search?q=related:example.com",
+        "https://www.google.com/search?q=cache:example.com",
+        "https://www.google.com/search?q=define:serendipity",
+        "https://www.google.com/search?q=info:example.com",
+        "https://www.google.com/search?q=ext:rs",
+        "https://www.google.com/search?q=before:2025-01-01",
+        "https://www.google.com/search?q=after:2026-01-01",
+        "https://www.google.com/search?q=stocks:GOOG",
+        "https://www.google.com/search?q=weather:tokyo",
+        "https://www.google.com/search?q=item:15+extra+words",
+        "https://www.google.com/search?q=item%3A15+extra+words",
+        "https://www.google.com/search?q=item:abc",
+        "https://www.google.com/search?q=item:",
+        "https://www.google.com/search?q=https%3A%2F%2Fexample.com%2Fpath+extra",
+        "https://www.google.com/search?q=javascript:alert(1)",
+        "https://www.google.com/search?q=mailto:not-an-email",
+        "https://github.com/winstern1998-commits/gemini-web-acp",
+        "item:15",
+    ];
+
+    for url in unchanged_cases {
+        assert_eq!(
+            unwrap_google_wrapped_url(url),
+            url,
+            "URL should remain untouched: {}",
+            url
+        );
+    }
+}
+
+#[test]
+fn html_to_markdown_unwraps_google_wrapped_anchor_hrefs_cleanly() {
+    let html = r#"
+        <p>See <a href="https://www.google.com/search?q=item:15">v0.8 release</a>,
+        <a href="https://www.google.com/search?hl=en&amp;q=item%3A16">v0.8 PR</a>,
+        <a href="https://www.google.com/url?q=https://github.com/foo/bar&amp;sa=D">GitHub</a>,
+        and <a href="https://www.google.com/search?q=rust+tokio">Rust search</a>.</p>
+        <p><a href="https://www.google.com/search?q=item:15">https://www.google.com/search?q=item:15</a></p>
+        <p><a href="https://www.google.com/search?q=item%3A17"></a></p>
+    "#;
+    let md = html_to_markdown(html);
+    assert!(md.contains("[v0.8 release](item:15)"), "got:\n{}", md);
+    assert!(md.contains("[v0.8 PR](item:16)"), "got:\n{}", md);
+    assert!(
+        md.contains("[GitHub](https://github.com/foo/bar)"),
+        "got:\n{}",
+        md
+    );
+    assert!(
+        md.contains("[Rust search](https://www.google.com/search?q=rust+tokio)"),
+        "got:\n{}",
+        md
+    );
+    assert!(md.contains("[item:15](item:15)"), "got:\n{}", md);
+    assert!(md.contains("<item:17>"), "got:\n{}", md);
+}
+
+#[test]
+fn markdown_link_unwrapper_preserves_code_blocks_and_inline_code() {
+    let input = concat!(
+        "Check [Item 15](https://www.google.com/search?q=item:15) and ",
+        "[Item 16](https://www.google.com/search?q=item%3A16 \"title\") and ",
+        "<https://www.google.com/search?q=item:17>.\n\n",
+        "Keep [Search](https://www.google.com/search?q=rust+tokio) and ",
+        "`[Code](https://www.google.com/search?q=item:15)`.\n\n",
+        "```markdown\n",
+        "[Inside Fence](https://www.google.com/search?q=item:15)\n",
+        "```"
+    );
+
+    let out = unwrap_google_links_in_markdown(input);
+    assert!(out.contains("[Item 15](item:15)"), "got:\n{}", out);
+    assert!(out.contains("[Item 16](item:16 \"title\")"), "got:\n{}", out);
+    assert!(out.contains("<item:17>"), "got:\n{}", out);
+    assert!(
+        out.contains("[Search](https://www.google.com/search?q=rust+tokio)"),
+        "got:\n{}",
+        out
+    );
+    assert!(
+        out.contains("`[Code](https://www.google.com/search?q=item:15)`"),
+        "inline code was altered:\n{}",
+        out
+    );
+    assert!(
+        out.contains("[Inside Fence](https://www.google.com/search?q=item:15)"),
+        "fenced code block was altered:\n{}",
+        out
+    );
+}
+
+#[test]
+fn streaming_block_diffing_emits_unwrapped_links_on_first_frame_with_zero_churn() {
+    let mut sm = gemini_web_acp::state_machine::ResponseCaptureMachine::with_stable_polls(
+        gemini_web_acp::config::DeliveryMode::Stream,
+        2,
+    );
+    let block0 = r#"<p>Track <a href="https://www.google.com/search?q=item:15">Item 15</a> first.</p>"#
+        .to_string();
+    let block1 = r#"<p>Then <a href="https://www.google.com/search?q=item%3A16">Item 16</a> and <a href="https://www.google.com/search?q=rust+tokio">search</a>.</p>"#
+        .to_string();
+
+    let mut streamed = String::new();
+    let snap1 = gemini_web_acp::state_machine::DomSnapshot {
+        is_generating: true,
+        response_blocks_html: vec![block0.clone(), block1.clone()],
+        ..Default::default()
+    };
+    if let gemini_web_acp::state_machine::StepOutcome::Continue(evs) = sm.step(&snap1) {
+        for e in evs {
+            if let gemini_web_acp::state_machine::CaptureEvent::MessageChunk(s) = e {
+                // First emitted chunk must ALREADY be unwrapped before any diffing!
+                assert!(!s.contains("google.com/search?q=item"), "leaked wrapped url: {}", s);
+                assert!(s.contains("[Item 15](item:15)"), "expected unwrapped link: {}", s);
+                streamed.push_str(&s);
+            }
+        }
+    }
+    assert!(!streamed.is_empty(), "expected block0 to be sealed and emitted");
+
+    let settled = gemini_web_acp::state_machine::DomSnapshot {
+        is_generating: false,
+        response_blocks_html: vec![block0, block1],
+        ..Default::default()
+    };
+    let _ = sm.step(&settled);
+    match sm.step(&settled) {
+        gemini_web_acp::state_machine::StepOutcome::Done {
+            events,
+            full_markdown,
+            ..
+        } => {
+            for e in events {
+                if let gemini_web_acp::state_machine::CaptureEvent::MessageChunk(s) = e {
+                    streamed.push_str(&s);
+                }
+            }
+            assert_eq!(streamed, full_markdown);
+            assert_eq!(
+                full_markdown,
+                "Track [Item 15](item:15) first.\n\nThen [Item 16](item:16) and [search](https://www.google.com/search?q=rust+tokio)."
+            );
         }
         other => panic!("expected Done, got {:?}", other),
     }
