@@ -10,7 +10,8 @@ use uuid::Uuid;
 pub const COMPAT_VERSION: &str = "0.68.0";
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_CDP_URL: &str = "http://127.0.0.1:9222";
-pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 900;
+pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 3600;
+pub const DEFAULT_TURN_IDLE_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_MAX_OPEN_TABS: usize = 6;
 pub const GEMINI_APP_URL: &str = "https://gemini.google.com/app";
 
@@ -24,6 +25,10 @@ pub struct PersistedConfig {
     pub default_model: Option<ModelChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_session_mode: Option<SessionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_idle_timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_path: Option<String>,
 }
@@ -198,6 +203,54 @@ pub fn resolve_default_session_mode(
         }
     }
     SessionMode::Task
+}
+
+/// Resolve `turn_timeout_secs` (hard total wall-clock cap per turn) with priority:
+/// 1. explicit `--turn-timeout-secs` CLI flag (`> 0`)
+/// 2. `GEMINI_WEB_ACP_TURN_TIMEOUT_SECS` environment variable (`> 0`)
+/// 3. `<data_dir>/config.json` (`turn_timeout_secs`, `> 0`)
+/// 4. default `3600` (60 minutes)
+pub fn resolve_turn_timeout_secs(
+    cli_val: Option<u64>,
+    env_val: Option<u64>,
+    data_dir: &Path,
+) -> u64 {
+    if let Some(n) = cli_val.filter(|&v| v > 0) {
+        return n;
+    }
+    if let Some(n) = env_val.filter(|&v| v > 0) {
+        return n;
+    }
+    if let Some(cfg) = load_persisted_config(data_dir) {
+        if let Some(n) = cfg.turn_timeout_secs.filter(|&v| v > 0) {
+            return n;
+        }
+    }
+    DEFAULT_TURN_TIMEOUT_SECS
+}
+
+/// Resolve `turn_idle_timeout_secs` (activity-based idle timeout per turn) with priority:
+/// 1. explicit `--turn-idle-timeout-secs` CLI flag (`0` disables idle timeout)
+/// 2. `GEMINI_WEB_ACP_TURN_IDLE_TIMEOUT_SECS` environment variable (`0` disables idle timeout)
+/// 3. `<data_dir>/config.json` (`turn_idle_timeout_secs`; `0` disables idle timeout)
+/// 4. default `600` (10 minutes)
+pub fn resolve_turn_idle_timeout_secs(
+    cli_val: Option<u64>,
+    env_val: Option<u64>,
+    data_dir: &Path,
+) -> u64 {
+    if let Some(n) = cli_val {
+        return n;
+    }
+    if let Some(n) = env_val {
+        return n;
+    }
+    if let Some(cfg) = load_persisted_config(data_dir) {
+        if let Some(n) = cfg.turn_idle_timeout_secs {
+            return n;
+        }
+    }
+    DEFAULT_TURN_IDLE_TIMEOUT_SECS
 }
 
 /// Pick an available local TCP port for Chrome CDP.
@@ -524,6 +577,7 @@ pub struct AppConfig {
     pub mock: bool,
     pub auto_launch: bool,
     pub turn_timeout_secs: u64,
+    pub turn_idle_timeout_secs: u64,
     pub max_open_tabs: usize,
 }
 
