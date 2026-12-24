@@ -2,6 +2,7 @@ use crate::config::{build_config_options, AppConfig, DeliveryMode, ModelChoice};
 use crate::gemini_web::{GeminiError, GeminiWebManager};
 use crate::selectors::SelectorsConfig;
 use crate::session::{now_secs, SessionStore, TurnRecord};
+use crate::skills_index::{discover_skills, DEFAULT_MAX_SKILLS};
 use crate::state_machine::CaptureEvent;
 use crate::workspace_context::{OrcaHostEnv, WorkspaceContextsConfig};
 use serde_json::{json, Value};
@@ -595,22 +596,32 @@ impl AcpServer {
             }
         };
 
-        let is_first_turn =
-            !rec.context_injected && rec.history.is_empty() && rec.conversation_url.is_none();
+        let needs_first_turn_context = !rec.context_injected;
         let composed = match &self.workspace_contexts {
-            Some(wc) => wc.compose_prompt(
-                &rec.cwd,
-                &payload.text,
-                is_first_turn,
-                !payload.images.is_empty(),
-                &self.orca_host_env,
-            ),
+            Some(wc) => {
+                let skills_index = if needs_first_turn_context {
+                    wc.resolve_for_cwd(&rec.cwd)
+                        .filter(|r| r.inject_skills_index)
+                        .map(|_| discover_skills(Some(Path::new(&rec.cwd)), DEFAULT_MAX_SKILLS))
+                } else {
+                    None
+                };
+                wc.compose_prompt_with_skills(
+                    &rec.cwd,
+                    &payload.text,
+                    needs_first_turn_context,
+                    !payload.images.is_empty(),
+                    &self.orca_host_env,
+                    skills_index.as_ref(),
+                )
+            }
             None => crate::workspace_context::ComposedPrompt {
                 effective_text: payload.text.clone(),
                 injected_first_turn_context: false,
                 injected_per_turn_prefix: false,
             },
         };
+        let injected_first_turn_context = composed.injected_first_turn_context;
         let effective_text = composed.effective_text;
 
         let (turn_token, cancel_rx) = {
@@ -715,7 +726,9 @@ impl AcpServer {
                 {
                     let store = self.store.lock().await;
                     if let Err(e) = store.update(&session_id, |r| {
-                        r.context_injected = true;
+                        if injected_first_turn_context {
+                            r.context_injected = true;
+                        }
                         if let Some(url) = result.conversation_url.clone() {
                             r.conversation_url = Some(url);
                         }
@@ -1039,7 +1052,7 @@ pub fn extract_prompt_payload(prompt_val: Option<&Value>) -> PromptPayload {
                             }
                         }
                     }
-                    if is_image_resource(mime, uri, "") {
+                    if res.get("text").is_none() && is_image_resource(mime, uri, "") {
                         if let Some(path) = file_uri_to_local_path(uri) {
                             let resolved_mime = if mime.starts_with("image/") {
                                 mime.to_string()
@@ -1154,6 +1167,30 @@ pub fn file_uri_to_local_path(uri: &str) -> Option<PathBuf> {
             return Some(PathBuf::from(decoded));
         }
         return Some(PathBuf::from(format!("/{}", decoded)));
+    }
+    // Windows UNC / WSL URI: file://<host>/<share>/... where host is non-empty and not localhost
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        if let Some((host, path_part)) = rest.split_once('/') {
+            if !host.is_empty()
+                && !host.eq_ignore_ascii_case("localhost")
+                && !path_part.is_empty()
+            {
+                let decoded_host = percent_decode(host);
+                let decoded_path = percent_decode(path_part).replace('/', "\\");
+                return Some(PathBuf::from(format!(
+                    "\\\\{}\\{}",
+                    decoded_host, decoded_path
+                )));
+            }
+        }
+    }
+    // Raw UNC path: \\server\share\... or \\wsl.localhost\Ubuntu\...
+    if let Some(rest) = trimmed.strip_prefix("\\\\") {
+        if let Some((host, share_and_rest)) = rest.split_once('\\') {
+            if !host.is_empty() && !share_and_rest.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
     }
     // Also accept raw Windows drive path if passed directly
     if trimmed.len() >= 3

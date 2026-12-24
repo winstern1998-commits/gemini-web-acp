@@ -765,6 +765,14 @@ impl GeminiWebManager {
                 if (matchesAlias(combined)) {{
                     return {{ status: 'already_selected', current: combined }};
                 }}
+                const isMenuVisible = (cfg.model_menu_items || []).some(s => {{
+                    try {{
+                        return Array.from(document.querySelectorAll(s)).some(el => el && el.offsetParent !== null);
+                    }} catch (_) {{ return false; }}
+                }});
+                if (btn.getAttribute('aria-expanded') === 'true' || isMenuVisible) {{
+                    return {{ status: 'opened', current: combined, alreadyOpen: true }};
+                }}
                 btn.click();
                 return {{ status: 'opened', current: combined }};
             }})()"#,
@@ -808,6 +816,7 @@ impl GeminiWebManager {
                     try {{
                         const items = Array.from(document.querySelectorAll(s));
                         for (const item of items) {{
+                            if (!item || item.offsetParent === null) continue;
                             const text = (item.innerText || item.textContent || '').replace(/\s+/g, ' ').trim();
                             if (text) foundTexts.push(text);
                             if (matchesAlias(text)) {{
@@ -1641,15 +1650,16 @@ pub async fn run_doctor(args: &DoctorArgs) -> Result<(), String> {
 
     let loaded = SelectorsConfig::load(args.selectors_path.as_deref(), &args.data_dir)?;
     println!("Selectors: {}", loaded.source);
-    if let Ok(Some((wc, wc_path))) =
-        crate::workspace_context::WorkspaceContextsConfig::load(true, None, &args.data_dir)
-    {
-        println!(
-            "Workspace: {} (default={}, rules={})",
-            wc_path.display(),
-            wc.default.is_some(),
-            wc.rules.len()
-        );
+    let cwd = std::env::current_dir().ok();
+    let (workspace_line, skills_line, workspace_err) = inspect_doctor_workspace_and_skills(
+        args,
+        cwd.as_deref(),
+        crate::skills_index::default_global_skills_dir().as_deref(),
+    );
+    println!("{}", workspace_line);
+    println!("{}", skills_line);
+    if let Some(err) = workspace_err {
+        return Err(err);
     }
 
     let cdp = CdpClient::new(args.cdp_url.clone());
@@ -1756,4 +1766,66 @@ pub async fn run_doctor(args: &DoctorArgs) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+pub fn inspect_doctor_workspace_and_skills(
+    args: &DoctorArgs,
+    cwd: Option<&Path>,
+    global_skills_dir: Option<&Path>,
+) -> (String, String, Option<String>) {
+    let (workspace_line, workspace_err) = if !args.workspace_context_enabled {
+        (
+            "Workspace: disabled (--no-workspace-context)".to_string(),
+            None,
+        )
+    } else {
+        match crate::workspace_context::WorkspaceContextsConfig::load_with_env_defaults(
+            args.workspace_context_enabled,
+            args.workspace_contexts_path.as_deref(),
+            &args.data_dir,
+            args.env_bridge_node.as_deref(),
+            args.env_per_turn_prefix.as_deref(),
+        ) {
+            Ok(Some((wc, src))) => (
+                format!(
+                    "Workspace: {} (default={}, rules={})",
+                    src,
+                    wc.default.is_some(),
+                    wc.rules.len()
+                ),
+                None,
+            ),
+            Ok(None) => ("Workspace: none (optional)".to_string(), None),
+            Err(e) => (format!("Workspace: INVALID ({})", e), Some(e)),
+        }
+    };
+
+    let project_skills_dir = cwd.map(|p| p.join(".agents").join("skills"));
+    let skills = crate::skills_index::discover_skills_in_roots(
+        project_skills_dir.as_deref(),
+        global_skills_dir,
+        crate::skills_index::DEFAULT_MAX_SKILLS,
+    );
+    let skills_line = if skills.is_empty() {
+        "Skills   : 0 discovered (.agents/skills)".to_string()
+    } else {
+        let names: Vec<String> = skills
+            .entries
+            .iter()
+            .map(|e| format!("{}[{}]", e.name, e.scope.as_str()))
+            .collect();
+        let suffix = if skills.omitted_count > 0 {
+            format!(" (+{} more)", skills.omitted_count)
+        } else {
+            String::new()
+        };
+        format!(
+            "Skills   : {} discovered ({}){}",
+            skills.entries.len() + skills.omitted_count,
+            names.join(", "),
+            suffix
+        )
+    };
+
+    (workspace_line, skills_line, workspace_err)
 }

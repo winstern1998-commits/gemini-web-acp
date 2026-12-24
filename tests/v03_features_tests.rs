@@ -14,7 +14,11 @@ use tempfile::TempDir;
 fn version_string_reports_v030_and_orca_compat() {
     let v = version_string();
     assert!(v.starts_with("0.68.0 "), "unexpected version: {}", v);
-    assert!(v.contains("gemini-web-acp 0.3.0"), "unexpected version: {}", v);
+    assert!(
+        v.contains(&format!("gemini-web-acp {}", env!("CARGO_PKG_VERSION"))),
+        "unexpected version: {}",
+        v
+    );
 }
 
 #[test]
@@ -439,7 +443,10 @@ fn mock_acp_injects_workspace_context_only_on_first_turn() {
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
         1,
     );
-    assert_eq!(init_resp["result"]["agentInfo"]["version"], "0.3.0");
+    assert_eq!(
+        init_resp["result"]["agentInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
 
     // 2. Matching session
     let (new_resp, _) = send_and_collect(

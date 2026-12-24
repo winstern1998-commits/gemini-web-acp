@@ -942,23 +942,38 @@ fn collapse_inline_whitespace(s: &str) -> String {
 
 fn normalize_markdown(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    let mut in_fence = false;
+    let mut active_fence_len: Option<usize> = None;
     let mut blank_run = 0usize;
 
     for line in raw.replace("\r\n", "\n").lines() {
         let trimmed_start = line.trim_start();
-        if trimmed_start.starts_with("```") {
-            in_fence = !in_fence;
-            blank_run = 0;
-            out.push_str(line.trim_end());
-            out.push('\n');
-            continue;
-        }
-        if in_fence {
+        let backtick_run = trimmed_start.bytes().take_while(|&b| b == b'`').count();
+
+        if let Some(open_len) = active_fence_len {
+            let after_ticks = &trimmed_start[backtick_run..];
+            if backtick_run >= open_len && after_ticks.trim().is_empty() {
+                active_fence_len = None;
+                blank_run = 0;
+                out.push_str(line.trim_end());
+                out.push('\n');
+                continue;
+            }
             out.push_str(line);
             out.push('\n');
             continue;
         }
+
+        if backtick_run >= 3 {
+            let info = &trimmed_start[backtick_run..];
+            if !info.contains('`') {
+                active_fence_len = Some(backtick_run);
+                blank_run = 0;
+                out.push_str(line.trim_end());
+                out.push('\n');
+                continue;
+            }
+        }
+
         let cleaned = line.trim_end();
         if cleaned.is_empty() {
             blank_run += 1;

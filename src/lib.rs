@@ -7,6 +7,7 @@ pub mod lock;
 pub mod markdown;
 pub mod selectors;
 pub mod session;
+pub mod skills_index;
 pub mod state_machine;
 pub mod tab_pool;
 pub mod window_ctrl;

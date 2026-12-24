@@ -3,6 +3,7 @@
     "bridge_node": "DESKTOP-ULIO8G8-win",
     "per_turn_prefix": "@Http Only Sandbox Bridge",
     "inject_orca_host_env": true,
+    "inject_skills_index": true,
     "include_cwd": true,
     "first_turn_prefix": null
   },
@@ -17,6 +18,7 @@
       "path": "D:\\Projects\\remote-worker-repo",
       "bridge_node": "remote-worker-node-01",
       "per_turn_prefix": "@Http Only Sandbox Bridge",
+      "inject_skills_index": false,
       "first_turn_prefix": "[Project: remote-worker-repo] Remote Linux workspace on node {bridge_node}."
     },
     {

@@ -1,3 +1,4 @@
+use crate::skills_index::SkillsIndex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -53,6 +54,8 @@ pub struct WorkspaceContextDefaults {
     #[serde(default)]
     pub inject_orca_host_env: Option<bool>,
     #[serde(default)]
+    pub inject_skills_index: Option<bool>,
+    #[serde(default)]
     pub include_cwd: Option<bool>,
 }
 
@@ -67,6 +70,8 @@ pub struct WorkspaceContextRule {
     pub first_turn_prefix: Option<String>,
     #[serde(default)]
     pub inject_orca_host_env: Option<bool>,
+    #[serde(default)]
+    pub inject_skills_index: Option<bool>,
     #[serde(default)]
     pub include_cwd: Option<bool>,
 }
@@ -86,6 +91,7 @@ pub struct ResolvedWorkspaceContext {
     pub per_turn_prefix: Option<String>,
     pub first_turn_prefix: Option<String>,
     pub inject_orca_host_env: bool,
+    pub inject_skills_index: bool,
     pub include_cwd: bool,
 }
 
@@ -199,6 +205,7 @@ impl WorkspaceContextsConfig {
                 } else {
                     None
                 },
+                inject_skills_index: None,
                 include_cwd: if clean_node.is_some() {
                     Some(true)
                 } else {
@@ -279,12 +286,12 @@ impl WorkspaceContextsConfig {
         }
 
         let mut acc = self.default.clone().unwrap_or_default();
+        if acc.inject_orca_host_env == Some(false) && acc.include_cwd.is_none() {
+            acc.include_cwd = Some(false);
+        }
         if let Some(w) = wildcard {
             acc = merge_rule_into_defaults(&acc, w);
         }
-        let rule_disabled_host_without_cwd = matched
-            .map(|r| r.inject_orca_host_env == Some(false) && r.include_cwd.is_none())
-            .unwrap_or(false);
         if let Some(r) = matched {
             acc = merge_rule_into_defaults(&acc, r);
         }
@@ -293,11 +300,9 @@ impl WorkspaceContextsConfig {
         let per_turn_prefix = non_empty_trimmed(acc.per_turn_prefix.as_deref());
         let first_turn_prefix = non_empty_trimmed(acc.first_turn_prefix.as_deref());
         let inject_orca_host_env = acc.inject_orca_host_env.unwrap_or(false);
-        let include_cwd = if rule_disabled_host_without_cwd {
-            false
-        } else {
-            acc.include_cwd.unwrap_or(inject_orca_host_env)
-        };
+        let inject_skills_index =
+            inject_orca_host_env && acc.inject_skills_index.unwrap_or(true);
+        let include_cwd = acc.include_cwd.unwrap_or(inject_orca_host_env);
 
         Some(ResolvedWorkspaceContext {
             cwd: cwd.trim().to_string(),
@@ -305,6 +310,7 @@ impl WorkspaceContextsConfig {
             per_turn_prefix,
             first_turn_prefix,
             inject_orca_host_env,
+            inject_skills_index,
             include_cwd,
         })
     }
@@ -313,10 +319,11 @@ impl WorkspaceContextsConfig {
     /// without process environment injection.
     pub fn build_prefix_for_cwd(&self, cwd: &str) -> Option<String> {
         let resolved = self.resolve_for_cwd(cwd)?;
-        resolved.build_first_turn_context(&OrcaHostEnv::default())
+        resolved.build_first_turn_context(&OrcaHostEnv::default(), None)
     }
 
-    /// Compose the effective prompt text to send to Gemini Web for a given session turn.
+    /// Compose the effective prompt text to send to Gemini Web for a given session turn
+    /// without injecting a skills index.
     pub fn compose_prompt(
         &self,
         cwd: &str,
@@ -325,6 +332,19 @@ impl WorkspaceContextsConfig {
         has_images: bool,
         orca_env: &OrcaHostEnv,
     ) -> ComposedPrompt {
+        self.compose_prompt_with_skills(cwd, payload_text, is_first_turn, has_images, orca_env, None)
+    }
+
+    /// Compose the effective prompt text with an optional pre-discovered `.agents/skills` index.
+    pub fn compose_prompt_with_skills(
+        &self,
+        cwd: &str,
+        payload_text: &str,
+        is_first_turn: bool,
+        has_images: bool,
+        orca_env: &OrcaHostEnv,
+        skills_index: Option<&SkillsIndex>,
+    ) -> ComposedPrompt {
         let Some(resolved) = self.resolve_for_cwd(cwd) else {
             return ComposedPrompt {
                 effective_text: payload_text.to_string(),
@@ -332,12 +352,22 @@ impl WorkspaceContextsConfig {
                 injected_per_turn_prefix: false,
             };
         };
-        resolved.compose_prompt(payload_text, is_first_turn, has_images, orca_env)
+        resolved.compose_prompt_with_skills(
+            payload_text,
+            is_first_turn,
+            has_images,
+            orca_env,
+            skills_index,
+        )
     }
 }
 
 impl ResolvedWorkspaceContext {
-    pub fn build_first_turn_context(&self, orca_env: &OrcaHostEnv) -> Option<String> {
+    pub fn build_first_turn_context(
+        &self,
+        orca_env: &OrcaHostEnv,
+        skills_index: Option<&SkillsIndex>,
+    ) -> Option<String> {
         let mut blocks: Vec<String> = Vec::new();
 
         if self.inject_orca_host_env {
@@ -380,6 +410,13 @@ impl ResolvedWorkspaceContext {
                         .to_string(),
                 );
             }
+            if self.inject_skills_index {
+                if let Some(skills_md) = skills_index.and_then(|idx| idx.format_markdown_subsection())
+                {
+                    lines.push(String::new());
+                    lines.push(skills_md);
+                }
+            }
             blocks.push(lines.join("\n"));
 
             if let Some(custom) = self.first_turn_prefix.as_deref() {
@@ -420,6 +457,17 @@ impl ResolvedWorkspaceContext {
         has_images: bool,
         orca_env: &OrcaHostEnv,
     ) -> ComposedPrompt {
+        self.compose_prompt_with_skills(payload_text, is_first_turn, has_images, orca_env, None)
+    }
+
+    pub fn compose_prompt_with_skills(
+        &self,
+        payload_text: &str,
+        is_first_turn: bool,
+        has_images: bool,
+        orca_env: &OrcaHostEnv,
+        skills_index: Option<&SkillsIndex>,
+    ) -> ComposedPrompt {
         // 1. Slash control commands must stay at the very start untouched (matches Orca isPromptCommand)
         if payload_text.trim_start().starts_with('/') {
             return ComposedPrompt {
@@ -439,7 +487,7 @@ impl ResolvedWorkspaceContext {
         }
 
         let first_turn_ctx = if is_first_turn {
-            self.build_first_turn_context(orca_env)
+            self.build_first_turn_context(orca_env, skills_index)
         } else {
             None
         };
@@ -501,10 +549,28 @@ pub fn apply_workspace_prefix(prefix: &str, prompt_text: &str) -> String {
     format!("{}\n\n{}", p, prompt_text)
 }
 
+/// Single-pass placeholder substitution so a `{cwd}` value containing `{bridge_node}`
+/// (or vice versa) is never double-substituted.
 pub fn expand_template(template: &str, cwd: &str, bridge_node: Option<&str>) -> String {
-    template
-        .replace("{cwd}", cwd.trim())
-        .replace("{bridge_node}", bridge_node.unwrap_or(""))
+    let cwd_val = cwd.trim();
+    let node_val = bridge_node.unwrap_or("");
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("{cwd}") {
+            out.push_str(cwd_val);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{bridge_node}") {
+            out.push_str(node_val);
+            rest = after;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
@@ -517,6 +583,12 @@ fn merge_defaults(
     base: &WorkspaceContextDefaults,
     overlay: &WorkspaceContextDefaults,
 ) -> WorkspaceContextDefaults {
+    let include_cwd = if overlay.inject_orca_host_env == Some(false) && overlay.include_cwd.is_none()
+    {
+        Some(false)
+    } else {
+        overlay.include_cwd.or(base.include_cwd)
+    };
     WorkspaceContextDefaults {
         bridge_node: overlay.bridge_node.clone().or_else(|| base.bridge_node.clone()),
         per_turn_prefix: overlay
@@ -528,7 +600,8 @@ fn merge_defaults(
             .clone()
             .or_else(|| base.first_turn_prefix.clone()),
         inject_orca_host_env: overlay.inject_orca_host_env.or(base.inject_orca_host_env),
-        include_cwd: overlay.include_cwd.or(base.include_cwd),
+        inject_skills_index: overlay.inject_skills_index.or(base.inject_skills_index),
+        include_cwd,
     }
 }
 
@@ -536,6 +609,11 @@ fn merge_rule_into_defaults(
     base: &WorkspaceContextDefaults,
     rule: &WorkspaceContextRule,
 ) -> WorkspaceContextDefaults {
+    let include_cwd = if rule.inject_orca_host_env == Some(false) && rule.include_cwd.is_none() {
+        Some(false)
+    } else {
+        rule.include_cwd.or(base.include_cwd)
+    };
     WorkspaceContextDefaults {
         bridge_node: rule.bridge_node.clone().or_else(|| base.bridge_node.clone()),
         per_turn_prefix: rule
@@ -547,15 +625,26 @@ fn merge_rule_into_defaults(
             .clone()
             .or_else(|| base.first_turn_prefix.clone()),
         inject_orca_host_env: rule.inject_orca_host_env.or(base.inject_orca_host_env),
-        include_cwd: rule.include_cwd.or(base.include_cwd),
+        inject_skills_index: rule.inject_skills_index.or(base.inject_skills_index),
+        include_cwd,
     }
 }
 
 fn normalize_path_for_match(raw: &str) -> String {
     let replaced = raw.trim().replace('\\', "/");
+    let is_unc = replaced.starts_with("//");
+    let body = if is_unc {
+        replaced.trim_start_matches('/')
+    } else {
+        replaced.as_str()
+    };
+
     let mut collapsed = String::with_capacity(replaced.len());
+    if is_unc {
+        collapsed.push_str("//");
+    }
     let mut prev_slash = false;
-    for ch in replaced.chars() {
+    for ch in body.chars() {
         if ch == '/' {
             if !prev_slash {
                 collapsed.push('/');
@@ -567,8 +656,9 @@ fn normalize_path_for_match(raw: &str) -> String {
         }
     }
 
-    // Preserve root `/` or Windows drive root `C:/`, otherwise trim trailing `/`
+    // Preserve root `/`, UNC prefix `//`, or Windows drive root `C:/`, otherwise trim trailing `/`
     let trimmed = if collapsed == "/"
+        || collapsed == "//"
         || (collapsed.len() == 3
             && collapsed.as_bytes()[1] == b':'
             && collapsed.as_bytes()[2] == b'/')
@@ -578,11 +668,11 @@ fn normalize_path_for_match(raw: &str) -> String {
         collapsed.trim_end_matches('/').to_string()
     };
 
-    // Case-insensitive matching on Windows or for Windows drive-letter paths
+    // Case-insensitive matching on Windows, for Windows drive-letter paths, or UNC paths
     let is_windows_drive = trimmed.len() >= 2
         && trimmed.as_bytes()[0].is_ascii_alphabetic()
         && trimmed.as_bytes()[1] == b':';
-    if cfg!(windows) || is_windows_drive {
+    if cfg!(windows) || is_windows_drive || is_unc {
         trimmed.to_ascii_lowercase()
     } else {
         trimmed

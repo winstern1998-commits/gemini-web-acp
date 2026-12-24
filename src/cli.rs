@@ -72,6 +72,10 @@ pub struct WindowControlArgs {
 pub struct DoctorArgs {
     pub cdp_url: String,
     pub selectors_path: Option<PathBuf>,
+    pub workspace_contexts_path: Option<PathBuf>,
+    pub workspace_context_enabled: bool,
+    pub env_bridge_node: Option<String>,
+    pub env_per_turn_prefix: Option<String>,
     pub data_dir: PathBuf,
 }
 
@@ -321,6 +325,10 @@ where
         Some("doctor") => Ok(Command::Doctor(DoctorArgs {
             cdp_url,
             selectors_path,
+            workspace_contexts_path,
+            workspace_context_enabled,
+            env_bridge_node,
+            env_per_turn_prefix,
             data_dir,
         })),
         _ => {
