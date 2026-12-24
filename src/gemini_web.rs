@@ -130,10 +130,10 @@ impl GeminiWebManager {
             )));
         }
 
-        // Cross-process lock so concurrent Orca chats never race to spawn duplicate Chrome instances
+        // Cross-process OS lock so concurrent Orca chats never race to spawn duplicate Chrome instances
         let lock_path = self.data_dir.join("chrome-launch.lock");
         let _lock = tokio::task::spawn_blocking(move || {
-            FileLock::acquire(lock_path, Duration::from_secs(25), Duration::from_secs(60))
+            FileLock::acquire(lock_path, Duration::from_secs(25))
         })
         .await
         .map_err(|e| GeminiError::Internal(format!("Lock task join error: {}", e)))?
@@ -190,6 +190,14 @@ impl GeminiWebManager {
             )));
         }
 
+        // Persist config.json ONLY after CDP /json/version is confirmed live
+        if let Err(e) = save_persisted_cdp_url(&self.data_dir, &chosen_url) {
+            eprintln!(
+                "[gemini-web-acp] warning: failed to persist cdp_url to config.json: {}",
+                e
+            );
+        }
+
         // Brief settle then hide dedicated Chrome off-taskbar
         tokio::time::sleep(Duration::from_millis(500)).await;
         if let Err(e) = crate::window_ctrl::hide_chrome_windows(&chosen_url, &self.data_dir) {
@@ -230,25 +238,15 @@ impl GeminiWebManager {
         // Released BEFORE entering the long polling loop so concurrent chats stream in parallel!
         let setup_lock_path = self.data_dir.join("cdp-setup.lock");
         let setup_lock = tokio::task::spawn_blocking(move || {
-            FileLock::acquire(
-                setup_lock_path,
-                Duration::from_secs(30),
-                Duration::from_secs(60),
-            )
+            FileLock::acquire(setup_lock_path, Duration::from_secs(30))
         })
         .await
         .map_err(|e| GeminiError::Internal(format!("Setup lock join error: {}", e)))?
         .map_err(GeminiError::Transport)?;
 
-        let (target_id, mut conn, is_fresh_tab) = self
+        let (_target_id, mut conn, is_fresh_tab, mut busy_guard) = self
             .ensure_session_tab(&cdp, session_id, target_url, &mut cancel_rx)
             .await?;
-
-        let mut busy_guard = BusyTabGuard {
-            tab_store: self.tab_store.clone(),
-            target_id: target_id.clone(),
-            final_url: existing_conversation_url.map(|s| s.to_string()),
-        };
 
         self.wait_for_ready_or_auth(&mut conn, &mut cancel_rx, is_fresh_tab)
             .await?;
@@ -352,7 +350,7 @@ impl GeminiWebManager {
         session_id: &str,
         target_url: &str,
         cancel_rx: &mut watch::Receiver<bool>,
-    ) -> Result<(String, CdpConnection, bool), GeminiError> {
+    ) -> Result<(String, CdpConnection, bool, BusyTabGuard), GeminiError> {
         let targets = cdp.list_targets().await.map_err(GeminiError::Transport)?;
         let live_page_ids: HashSet<String> = targets
             .iter()
@@ -393,14 +391,20 @@ impl GeminiWebManager {
                     let mut map = self.session_tabs.lock().await;
                     map.insert(session_id.to_string(), tid.clone());
                 }
+                let active_url = if navigated { target_url } else { &target.url };
                 let _ = self.tab_store.upsert(
                     &tid,
                     session_id,
-                    if navigated { target_url } else { &target.url },
+                    active_url,
                     true,
                     Some(&live_page_ids),
                 );
-                return Ok((tid, conn, navigated));
+                let guard = BusyTabGuard {
+                    tab_store: self.tab_store.clone(),
+                    target_id: tid.clone(),
+                    final_url: Some(active_url.to_string()),
+                };
+                return Ok((tid, conn, navigated, guard));
             }
         }
 
@@ -430,6 +434,16 @@ impl GeminiWebManager {
             .create_tab(target_url)
             .await
             .map_err(GeminiError::Transport)?;
+        // Connect BEFORE marking busy=true so a connect_to_target failure never strands a busy tab
+        let conn = match cdp.connect_to_target(&tid).await {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = self
+                    .tab_store
+                    .upsert(&tid, session_id, target_url, false, Some(&live_page_ids));
+                return Err(GeminiError::Transport(e));
+            }
+        };
         {
             let mut map = self.session_tabs.lock().await;
             map.insert(session_id.to_string(), tid.clone());
@@ -437,12 +451,12 @@ impl GeminiWebManager {
         let _ = self
             .tab_store
             .upsert(&tid, session_id, target_url, true, Some(&live_page_ids));
-
-        let conn = cdp
-            .connect_to_target(&tid)
-            .await
-            .map_err(GeminiError::Transport)?;
-        Ok((tid, conn, true))
+        let guard = BusyTabGuard {
+            tab_store: self.tab_store.clone(),
+            target_id: tid.clone(),
+            final_url: Some(target_url.to_string()),
+        };
+        Ok((tid, conn, true, guard))
     }
 
     async fn upload_images(
@@ -980,6 +994,21 @@ impl GeminiWebManager {
         }
 
         if !clicked {
+            // Ensure prompt_input has focus before Enter fallback (important for image-only prompts)
+            let refocus_expr = format!(
+                r#"(() => {{
+                    const cfg = {cfg};
+                    for (const s of cfg.prompt_input || []) {{
+                        try {{
+                            const el = document.querySelector(s);
+                            if (el) {{ el.focus(); return true; }}
+                        }} catch (_) {{}}
+                    }}
+                    return false;
+                }})()"#,
+                cfg = selectors_json
+            );
+            let _ = conn.evaluate_json(&refocus_expr).await;
             conn.press_enter().await.map_err(GeminiError::Transport)?;
         }
 
@@ -1372,7 +1401,7 @@ pub fn auth_required_error(url: &str, reason: &str) -> GeminiError {
     }
 }
 
-fn spawn_dedicated_chrome(args: &LaunchChromeArgs) -> Result<(PathBuf, PathBuf, PathBuf, u16), String> {
+fn spawn_dedicated_chrome(args: &LaunchChromeArgs) -> Result<(PathBuf, PathBuf, u16), String> {
     let (_, port) = parse_http_host_port(&args.cdp_url)?;
     let profile_dir = args.data_dir.join("chrome-profile");
     std::fs::create_dir_all(&profile_dir).map_err(|e| {
@@ -1382,8 +1411,6 @@ fn spawn_dedicated_chrome(args: &LaunchChromeArgs) -> Result<(PathBuf, PathBuf, 
             e
         )
     })?;
-
-    let persisted_path = save_persisted_cdp_url(&args.data_dir, &args.cdp_url)?;
 
     let chrome_exe = match &args.chrome_path {
         Some(p) => p.clone(),
@@ -1413,32 +1440,37 @@ fn spawn_dedicated_chrome(args: &LaunchChromeArgs) -> Result<(PathBuf, PathBuf, 
         .spawn()
         .map_err(|e| format!("Failed to spawn Chrome: {}", e))?;
 
-    Ok((chrome_exe, profile_dir, persisted_path, port))
+    Ok((chrome_exe, profile_dir, port))
 }
 
 pub async fn run_launch_chrome(args: &LaunchChromeArgs) -> Result<(), String> {
-    let (chrome_exe, profile_dir, persisted_path, port) = spawn_dedicated_chrome(args)?;
+    let (chrome_exe, profile_dir, port) = spawn_dedicated_chrome(args)?;
 
     println!("Launching Chrome: {}", chrome_exe.display());
     println!("  Profile dir : {}", profile_dir.display());
     println!("  CDP URL     : {}", args.cdp_url);
-    println!("  Config      : {}", persisted_path.display());
     println!("  Start URL   : {}", args.url);
     if args.background {
         println!("  Mode        : background (off-taskbar once CDP is ready)");
     }
 
-    if args.background {
-        let cdp = CdpClient::new(args.cdp_url.clone());
-        let mut ready = false;
-        for _ in 0..30 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if cdp.version().await.is_ok() {
-                ready = true;
-                break;
-            }
+    let cdp = CdpClient::new(args.cdp_url.clone());
+    let mut cdp_ready = false;
+    let poll_attempts = if args.background { 30 } else { 10 };
+    for _ in 0..poll_attempts {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if cdp.version().await.is_ok() {
+            cdp_ready = true;
+            break;
         }
-        if ready {
+    }
+
+    // Persist config.json only after Chrome spawned cleanly (and CDP confirmed when available)
+    let persisted_path = save_persisted_cdp_url(&args.data_dir, &args.cdp_url)?;
+    println!("  Config      : {}", persisted_path.display());
+
+    if args.background {
+        if cdp_ready {
             tokio::time::sleep(Duration::from_millis(500)).await;
             match crate::window_ctrl::hide_chrome_windows(&args.cdp_url, &args.data_dir) {
                 Ok(summary) => {

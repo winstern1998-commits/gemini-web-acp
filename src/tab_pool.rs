@@ -1,4 +1,4 @@
-use crate::lock::FileLock;
+use crate::lock::{atomic_replace_file, FileLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -79,6 +79,9 @@ impl ManagedTabStore {
     }
 
     pub fn list(&self) -> Vec<ManagedTab> {
+        let Ok(_lock) = FileLock::acquire(self.lock_path(), Duration::from_secs(5)) else {
+            return self.read_unlocked().tabs;
+        };
         self.read_unlocked().tabs
     }
 
@@ -87,6 +90,7 @@ impl ManagedTabStore {
         session_id: &str,
         live_target_ids: &HashSet<String>,
     ) -> Option<ManagedTab> {
+        let _lock = FileLock::acquire(self.lock_path(), Duration::from_secs(5)).ok();
         let state = self.read_unlocked();
         state
             .tabs
@@ -100,11 +104,7 @@ impl ManagedTabStore {
         live_target_ids: &HashSet<String>,
         max_open_tabs: usize,
     ) -> Result<Vec<String>, String> {
-        let _lock = FileLock::acquire(
-            self.lock_path(),
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-        )?;
+        let _lock = FileLock::acquire(self.lock_path(), Duration::from_secs(5))?;
         let mut state = self.read_unlocked();
         state.tabs.retain(|t| live_target_ids.contains(&t.target_id));
         let evict = select_tabs_to_evict(&state.tabs, live_target_ids, max_open_tabs);
@@ -120,11 +120,7 @@ impl ManagedTabStore {
         busy: bool,
         live_target_ids: Option<&HashSet<String>>,
     ) -> Result<(), String> {
-        let _lock = FileLock::acquire(
-            self.lock_path(),
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-        )?;
+        let _lock = FileLock::acquire(self.lock_path(), Duration::from_secs(5))?;
         let mut state = self.read_unlocked();
         if let Some(live) = live_target_ids {
             state
@@ -150,11 +146,7 @@ impl ManagedTabStore {
     }
 
     pub fn set_busy(&self, target_id: &str, busy: bool, url: Option<&str>) -> Result<(), String> {
-        let _lock = FileLock::acquire(
-            self.lock_path(),
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-        )?;
+        let _lock = FileLock::acquire(self.lock_path(), Duration::from_secs(5))?;
         let mut state = self.read_unlocked();
         if let Some(existing) = state.tabs.iter_mut().find(|t| t.target_id == target_id) {
             existing.busy = busy;
@@ -171,11 +163,7 @@ impl ManagedTabStore {
         if target_ids.is_empty() {
             return Ok(());
         }
-        let _lock = FileLock::acquire(
-            self.lock_path(),
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-        )?;
+        let _lock = FileLock::acquire(self.lock_path(), Duration::from_secs(5))?;
         let mut state = self.read_unlocked();
         let drop_set: HashSet<&str> = target_ids.iter().map(String::as_str).collect();
         state.tabs.retain(|t| !drop_set.contains(t.target_id.as_str()));
@@ -210,18 +198,7 @@ impl ManagedTabStore {
                 e
             )
         })?;
-        if std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&path);
-            std::fs::rename(&tmp, &path).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                format!(
-                    "Failed to commit managed-tabs.json '{}': {}",
-                    path.display(),
-                    e
-                )
-            })?;
-        }
-        Ok(())
+        atomic_replace_file(&tmp, &path)
     }
 }
 

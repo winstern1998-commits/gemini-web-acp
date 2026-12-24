@@ -41,9 +41,18 @@ impl Drop for MaterializedImages {
 }
 
 pub fn materialize_images(images: &[ImageAttachment]) -> Result<MaterializedImages, String> {
-    let mut file_paths = Vec::with_capacity(images.len());
-    let mut temp_files = Vec::new();
     let temp_root = std::env::temp_dir().join("gemini-web-acp-uploads");
+    materialize_images_in_dir(images, &temp_root)
+}
+
+pub fn materialize_images_in_dir(
+    images: &[ImageAttachment],
+    temp_root: &Path,
+) -> Result<MaterializedImages, String> {
+    let mut materialized = MaterializedImages {
+        file_paths: Vec::with_capacity(images.len()),
+        temp_files: Vec::new(),
+    };
 
     for img in images {
         match img {
@@ -54,10 +63,12 @@ pub fn materialize_images(images: &[ImageAttachment]) -> Result<MaterializedImag
                         path.display()
                     ));
                 }
-                file_paths.push(path.to_string_lossy().into_owned());
+                materialized
+                    .file_paths
+                    .push(path.to_string_lossy().into_owned());
             }
             ImageAttachment::Base64 { data, mime_type } => {
-                std::fs::create_dir_all(&temp_root).map_err(|e| {
+                std::fs::create_dir_all(temp_root).map_err(|e| {
                     format!(
                         "Failed to create temp upload dir '{}': {}",
                         temp_root.display(),
@@ -77,23 +88,69 @@ pub fn materialize_images(images: &[ImageAttachment]) -> Result<MaterializedImag
                         e
                     )
                 })?;
-                file_paths.push(out_path.to_string_lossy().into_owned());
-                temp_files.push(out_path);
+                // Push immediately so Drop cleans up earlier temp files if any subsequent image fails
+                materialized
+                    .file_paths
+                    .push(out_path.to_string_lossy().into_owned());
+                materialized.temp_files.push(out_path);
             }
         }
     }
 
-    Ok(MaterializedImages {
-        file_paths,
-        temp_files,
-    })
+    Ok(materialized)
+}
+
+/// Per-session active turn cancellation registry keyed by turn token (`Uuid`).
+/// Ensures an older cancelled turn finishing cleanup never clobbers a newer active turn's cancel handle.
+#[derive(Debug, Default)]
+pub struct ActiveCancelRegistry {
+    entries: HashMap<String, (Uuid, watch::Sender<bool>)>,
+}
+
+impl ActiveCancelRegistry {
+    pub fn register(&mut self, session_id: &str) -> (Uuid, watch::Receiver<bool>) {
+        let token = Uuid::new_v4();
+        let (tx, rx) = watch::channel(false);
+        if let Some((_, prev_tx)) = self.entries.insert(session_id.to_string(), (token, tx)) {
+            let _ = prev_tx.send(true);
+        }
+        (token, rx)
+    }
+
+    pub fn cancel(&self, session_id: &str) -> bool {
+        if let Some((_, tx)) = self.entries.get(session_id) {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_all(&self) {
+        for (_, tx) in self.entries.values() {
+            let _ = tx.send(true);
+        }
+    }
+
+    pub fn unregister(&mut self, session_id: &str, token: Uuid) -> bool {
+        if self.entries.get(session_id).map(|(t, _)| *t) == Some(token) {
+            self.entries.remove(session_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_active(&self, session_id: &str) -> bool {
+        self.entries.contains_key(session_id)
+    }
 }
 
 pub struct AcpServer {
     config: AppConfig,
     store: Arc<Mutex<SessionStore>>,
     web: Option<Arc<GeminiWebManager>>,
-    active_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    active_cancels: Arc<Mutex<ActiveCancelRegistry>>,
     out_tx: mpsc::UnboundedSender<String>,
 }
 
@@ -156,7 +213,7 @@ pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
         config,
         store: Arc::new(Mutex::new(store)),
         web,
-        active_cancels: Arc::new(Mutex::new(HashMap::new())),
+        active_cancels: Arc::new(Mutex::new(ActiveCancelRegistry::default())),
         out_tx,
     });
 
@@ -183,9 +240,7 @@ pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
     // Cancel any in-flight tasks on stdin EOF
     {
         let cancels = server.active_cancels.lock().await;
-        for tx in cancels.values() {
-            let _ = tx.send(true);
-        }
+        cancels.cancel_all();
     }
 
     drop(server);
@@ -433,9 +488,7 @@ impl AcpServer {
             "session/cancel" => {
                 if let Some(session_id) = params.get("sessionId").and_then(|v| v.as_str()) {
                     let cancels = self.active_cancels.lock().await;
-                    if let Some(tx) = cancels.get(session_id) {
-                        let _ = tx.send(true);
-                    }
+                    cancels.cancel(session_id);
                 }
                 if let Some(req_id) = id {
                     self.send_result(req_id, json!({}));
@@ -511,13 +564,10 @@ impl AcpServer {
             }
         };
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        {
+        let (turn_token, cancel_rx) = {
             let mut cancels = self.active_cancels.lock().await;
-            if let Some(prev) = cancels.insert(session_id.clone(), cancel_tx) {
-                let _ = prev.send(true);
-            }
-        }
+            cancels.register(&session_id)
+        };
 
         let outcome = if self.config.mock {
             self.run_mock_prompt(&rec.session_id, &payload, rec.model, cancel_rx)
@@ -530,7 +580,7 @@ impl AcpServer {
                     Ok(m) => Some(m),
                     Err(e) => {
                         let mut cancels = self.active_cancels.lock().await;
-                        cancels.remove(&session_id);
+                        cancels.unregister(&session_id, turn_token);
                         self.send_error(req_id, -32602, e, None);
                         return;
                     }
@@ -592,7 +642,7 @@ impl AcpServer {
 
         {
             let mut cancels = self.active_cancels.lock().await;
-            cancels.remove(&session_id);
+            cancels.unregister(&session_id, turn_token);
         }
 
         let history_user = if payload.images.is_empty() {
@@ -1075,21 +1125,28 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Pure-Rust standard/URL-safe base64 decoder (ignores ASCII whitespace).
+/// Pure-Rust standard/URL-safe base64 decoder (ignores ASCII whitespace, strictly validates padding).
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut buf = [0u8; 4];
     let mut count = 0usize;
     let mut pad = 0usize;
+    let mut finished_padded = false;
 
     for b in input.bytes() {
         if b.is_ascii_whitespace() {
             continue;
         }
+        if finished_padded {
+            return Err("Unexpected base64 data after padded quartet".to_string());
+        }
         if b == b'=' {
             buf[count] = 0;
             count += 1;
             pad += 1;
+            if pad > 2 {
+                return Err("Invalid base64 padding (more than 2 '=' characters)".to_string());
+            }
         } else {
             let v = match b {
                 b'A'..=b'Z' => b - b'A',
@@ -1113,12 +1170,17 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
             }
             if pad == 0 {
                 out.push((buf[2] << 6) | buf[3]);
+            } else {
+                finished_padded = true;
             }
             count = 0;
             pad = 0;
         }
     }
 
+    if pad > 0 {
+        return Err("Incomplete padded base64 quartet".to_string());
+    }
     if count == 2 {
         out.push((buf[0] << 2) | (buf[1] >> 4));
     } else if count == 3 {

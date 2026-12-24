@@ -1,6 +1,11 @@
+use crate::lock::{atomic_replace_file, FileLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::io::ErrorKind;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use uuid::Uuid;
 
 pub const COMPAT_VERSION: &str = "0.68.0";
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -31,18 +36,21 @@ pub fn save_persisted_cdp_url(data_dir: &Path, cdp_url: &str) -> Result<PathBuf,
             e
         )
     })?;
+    let _lock = FileLock::acquire(data_dir.join("config.lock"), Duration::from_secs(5))?;
     let path = data_dir.join("config.json");
     let mut cfg = load_persisted_config(data_dir).unwrap_or_default();
     cfg.cdp_url = Some(cdp_url.trim().to_string());
     let json = serde_json::to_string_pretty(&cfg)
         .map_err(|e| format!("Failed to serialize config.json: {}", e))?;
-    std::fs::write(&path, json).map_err(|e| {
+    let tmp = data_dir.join(format!("config.{}.tmp", Uuid::new_v4()));
+    std::fs::write(&tmp, json).map_err(|e| {
         format!(
-            "Failed to write config file '{}': {}",
-            path.display(),
+            "Failed to write temp config file '{}': {}",
+            tmp.display(),
             e
         )
     })?;
+    atomic_replace_file(&tmp, &path)?;
     Ok(path)
 }
 
@@ -108,8 +116,31 @@ pub fn pick_available_cdp_port(preferred_port: u16) -> u16 {
     preferred_port
 }
 
+/// Check whether `port` is genuinely free on localhost (IPv4 `127.0.0.1`, wildcard `0.0.0.0`,
+/// and IPv6 `[::1]` when available). Avoids Windows `SO_REUSEADDR`/wildcard false positives
+/// where binding `127.0.0.1` alone can succeed despite an active `0.0.0.0` or `[::1]` listener.
 pub fn is_local_port_free(port: u16) -> bool {
-    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    let probe_timeout = Duration::from_millis(80);
+    let v4_loopback = SocketAddr::from(([127, 0, 0, 1], port));
+    if TcpStream::connect_timeout(&v4_loopback, probe_timeout).is_ok() {
+        return false;
+    }
+    let v6_loopback = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+    if TcpStream::connect_timeout(&v6_loopback, probe_timeout).is_ok() {
+        return false;
+    }
+    if TcpListener::bind(("127.0.0.1", port)).is_err() {
+        return false;
+    }
+    if TcpListener::bind(("0.0.0.0", port)).is_err() {
+        return false;
+    }
+    match TcpListener::bind(("::1", port)) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::AddrInUse => return false,
+        Err(_) => {} // IPv6 disabled or unavailable on host
+    }
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

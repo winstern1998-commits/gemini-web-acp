@@ -1,5 +1,5 @@
 use crate::config::ModelChoice;
-use crate::lock::FileLock;
+use crate::lock::{atomic_replace_file, FileLock};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -83,11 +83,7 @@ impl SessionStore {
 
     pub fn load(&self, session_id: &str) -> Result<Option<SessionRecord>, String> {
         validate_session_id(session_id)?;
-        let _lock = FileLock::acquire(
-            self.lock_path(),
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-        )?;
+        let _lock = FileLock::acquire(self.lock_path(), Duration::from_secs(5))?;
         let index = self.read_index_unlocked()?;
         if let Some(rec) = index.sessions.get(session_id) {
             return Ok(Some(rec.clone()));
@@ -115,11 +111,7 @@ impl SessionStore {
     }
 
     pub fn list_all(&self) -> Result<Vec<SessionRecord>, String> {
-        let _lock = FileLock::acquire(
-            self.lock_path(),
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-        )?;
+        let _lock = FileLock::acquire(self.lock_path(), Duration::from_secs(5))?;
         let index = self.read_index_unlocked()?;
         Ok(index.sessions.into_values().collect())
     }
@@ -128,11 +120,7 @@ impl SessionStore {
     /// Concurrent processes updating different session IDs never clobber each other.
     pub fn save(&self, record: &SessionRecord) -> Result<(), String> {
         validate_session_id(&record.session_id)?;
-        let _lock = FileLock::acquire(
-            self.lock_path(),
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-        )?;
+        let _lock = FileLock::acquire(self.lock_path(), Duration::from_secs(5))?;
         let mut index = self.read_index_unlocked()?;
         let merged = match index.sessions.get(&record.session_id) {
             Some(existing) => merge_session_record(existing, record),
@@ -148,11 +136,7 @@ impl SessionStore {
         F: FnOnce(&mut SessionRecord),
     {
         validate_session_id(session_id)?;
-        let _lock = FileLock::acquire(
-            self.lock_path(),
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-        )?;
+        let _lock = FileLock::acquire(self.lock_path(), Duration::from_secs(5))?;
         let mut index = self.read_index_unlocked()?;
         if !index.sessions.contains_key(session_id) {
             let legacy_path = self.sessions_dir.join(format!("{}.json", session_id));
@@ -204,19 +188,7 @@ impl SessionStore {
                 e
             )
         })?;
-        if let Err(e) = std::fs::rename(&tmp_path, &path) {
-            let _ = std::fs::remove_file(&path);
-            std::fs::rename(&tmp_path, &path).map_err(|e2| {
-                let _ = std::fs::remove_file(&tmp_path);
-                format!(
-                    "Failed to commit sessions file '{}': {} / {}",
-                    path.display(),
-                    e,
-                    e2
-                )
-            })?;
-        }
-        Ok(())
+        atomic_replace_file(&tmp_path, &path)
     }
 }
 

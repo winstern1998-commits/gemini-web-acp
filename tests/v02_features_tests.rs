@@ -1,11 +1,13 @@
 use gemini_web_acp::acp::{
-    decode_base64, extract_prompt_payload, materialize_images, ImageAttachment,
+    decode_base64, extract_prompt_payload, materialize_images, materialize_images_in_dir,
+    ActiveCancelRegistry, ImageAttachment,
 };
-use gemini_web_acp::cli::{parse_args, Command};
+use gemini_web_acp::cli::{parse_args, Command, LaunchChromeArgs};
 use gemini_web_acp::config::{
-    pick_available_cdp_port, resolve_max_open_tabs, DeliveryMode, ModelChoice,
-    DEFAULT_MAX_OPEN_TABS,
+    is_local_port_free, load_persisted_config, pick_available_cdp_port, resolve_max_open_tabs,
+    save_persisted_cdp_url, DeliveryMode, ModelChoice, DEFAULT_MAX_OPEN_TABS,
 };
+use gemini_web_acp::gemini_web::run_launch_chrome;
 use gemini_web_acp::lock::FileLock;
 use gemini_web_acp::session::{SessionStore, TurnRecord};
 use gemini_web_acp::state_machine::{
@@ -39,6 +41,12 @@ fn parses_v02_flags_and_resolves_max_open_tabs_priority() {
     assert_eq!(resolve_max_open_tabs(None, Some(8), tmp.path()), 8);
     assert_eq!(resolve_max_open_tabs(Some(3), Some(8), tmp.path()), 3);
 
+    // Atomic save_persisted_cdp_url preserves existing max_open_tabs
+    save_persisted_cdp_url(tmp.path(), "http://127.0.0.1:9225").unwrap();
+    let cfg = load_persisted_config(tmp.path()).unwrap();
+    assert_eq!(cfg.cdp_url.as_deref(), Some("http://127.0.0.1:9225"));
+    assert_eq!(cfg.max_open_tabs, Some(4));
+
     let cmd = parse_args([
         "gemini-web-acp",
         "--acp",
@@ -63,36 +71,70 @@ fn parses_v02_flags_and_resolves_max_open_tabs_priority() {
 }
 
 #[test]
-fn port_picker_falls_back_when_preferred_port_is_occupied() {
-    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
-    let occupied_port = occupied.local_addr().unwrap().port();
-    let picked = pick_available_cdp_port(occupied_port);
-    assert_ne!(picked, occupied_port);
+fn port_checker_detects_loopback_and_wildcard_0_0_0_0_listeners() {
+    // 1. Loopback 127.0.0.1 listener
+    let occupied_v4 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_v4 = occupied_v4.local_addr().unwrap().port();
+    assert!(!is_local_port_free(port_v4));
+    let picked = pick_available_cdp_port(port_v4);
+    assert_ne!(picked, port_v4);
     assert!((9223..=9322).contains(&picked));
+
+    // 2. Wildcard 0.0.0.0 listener (crucial on Windows where binding 127.0.0.1 alone can falsely succeed)
+    let occupied_any = TcpListener::bind("0.0.0.0:0").unwrap();
+    let port_any = occupied_any.local_addr().unwrap().port();
+    assert!(
+        !is_local_port_free(port_any),
+        "0.0.0.0 listener on port {} must be detected as occupied",
+        port_any
+    );
 }
 
 #[test]
-fn file_lock_blocks_second_holder_and_recovers_stale_locks() {
+fn os_kernel_file_lock_enforces_mutual_exclusion_and_releases_on_drop() {
     let tmp = TempDir::new().unwrap();
-    let lock_path = tmp.path().join("test.lock");
+    let lock_path = tmp.path().join("kernel.lock");
 
-    let guard = FileLock::acquire(&lock_path, Duration::from_secs(1), Duration::from_secs(60))
-        .expect("first lock should succeed");
+    let guard = FileLock::acquire(&lock_path, Duration::from_secs(1))
+        .expect("first OS lock should succeed");
     assert!(lock_path.exists());
 
-    // Second acquire must time out while first holds it
-    let err = FileLock::acquire(&lock_path, Duration::from_millis(120), Duration::from_secs(60));
-    assert!(err.is_err());
+    // Second acquire must block and time out while first holds OS lock
+    let err = FileLock::acquire(&lock_path, Duration::from_millis(120));
+    assert!(err.is_err(), "second lock must fail while first is held");
 
     drop(guard);
-    assert!(!lock_path.exists());
+    // Lock file is intentionally NOT unlinked (prevents TOCTOU unlink races),
+    // yet kernel lock is immediately released for the next acquirer!
+    assert!(lock_path.exists());
+    let second = FileLock::acquire(&lock_path, Duration::from_secs(1))
+        .expect("lock must be immediately acquirable after drop");
+    drop(second);
+}
 
-    // Stale lock recovery (stale_after = 0)
-    std::fs::write(&lock_path, "pid=999999\n").unwrap();
-    let recovered = FileLock::acquire(&lock_path, Duration::from_secs(1), Duration::ZERO)
-        .expect("stale lock should be recovered");
-    drop(recovered);
-    assert!(!lock_path.exists());
+#[test]
+fn active_cancel_registry_prevents_old_turn_from_clobbering_newer_turn() {
+    let mut reg = ActiveCancelRegistry::default();
+
+    let (old_tok, old_rx) = reg.register("sess-1");
+    assert!(!*old_rx.borrow());
+
+    // Newer turn starts on same session before older turn finishes cleanup -> cancels old_rx
+    let (new_tok, new_rx) = reg.register("sess-1");
+    assert!(*old_rx.borrow(), "newer turn registration should signal older turn");
+    assert!(!*new_rx.borrow());
+
+    // Older turn finishes cleanup and calls unregister with its stale token -> MUST NOT remove new_tok!
+    assert!(!reg.unregister("sess-1", old_tok));
+    assert!(reg.is_active("sess-1"));
+
+    // Cancelling sess-1 must still reach the newer turn
+    assert!(reg.cancel("sess-1"));
+    assert!(*new_rx.borrow(), "newer turn must remain cancellable");
+
+    // Newer turn unregisters cleanly with its own token
+    assert!(reg.unregister("sess-1", new_tok));
+    assert!(!reg.is_active("sess-1"));
 }
 
 #[test]
@@ -144,7 +186,6 @@ fn extracts_and_materializes_acp_image_blocks_with_temp_cleanup() {
         ImageAttachment::Base64 { mime_type, .. } if mime_type == "image/webp"
     ));
 
-    // Verify base64 decode produces valid PNG magic header
     let decoded = decode_base64(TINY_PNG_B64).unwrap();
     assert_eq!(&decoded[..4], b"\x89PNG");
 
@@ -163,10 +204,70 @@ fn extracts_and_materializes_acp_image_blocks_with_temp_cleanup() {
             PathBuf::from(&mat.file_paths[2]),
         ];
     }
-    // Temp materialized files are deleted on Drop; original local image remains untouched
     assert!(!temp_paths[0].exists());
     assert!(!temp_paths[1].exists());
     assert!(local_img.exists());
+}
+
+#[test]
+fn materialize_images_cleans_up_earlier_temp_files_on_partial_failure() {
+    let tmp = TempDir::new().unwrap();
+    let imgs = vec![
+        ImageAttachment::Base64 {
+            data: TINY_PNG_B64.to_string(),
+            mime_type: "image/png".to_string(),
+        },
+        ImageAttachment::Base64 {
+            data: "!!!not-valid-base64!!!".to_string(),
+            mime_type: "image/png".to_string(),
+        },
+    ];
+
+    assert!(materialize_images_in_dir(&imgs, tmp.path()).is_err());
+
+    let remaining: Vec<PathBuf> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "partial failure leaked temp image files: {:?}",
+        remaining
+    );
+}
+
+#[test]
+fn decode_base64_strictly_validates_padding() {
+    assert_eq!(decode_base64("YQ==").unwrap(), b"a");
+    assert_eq!(decode_base64("YWI=").unwrap(), b"ab");
+    assert_eq!(decode_base64("YWJj").unwrap(), b"abc");
+    assert_eq!(decode_base64("YQ== \r\n ").unwrap(), b"a");
+
+    // Reject pad > 2
+    assert!(decode_base64("Y===").is_err());
+    assert!(decode_base64("====").is_err());
+    // Reject trailing data after a padded quartet
+    assert!(decode_base64("YQ==YQ==").is_err());
+    assert!(decode_base64("YWI=YWJj").is_err());
+    // Reject incomplete padded quartet
+    assert!(decode_base64("YQ=").is_err());
+}
+
+#[tokio::test]
+async fn launch_chrome_failure_does_not_prematurely_write_config_json() {
+    let tmp = TempDir::new().unwrap();
+    let args = LaunchChromeArgs {
+        cdp_url: "http://127.0.0.1:9299".to_string(),
+        data_dir: tmp.path().to_path_buf(),
+        chrome_path: Some(tmp.path().join("nonexistent-chrome.exe")),
+        url: "https://gemini.google.com/app".to_string(),
+        background: false,
+    };
+    assert!(run_launch_chrome(&args).await.is_err());
+    assert!(
+        !tmp.path().join("config.json").exists(),
+        "config.json must not be written when Chrome fails to launch"
+    );
 }
 
 #[test]
@@ -177,7 +278,7 @@ fn lru_eviction_closes_oldest_idle_managed_tabs_only() {
             session_id: "s1".to_string(),
             url: "https://gemini.google.com/app/1".to_string(),
             last_used_ms: 100,
-            busy: true, // MUST NOT be evicted even though oldest!
+            busy: true,
         },
         ManagedTab {
             target_id: "tab-idle-old".to_string(),
@@ -205,7 +306,7 @@ fn lru_eviction_closes_oldest_idle_managed_tabs_only() {
             session_id: "s5".to_string(),
             url: "https://gemini.google.com/app/5".to_string(),
             last_used_ms: 50,
-            busy: false, // Not in live_target_ids -> ignored
+            busy: false,
         },
     ];
 
@@ -221,13 +322,12 @@ fn lru_eviction_closes_oldest_idle_managed_tabs_only() {
     .map(String::from)
     .collect();
 
-    // Cap = 3 managed tabs; currently 4 live managed tabs -> adding 1 needs 2 evicted
     let evict = select_tabs_to_evict(&managed, &live, 3);
     assert_eq!(evict, vec!["tab-idle-old", "tab-idle-mid"]);
     assert!(!evict.contains(&"tab-busy-oldest".to_string()));
     assert!(!evict.contains(&"user-unmanaged-tab-1".to_string()));
 
-    // Verify ManagedTabStore persistence roundtrip
+    // Verify locked ManagedTabStore persistence roundtrip
     let tmp = TempDir::new().unwrap();
     let store = ManagedTabStore::new(tmp.path());
     store
@@ -236,6 +336,7 @@ fn lru_eviction_closes_oldest_idle_managed_tabs_only() {
     store
         .set_busy("t1", false, Some("https://gemini.google.com/app/a1"))
         .unwrap();
+    assert_eq!(store.list().len(), 1);
     let live2: HashSet<String> = ["t1".to_string()].into_iter().collect();
     let found = store.find_live_tab_for_session("s1", &live2).unwrap();
     assert!(!found.busy);
@@ -248,11 +349,9 @@ fn concurrent_session_store_merges_without_clobbering_other_sessions() {
     let store_a = SessionStore::new(tmp.path()).unwrap();
     let store_b = SessionStore::new(tmp.path()).unwrap();
 
-    // Two concurrent "processes" create distinct sessions in the same data_dir
     let mut s_a = store_a.create("D:/projA".to_string(), ModelChoice::Neon).unwrap();
     let mut s_b = store_b.create("D:/projB".to_string(), ModelChoice::Carbon).unwrap();
 
-    // Update both sessions via independent store instances
     s_a.conversation_url = Some("https://gemini.google.com/app/aaa".to_string());
     s_a.history.push(TurnRecord {
         user: "hi A".to_string(),
@@ -271,7 +370,6 @@ fn concurrent_session_store_merges_without_clobbering_other_sessions() {
     });
     store_b.save(&s_b).unwrap();
 
-    // Stale overwrite of s_a without history/url must NOT erase committed url/history
     let mut stale_a = s_a.clone();
     stale_a.conversation_url = None;
     stale_a.history.clear();
@@ -295,7 +393,6 @@ fn concurrent_session_store_merges_without_clobbering_other_sessions() {
 fn long_running_multistep_thinking_pause_never_prematurely_settles_empty() {
     let mut sm = ResponseCaptureMachine::with_stable_polls(DeliveryMode::Stream, 2);
 
-    // Phase 1: thinking step 1
     let step1 = DomSnapshot {
         is_generating: true,
         completion_confirmed: Some(false),
@@ -305,8 +402,6 @@ fn long_running_multistep_thinking_pause_never_prematurely_settles_empty() {
     };
     assert!(matches!(sm.step(&step1), StepOutcome::Continue(_)));
 
-    // Simulate 40 consecutive polls (8+ seconds) of quiet gap between tool steps where
-    // is_generating flickers false, markdown is empty, and completion_confirmed == Some(false)
     let tool_pause = DomSnapshot {
         is_generating: false,
         completion_confirmed: Some(false),
@@ -322,7 +417,6 @@ fn long_running_multistep_thinking_pause_never_prematurely_settles_empty() {
         );
     }
 
-    // Final answer arrives and completion_confirmed becomes Some(true)
     let done = DomSnapshot {
         is_generating: false,
         completion_confirmed: Some(true),
