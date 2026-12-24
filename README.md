@@ -19,7 +19,8 @@ gemini-web-acp.exe (Rust)
 
 ### 核心特性
 
-- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.8.3)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.8.4)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **Phase 2 确认卡片排除与回答后迟到思考块抑制（v0.8.4）**：在 Phase 2 DOM-to-Markdown 提取中自动排除交互式确认操作卡片，防止工具确认文本泄漏到最终回答；在最终回答开始输出后抑制迟到的 `agent_thought_chunk` 切分，同时在确认后新一轮工具调用时自动解除抑制，不阻塞后续思考周期。
 - **ACP 错误码语义修正、活动感知空闲超时与 UTF-8 边界加固（v0.8.3）**：将内部/超时错误规范映射为 `-32603`（保留 `-32000` 仅用于 `AUTH_REQUIRED`、`-32002` 用于 CDP 不可达）；引入基于流式活动（思考步骤/回答文本/权限卡片变化）的空闲超时（默认 `600s`）与总时长硬上限（默认 `3600s`），避免长任务被误判超时；同时加固 Markdown 链接解包器对多字节 UTF-8 转义字符的边界处理。
 - **Google Search / 重定向链接自动解包（v0.8.2）**：在 DOM-to-Markdown 转换及 `session/load` 历史回放时，自动剥离 Gemini Web 为内部自定义协议链接（如 `orca://`、`vscode://`）及嵌套 HTTP(S) 链接附加的 Google Search / 重定向前缀（如 `https://www.google.com/search?q=...`、`/url?q=...`），还原原始可点击链接。
 - **Task 模式实时思考与工具步骤流式输出（v0.8.1）**：针对 Gemini Web Task 模式（`[data-testid="spark-thinking-step"]` / `data-step-type`），在回复生成完成前实时增量流式推送中间推理与工具调用 `agent_thought_chunk`，并同步完善 v0.8.0 审批桥接细节（确认按钮标签优先匹配、确认后同行块替换与新增同时发生时的基线对齐、审批等待 10 分钟安全超时与防误取消、以及多张确认卡片附加说明的正序拼接）。
