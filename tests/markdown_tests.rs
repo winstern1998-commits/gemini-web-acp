@@ -528,3 +528,10 @@ fn streaming_block_diffing_emits_unwrapped_links_on_first_frame_with_zero_churn(
         other => panic!("expected Done, got {:?}", other),
     }
 }
+
+#[test]
+fn unwrap_google_links_handles_multibyte_utf8_escape_without_panic() {
+    let input = r"Check [a](foo\中) and [item](https://www.google.com/search?q=item:18) together.";
+    let output = gemini_web_acp::markdown::unwrap_google_links_in_markdown(input);
+    assert_eq!(output, r"Check [a](foo\中) and [item](item:18) together.");
+}

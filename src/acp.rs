@@ -2107,6 +2107,7 @@ mod v081_permission_tests {
             mock: true,
             auto_launch: false,
             turn_timeout_secs: 60,
+            turn_idle_timeout_secs: 60,
             max_open_tabs: 6,
         };
         let store = SessionStore::new(&config.data_dir).expect("temp session store");

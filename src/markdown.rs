@@ -1530,7 +1530,11 @@ fn unwrap_google_links_in_line(line: &str, out: &mut String) {
             while i < len && depth > 0 {
                 match bytes[i] {
                     b'\\' if i + 1 < len => {
-                        i += 2;
+                        if let Some(next_ch) = line[i + 1..].chars().next() {
+                            i += 1 + next_ch.len_utf8();
+                        } else {
+                            i += 1;
+                        }
                     }
                     b'(' => {
                         depth += 1;
