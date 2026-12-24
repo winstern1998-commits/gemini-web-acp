@@ -1,7 +1,7 @@
 use crate::config::{
     default_data_dir, resolve_cdp_url, resolve_default_model, resolve_default_session_mode,
-    resolve_max_open_tabs, AppConfig, DeliveryMode, ModelChoice, SessionMode,
-    DEFAULT_TURN_TIMEOUT_SECS,
+    resolve_max_open_tabs, resolve_turn_idle_timeout_secs, resolve_turn_timeout_secs, AppConfig,
+    DeliveryMode, ModelChoice, SessionMode,
 };
 use std::path::PathBuf;
 
@@ -33,6 +33,7 @@ pub struct AcpArgs {
     pub mock: bool,
     pub auto_launch: bool,
     pub turn_timeout_secs: u64,
+    pub turn_idle_timeout_secs: u64,
     pub max_open_tabs: usize,
 }
 
@@ -52,6 +53,7 @@ impl From<AcpArgs> for AppConfig {
             mock: a.mock,
             auto_launch: a.auto_launch,
             turn_timeout_secs: a.turn_timeout_secs,
+            turn_idle_timeout_secs: a.turn_idle_timeout_secs,
             max_open_tabs: a.max_open_tabs,
         }
     }
@@ -76,6 +78,8 @@ pub struct WindowControlArgs {
 pub struct DoctorArgs {
     pub cdp_url: String,
     pub default_session_mode: SessionMode,
+    pub turn_timeout_secs: u64,
+    pub turn_idle_timeout_secs: u64,
     pub selectors_path: Option<PathBuf>,
     pub workspace_contexts_path: Option<PathBuf>,
     pub workspace_context_enabled: bool,
@@ -145,8 +149,11 @@ where
     let env_turn_timeout = std::env::var("GEMINI_WEB_ACP_TURN_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(DEFAULT_TURN_TIMEOUT_SECS);
+        .filter(|&v| v > 0);
+
+    let env_turn_idle_timeout = std::env::var("GEMINI_WEB_ACP_TURN_IDLE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
 
     let env_max_tabs = std::env::var("GEMINI_WEB_ACP_MAX_OPEN_TABS")
         .ok()
@@ -163,7 +170,8 @@ where
     let mut data_dir = default_data_dir();
     let mut mock = false;
     let mut auto_launch = env_auto_launch;
-    let mut turn_timeout_secs = env_turn_timeout;
+    let mut cli_turn_timeout_secs: Option<u64> = None;
+    let mut cli_turn_idle_timeout_secs: Option<u64> = None;
     let mut cli_max_tabs: Option<usize> = None;
     let mut acp_flag = false;
     let mut approval_mode: Option<String> = None;
@@ -191,11 +199,18 @@ where
             }
             "--turn-timeout-secs" => {
                 let val = next_val(tokens, &mut i, "--turn-timeout-secs")?;
-                turn_timeout_secs = val
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|&v| v > 0)
-                    .ok_or_else(|| format!("Invalid --turn-timeout-secs value '{}'", val))?;
+                cli_turn_timeout_secs = Some(
+                    val.parse::<u64>()
+                        .ok()
+                        .filter(|&v| v > 0)
+                        .ok_or_else(|| format!("Invalid --turn-timeout-secs value '{}'", val))?,
+                );
+            }
+            "--turn-idle-timeout-secs" => {
+                let val = next_val(tokens, &mut i, "--turn-idle-timeout-secs")?;
+                cli_turn_idle_timeout_secs = Some(val.parse::<u64>().map_err(|_| {
+                    format!("Invalid --turn-idle-timeout-secs value '{}'", val)
+                })?);
             }
             "--max-open-tabs" => {
                 let val = next_val(tokens, &mut i, "--max-open-tabs")?;
@@ -287,13 +302,19 @@ where
                         "--chrome-path" => chrome_path = Some(PathBuf::from(val)),
                         "--url" => launch_url = val.to_string(),
                         "--turn-timeout-secs" => {
-                            turn_timeout_secs = val
-                                .parse::<u64>()
-                                .ok()
-                                .filter(|&v| v > 0)
-                                .ok_or_else(|| {
-                                    format!("Invalid --turn-timeout-secs value '{}'", val)
-                                })?;
+                            cli_turn_timeout_secs = Some(
+                                val.parse::<u64>()
+                                    .ok()
+                                    .filter(|&v| v > 0)
+                                    .ok_or_else(|| {
+                                        format!("Invalid --turn-timeout-secs value '{}'", val)
+                                    })?,
+                            );
+                        }
+                        "--turn-idle-timeout-secs" => {
+                            cli_turn_idle_timeout_secs = Some(val.parse::<u64>().map_err(|_| {
+                                format!("Invalid --turn-idle-timeout-secs value '{}'", val)
+                            })?);
                         }
                         "--max-open-tabs" => {
                             cli_max_tabs = Some(
@@ -344,6 +365,10 @@ where
     let default_model = resolve_default_model(cli_default_model, env_model, &data_dir);
     let default_session_mode =
         resolve_default_session_mode(cli_session_mode, env_session_mode, &data_dir);
+    let turn_timeout_secs =
+        resolve_turn_timeout_secs(cli_turn_timeout_secs, env_turn_timeout, &data_dir);
+    let turn_idle_timeout_secs =
+        resolve_turn_idle_timeout_secs(cli_turn_idle_timeout_secs, env_turn_idle_timeout, &data_dir);
 
     match subcommand.as_deref() {
         Some("launch-chrome") => Ok(Command::LaunchChrome(LaunchChromeArgs {
@@ -364,6 +389,8 @@ where
         Some("doctor") => Ok(Command::Doctor(DoctorArgs {
             cdp_url,
             default_session_mode,
+            turn_timeout_secs,
+            turn_idle_timeout_secs,
             selectors_path,
             workspace_contexts_path,
             workspace_context_enabled,
@@ -395,6 +422,7 @@ where
                 mock,
                 auto_launch: auto_launch && !mock,
                 turn_timeout_secs,
+                turn_idle_timeout_secs,
                 max_open_tabs,
             }))
         }
@@ -437,7 +465,8 @@ OPTIONS:
       --data-dir <PATH>             Persistent data directory (default: %LOCALAPPDATA%\gemini-web-acp)
       --background                  (launch-chrome) Hide dedicated Chrome off-taskbar once CDP is ready
       --no-auto-launch              Disable automatic background Chrome launch (env: GEMINI_WEB_ACP_AUTO_LAUNCH=0)
-      --turn-timeout-secs <SECS>    Max seconds per turn (default: 900, env: GEMINI_WEB_ACP_TURN_TIMEOUT_SECS)
+      --turn-timeout-secs <SECS>      Max total seconds per turn (default: 3600, env: GEMINI_WEB_ACP_TURN_TIMEOUT_SECS)
+      --turn-idle-timeout-secs <SECS> Max idle seconds without new progress; 0 disables (default: 600, env: GEMINI_WEB_ACP_TURN_IDLE_TIMEOUT_SECS)
       --max-open-tabs <N>           Max managed Gemini tabs before LRU recycling (default: 6, env: GEMINI_WEB_ACP_MAX_OPEN_TABS)
       --mock                        Run built-in mock backend without Chrome
 

@@ -50,6 +50,114 @@ pub struct PromptRunResult {
     pub conversation_url: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnTimeoutKind {
+    Idle { idle_timeout_secs: u64 },
+    Total { total_timeout_secs: u64 },
+}
+
+impl TurnTimeoutKind {
+    pub fn to_error_message(&self) -> String {
+        match self {
+            Self::Idle { idle_timeout_secs } => format!(
+                "Timed out after {}s with no new progress from Gemini Web",
+                idle_timeout_secs
+            ),
+            Self::Total { total_timeout_secs } => format!(
+                "Timed out after {}s total waiting for Gemini Web response",
+                total_timeout_secs
+            ),
+        }
+    }
+}
+
+/// Tracks both the activity-based idle timeout and the hard total wall-clock cap
+/// for a Gemini Web turn, pausing cleanly while awaiting user permission input.
+#[derive(Debug, Clone)]
+pub struct TurnTimeoutTracker {
+    total_timeout_secs: u64,
+    idle_timeout_secs: u64,
+    hard_deadline: std::time::Instant,
+    last_activity: std::time::Instant,
+}
+
+impl TurnTimeoutTracker {
+    pub fn new(
+        now: std::time::Instant,
+        total_timeout_secs: u64,
+        idle_timeout_secs: u64,
+    ) -> Self {
+        Self {
+            total_timeout_secs,
+            idle_timeout_secs,
+            hard_deadline: now + Duration::from_secs(total_timeout_secs),
+            last_activity: now,
+        }
+    }
+
+    /// Record meaningful progress from Gemini Web (resets the idle timeout clock).
+    pub fn record_activity(&mut self, now: std::time::Instant) {
+        if now > self.last_activity {
+            self.last_activity = now;
+        }
+    }
+
+    /// Account for time spent paused waiting on user input (e.g. `session/request_permission`).
+    /// Extends the hard total deadline by `paused` and resets `last_activity` to `now`.
+    pub fn record_user_wait(&mut self, paused: Duration, now: std::time::Instant) {
+        self.hard_deadline += paused;
+        self.record_activity(now);
+    }
+
+    /// Check whether either the hard total cap or the activity-based idle timeout has expired.
+    pub fn check_expired(&self, now: std::time::Instant) -> Option<TurnTimeoutKind> {
+        if now >= self.hard_deadline {
+            return Some(TurnTimeoutKind::Total {
+                total_timeout_secs: self.total_timeout_secs,
+            });
+        }
+        if self.idle_timeout_secs > 0
+            && now.saturating_duration_since(self.last_activity)
+                >= Duration::from_secs(self.idle_timeout_secs)
+        {
+            return Some(TurnTimeoutKind::Idle {
+                idle_timeout_secs: self.idle_timeout_secs,
+            });
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotActivitySignature {
+    url: String,
+    turn_id: Option<String>,
+    thought_heading: Option<String>,
+    thought_items: Vec<String>,
+    thought_complete: bool,
+    response_html: String,
+    response_blocks_html: Vec<String>,
+    confirmation_card_fp: Option<String>,
+}
+
+impl SnapshotActivitySignature {
+    fn from_snapshot(s: &DomSnapshot) -> Self {
+        Self {
+            url: s.url.clone(),
+            turn_id: s.turn_id.clone(),
+            thought_heading: s.thought_heading.clone(),
+            thought_items: s.thought_items.clone(),
+            thought_complete: s.thought_complete,
+            response_html: s.response_html.clone(),
+            response_blocks_html: s.response_blocks_html.clone(),
+            confirmation_card_fp: s
+                .active_confirmation_card
+                .as_ref()
+                .map(|c| c.fingerprint.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct TurnBaseline {
     turn_count: usize,
@@ -84,12 +192,14 @@ pub struct GeminiWebManager {
     delivery_mode: DeliveryMode,
     auto_launch: bool,
     turn_timeout_secs: u64,
+    turn_idle_timeout_secs: u64,
     max_open_tabs: usize,
     tab_store: ManagedTabStore,
     session_tabs: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl GeminiWebManager {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cdp_url: String,
         data_dir: PathBuf,
@@ -97,6 +207,7 @@ impl GeminiWebManager {
         delivery_mode: DeliveryMode,
         auto_launch: bool,
         turn_timeout_secs: u64,
+        turn_idle_timeout_secs: u64,
         max_open_tabs: usize,
     ) -> Self {
         let tab_store = ManagedTabStore::new(&data_dir);
@@ -107,6 +218,7 @@ impl GeminiWebManager {
             delivery_mode,
             auto_launch,
             turn_timeout_secs: turn_timeout_secs.max(30),
+            turn_idle_timeout_secs,
             max_open_tabs: max_open_tabs.max(1),
             tab_store,
             session_tabs: Arc::new(Mutex::new(HashMap::new())),
@@ -290,8 +402,12 @@ impl GeminiWebManager {
         // Poll two-phase DOM state machine
         let mut machine = ResponseCaptureMachine::new(self.delivery_mode);
         let mut captured_url = existing_conversation_url.map(|s| s.to_string());
-        let mut deadline =
-            tokio::time::Instant::now() + Duration::from_secs(self.turn_timeout_secs);
+        let mut timeout_tracker = TurnTimeoutTracker::new(
+            std::time::Instant::now(),
+            self.turn_timeout_secs,
+            self.turn_idle_timeout_secs,
+        );
+        let mut last_snapshot_sig: Option<SnapshotActivitySignature> = None;
         let mut extra_markdown_notes: Vec<String> = Vec::new();
 
         loop {
@@ -301,11 +417,8 @@ impl GeminiWebManager {
                 return Err(GeminiError::Cancelled);
             }
 
-            if tokio::time::Instant::now() >= deadline {
-                return Err(GeminiError::Internal(format!(
-                    "Timed out after {}s waiting for Gemini Web response",
-                    self.turn_timeout_secs
-                )));
+            if let Some(kind) = timeout_tracker.check_expired(std::time::Instant::now()) {
+                return Err(GeminiError::Internal(kind.to_error_message()));
             }
 
             let snapshot = self
@@ -313,9 +426,21 @@ impl GeminiWebManager {
                 .await
                 .map_err(GeminiError::Transport)?;
 
+            let poll_now = std::time::Instant::now();
+            let snap_sig = SnapshotActivitySignature::from_snapshot(&snapshot);
+            if let Some(prev) = &last_snapshot_sig {
+                if *prev != snap_sig {
+                    timeout_tracker.record_activity(poll_now);
+                    last_snapshot_sig = Some(snap_sig);
+                }
+            } else {
+                last_snapshot_sig = Some(snap_sig);
+            }
+
             // Capture redirected conversation URL (/app/<chat_id>)
             if is_conversation_url(&snapshot.url) && captured_url.as_deref() != Some(&snapshot.url)
             {
+                timeout_tracker.record_activity(poll_now);
                 captured_url = Some(snapshot.url.clone());
                 busy_guard.set_url(snapshot.url.clone());
                 on_conversation_url(snapshot.url.clone());
@@ -326,11 +451,15 @@ impl GeminiWebManager {
                     return Err(auth_required_error(&snapshot.url, &reason));
                 }
                 StepOutcome::Continue(events) => {
+                    if !events.is_empty() {
+                        timeout_tracker.record_activity(poll_now);
+                    }
                     for ev in events {
                         on_event(ev);
                     }
                 }
                 StepOutcome::ConfirmationRequired { events, card } => {
+                    timeout_tracker.record_activity(poll_now);
                     // 1. Flush any preceding response text / card summary chunks to Orca first
                     for ev in events {
                         on_event(ev);
@@ -352,9 +481,9 @@ impl GeminiWebManager {
                     }
 
                     // 2. Pause turn settlement and invoke Orca's native session/request_permission UI
-                    let wait_started = tokio::time::Instant::now();
+                    let wait_started = std::time::Instant::now();
                     let decision = on_confirmation(card.clone(), cancel_rx.clone()).await;
-                    deadline += wait_started.elapsed();
+                    timeout_tracker.record_user_wait(wait_started.elapsed(), std::time::Instant::now());
 
                     match decision {
                         PermissionDecision::Confirm => {
@@ -2381,6 +2510,16 @@ pub async fn run_doctor(args: &DoctorArgs) -> Result<(), String> {
         "Default session mode: {}",
         args.default_session_mode.as_str()
     );
+    println!(
+        "Timeouts : {}s total / {}s idle{}",
+        args.turn_timeout_secs,
+        args.turn_idle_timeout_secs,
+        if args.turn_idle_timeout_secs == 0 {
+            " (disabled)"
+        } else {
+            ""
+        }
+    );
     if let Some(cfg) = load_persisted_config(&args.data_dir) {
         let mut details = Vec::new();
         if let Some(saved) = cfg.cdp_url {
@@ -2391,6 +2530,12 @@ pub async fn run_doctor(args: &DoctorArgs) -> Result<(), String> {
         }
         if let Some(sm) = cfg.default_session_mode {
             details.push(format!("default_session_mode={}", sm.as_str()));
+        }
+        if let Some(t) = cfg.turn_timeout_secs {
+            details.push(format!("turn_timeout_secs={}", t));
+        }
+        if let Some(idle) = cfg.turn_idle_timeout_secs {
+            details.push(format!("turn_idle_timeout_secs={}", idle));
         }
         if let Some(tabs) = cfg.max_open_tabs {
             details.push(format!("max_open_tabs={}", tabs));

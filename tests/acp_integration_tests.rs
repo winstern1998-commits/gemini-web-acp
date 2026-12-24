@@ -407,7 +407,7 @@ fn cdp_unreachable_returns_non_401_transport_error_code() {
     let code = err_resp["error"]["code"].as_i64().expect("error code");
     assert_eq!(
         code, -32002,
-        "CDP unreachable must return -32002 (NOT 401 auth error): {:?}",
+        "CDP unreachable must return -32002 (NOT -32000 auth error): {:?}",
         err_resp
     );
     assert_eq!(err_resp["error"]["data"]["kind"], "cdp_unreachable");

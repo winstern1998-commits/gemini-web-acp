@@ -19,6 +19,39 @@ pub const PERM_OPTION_CONFIRM: &str = "confirm";
 pub const PERM_OPTION_CANCEL: &str = "cancel";
 pub const PERM_OPTION_SHOW_CHROME: &str = "show_chrome";
 
+/// Standard JSON-RPC 2.0 Internal Error (used for timeouts and internal failures).
+pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
+/// ACP v1 reserved `AUTH_REQUIRED` error code (triggers Orca login/auth prompt).
+pub const ACP_AUTH_REQUIRED_ERROR: i64 = -32000;
+/// Custom JSON-RPC server error for Chrome CDP transport/connectivity failures.
+pub const ACP_TRANSPORT_ERROR: i64 = -32002;
+
+/// Maps a `GeminiError` (other than `Cancelled`, which resolves to `stopReason: "cancelled"`)
+/// into `(code, message, data)` for ACP v1 JSON-RPC 2.0 error responses.
+pub fn map_gemini_error_to_rpc(
+    err: GeminiError,
+    active_cdp_url: &str,
+) -> Option<(i64, String, Option<Value>)> {
+    match err {
+        GeminiError::Cancelled => None,
+        GeminiError::AuthRequired {
+            message,
+            url,
+            reason,
+        } => Some((
+            ACP_AUTH_REQUIRED_ERROR,
+            message,
+            Some(json!({ "kind": "auth_required", "url": url, "reason": reason })),
+        )),
+        GeminiError::Transport(msg) => Some((
+            ACP_TRANSPORT_ERROR,
+            msg,
+            Some(json!({ "kind": "cdp_unreachable", "cdpUrl": active_cdp_url })),
+        )),
+        GeminiError::Internal(msg) => Some((JSONRPC_INTERNAL_ERROR, msg, None)),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageAttachment {
     Base64 { data: String, mime_type: String },
@@ -362,11 +395,12 @@ pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
     } else {
         let loaded = SelectorsConfig::load(config.selectors_path.as_deref(), &config.data_dir)?;
         eprintln!(
-            "[gemini-web-acp] starting ACP v1 stdio server (cdp={}, auto_launch={}, max_open_tabs={}, turn_timeout={}s, delivery={}, default_model={}, default_session_mode={}, selectors={}, data_dir={})",
+            "[gemini-web-acp] starting ACP v1 stdio server (cdp={}, auto_launch={}, max_open_tabs={}, turn_timeout={}s, turn_idle_timeout={}s, delivery={}, default_model={}, default_session_mode={}, selectors={}, data_dir={})",
             config.cdp_url,
             config.auto_launch,
             config.max_open_tabs,
             config.turn_timeout_secs,
+            config.turn_idle_timeout_secs,
             config.delivery_mode.as_str(),
             config.default_model.as_str(),
             config.default_session_mode.as_str(),
@@ -380,6 +414,7 @@ pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
             config.delivery_mode,
             config.auto_launch,
             config.turn_timeout_secs,
+            config.turn_idle_timeout_secs,
             config.max_open_tabs,
         )))
     };
@@ -1080,52 +1115,50 @@ impl AcpServer {
             Err(GeminiError::Cancelled) => {
                 self.send_result(req_id, json!({ "stopReason": "cancelled" }));
             }
-            Err(GeminiError::AuthRequired {
-                message,
-                url,
-                reason,
-            }) => {
+            Err(err @ GeminiError::AuthRequired { .. }) => {
                 let active_cdp = if let Some(web) = &self.web {
                     web.current_cdp_url().await
                 } else {
                     self.config.cdp_url.clone()
                 };
-                match crate::window_ctrl::show_chrome_windows(&active_cdp, &self.config.data_dir) {
-                    Ok(summary) => {
-                        eprintln!(
-                            "[gemini-web-acp] auth required (401): auto-revealed {} dedicated Chrome window(s)",
-                            summary.affected_windows
-                        );
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[gemini-web-acp] auth required (401): could not auto-reveal Chrome window: {}",
-                            e
-                        );
+                if !self.config.mock {
+                    match crate::window_ctrl::show_chrome_windows(&active_cdp, &self.config.data_dir) {
+                        Ok(summary) => {
+                            eprintln!(
+                                "[gemini-web-acp] auth required ({}): auto-revealed {} dedicated Chrome window(s)",
+                                ACP_AUTH_REQUIRED_ERROR,
+                                summary.affected_windows
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[gemini-web-acp] auth required ({}): could not auto-reveal Chrome window: {}",
+                                ACP_AUTH_REQUIRED_ERROR,
+                                e
+                            );
+                        }
                     }
                 }
-                self.send_error(
-                    req_id,
-                    401,
-                    message,
-                    Some(json!({ "kind": "auth_required", "url": url, "reason": reason })),
-                );
+                if let Some((code, message, data)) = map_gemini_error_to_rpc(err, &active_cdp) {
+                    self.send_error(req_id, code, message, data);
+                }
             }
-            Err(GeminiError::Transport(msg)) => {
+            Err(err @ GeminiError::Transport(_)) => {
                 let active_cdp = if let Some(web) = &self.web {
                     web.current_cdp_url().await
                 } else {
                     self.config.cdp_url.clone()
                 };
-                self.send_error(
-                    req_id,
-                    -32002,
-                    msg,
-                    Some(json!({ "kind": "cdp_unreachable", "cdpUrl": active_cdp })),
-                );
+                if let Some((code, message, data)) = map_gemini_error_to_rpc(err, &active_cdp) {
+                    self.send_error(req_id, code, message, data);
+                }
             }
-            Err(GeminiError::Internal(msg)) => {
-                self.send_error(req_id, -32000, msg, None);
+            Err(err @ GeminiError::Internal(_)) => {
+                if let Some((code, message, data)) =
+                    map_gemini_error_to_rpc(err, &self.config.cdp_url)
+                {
+                    self.send_error(req_id, code, message, data);
+                }
             }
         }
     }
@@ -1141,6 +1174,19 @@ impl AcpServer {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(60);
+
+        if payload.text.contains("[mock-timeout]") {
+            return Err(GeminiError::Internal(
+                "Timed out after 600s with no new progress from Gemini Web".to_string(),
+            ));
+        }
+
+        if payload.text.contains("[mock-auth-required]") {
+            return Err(crate::gemini_web::auth_required_error(
+                "https://accounts.google.com/v3/signin",
+                "Redirected to authentication URL: accounts.google.com",
+            ));
+        }
 
         let trigger_mock_confirm = payload.text.contains("[mock-confirm]")
             || std::env::var("GEMINI_WEB_ACP_MOCK_CONFIRM")
