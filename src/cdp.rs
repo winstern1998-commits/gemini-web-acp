@@ -2,7 +2,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
@@ -300,23 +300,16 @@ async fn cdp_http_get(base_url: &str, path: &str) -> Result<String, String> {
         .await
         .map_err(|e| format!("Failed writing CDP HTTP request: {}", e))?;
 
-    let mut buf = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf))
-        .await
-        .map_err(|_| format!("Timed out reading CDP HTTP response from {}{}", base_url, path))?
-        .map_err(|e| format!("Failed reading CDP HTTP response: {}", e))?;
+    let (status_code, body) =
+        tokio::time::timeout(Duration::from_secs(5), read_http_response(&mut stream))
+            .await
+            .map_err(|_| {
+                format!(
+                    "Timed out reading CDP HTTP response from {}{}",
+                    base_url, path
+                )
+            })??;
 
-    let raw = String::from_utf8_lossy(&buf);
-    let (head, body) = raw
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| format!("Malformed HTTP response from {}{}", base_url, path))?;
-
-    let status_line = head.lines().next().unwrap_or("");
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
     if !(200..300).contains(&status_code) {
         return Err(format!(
             "CDP HTTP {}{} returned status {}: {}",
@@ -324,38 +317,164 @@ async fn cdp_http_get(base_url: &str, path: &str) -> Result<String, String> {
         ));
     }
 
-    let is_chunked = head.lines().any(|l| {
-        let lower = l.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
-
-    if is_chunked {
-        decode_chunked_body(body)
-    } else {
-        Ok(body.to_string())
-    }
+    Ok(body)
 }
 
-fn decode_chunked_body(raw: &str) -> Result<String, String> {
-    let mut out = String::new();
-    let mut rest = raw;
-    loop {
-        let (size_line, after) = match rest.split_once("\r\n") {
-            Some(parts) => parts,
-            None => break,
-        };
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_hex, 16)
-            .map_err(|e| format!("Invalid chunked encoding size '{}': {}", size_hex, e))?;
-        if size == 0 {
-            break;
+/// Read an HTTP/1.x response respecting `Content-Length` and `Transfer-Encoding: chunked`
+/// without waiting for TCP EOF (Chrome's DevTools HTTP server keeps connections open).
+pub async fn read_http_response<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<(u16, String), String> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+
+    let header_end = loop {
+        if let Some(pos) = find_crlf_crlf(&buf) {
+            break pos;
         }
-        if after.len() < size {
-            out.push_str(after);
-            break;
+        let n = reader
+            .read(&mut tmp)
+            .await
+            .map_err(|e| format!("Failed reading CDP HTTP response: {}", e))?;
+        if n == 0 {
+            return Err("Malformed HTTP response: EOF before headers completed".to_string());
         }
-        out.push_str(&after[..size]);
-        rest = after[size..].strip_prefix("\r\n").unwrap_or(&after[size..]);
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut body_buf = buf[header_end + 4..].to_vec();
+
+    let status_line = head.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("Malformed HTTP status line: '{}'", status_line))?;
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            let lower = name.trim().to_ascii_lowercase();
+            let val = value.trim();
+            if lower == "content-length" {
+                if let Ok(len) = val.parse::<usize>() {
+                    content_length = Some(len);
+                }
+            } else if lower == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+        }
     }
+
+    let body_bytes = if is_chunked {
+        read_chunked_body(reader, body_buf).await?
+    } else if let Some(expected_len) = content_length {
+        while body_buf.len() < expected_len {
+            let n = reader
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("Failed reading CDP HTTP body: {}", e))?;
+            if n == 0 {
+                return Err(format!(
+                    "Unexpected EOF reading HTTP body: got {} of {} bytes",
+                    body_buf.len(),
+                    expected_len
+                ));
+            }
+            body_buf.extend_from_slice(&tmp[..n]);
+        }
+        body_buf.truncate(expected_len);
+        body_buf
+    } else {
+        loop {
+            let n = reader
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("Failed reading CDP HTTP body: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            body_buf.extend_from_slice(&tmp[..n]);
+        }
+        body_buf
+    };
+
+    let body = String::from_utf8_lossy(&body_bytes).into_owned();
+    Ok((status_code, body))
+}
+
+async fn read_chunked_body<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    mut buf: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    let mut tmp = [0u8; 4096];
+
+    loop {
+        // Ensure we have the chunk-size line terminated by CRLF
+        let line_end = loop {
+            if let Some(rel) = find_crlf(&buf[cursor..]) {
+                break cursor + rel;
+            }
+            let n = reader
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("Failed reading chunked HTTP body: {}", e))?;
+            if n == 0 {
+                return Err("Unexpected EOF reading chunked size line".to_string());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+
+        let size_line = String::from_utf8_lossy(&buf[cursor..line_end]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|e| format!("Invalid chunked encoding size '{}': {}", size_hex, e))?;
+        cursor = line_end + 2;
+
+        if chunk_size == 0 {
+            // Read optional trailer headers / terminating CRLF
+            while buf.len().saturating_sub(cursor) < 2 {
+                let n = reader
+                    .read(&mut tmp)
+                    .await
+                    .map_err(|e| format!("Failed reading chunked trailer: {}", e))?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            break;
+        }
+
+        // Ensure full chunk payload + trailing CRLF are buffered
+        let needed = cursor + chunk_size + 2;
+        while buf.len() < needed {
+            let n = reader
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("Failed reading chunked payload: {}", e))?;
+            if n == 0 {
+                return Err("Unexpected EOF inside chunked HTTP payload".to_string());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+
+        out.extend_from_slice(&buf[cursor..cursor + chunk_size]);
+        cursor += chunk_size + 2;
+    }
+
     Ok(out)
+}
+
+fn find_crlf_crlf(data: &[u8]) -> Option<usize> {
+    data.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn find_crlf(data: &[u8]) -> Option<usize> {
+    data.windows(2).position(|w| w == b"\r\n")
 }

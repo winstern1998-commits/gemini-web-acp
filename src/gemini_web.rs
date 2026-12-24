@@ -850,7 +850,16 @@ pub fn run_launch_chrome(args: &LaunchChromeArgs) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Failed to spawn Chrome: {}", e))?;
 
-    println!("Chrome launched. Sign in to Gemini Web if prompted, then run 'gemini-web-acp doctor'.");
+    if port != 9222 {
+        println!(
+            "Chrome launched. Sign in to Gemini Web if prompted, then run 'gemini-web-acp doctor --cdp-url http://127.0.0.1:{}'.",
+            port
+        );
+    } else {
+        println!(
+            "Chrome launched. Sign in to Gemini Web if prompted, then run 'gemini-web-acp doctor'."
+        );
+    }
     Ok(())
 }
 
@@ -934,7 +943,11 @@ pub async fn run_doctor(args: &DoctorArgs) -> Result<(), String> {
                     for (const s of cfg.model_picker_button || []) {{
                         try {{
                             const el = document.querySelector(s);
-                            if (el) {{ modelText = (el.innerText || el.textContent || '').trim(); break; }}
+                            if (el) {{
+                                const raw = (el.innerText || el.textContent || '');
+                                modelText = raw.replace(/keyboard_arrow_down/gi, '').replace(/\s+/g, ' ').trim();
+                                break;
+                            }}
                         }} catch (_) {{}}
                     }}
                     return {{ hasPrompt, authUrl, authDom, modelText }};
