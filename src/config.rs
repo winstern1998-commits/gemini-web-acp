@@ -242,6 +242,8 @@ pub struct AppConfig {
     pub selectors_path: Option<PathBuf>,
     pub workspace_contexts_path: Option<PathBuf>,
     pub workspace_context_enabled: bool,
+    pub env_bridge_node: Option<String>,
+    pub env_per_turn_prefix: Option<String>,
     pub data_dir: PathBuf,
     pub mock: bool,
     pub auto_launch: bool,

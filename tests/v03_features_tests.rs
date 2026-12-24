@@ -20,21 +20,25 @@ fn version_string_reports_v030_and_orca_compat() {
 #[test]
 fn workspace_contexts_matching_longest_prefix_case_insensitive_and_boundary_safe() {
     let cfg = WorkspaceContextsConfig {
+        default: None,
         rules: vec![
             WorkspaceContextRule {
                 path: r"D:\Projects".to_string(),
-                prefix: Some("Generic project rule".to_string()),
-                include_cwd: false,
+                first_turn_prefix: Some("Generic project rule".to_string()),
+                include_cwd: Some(false),
+                ..Default::default()
             },
             WorkspaceContextRule {
                 path: r"D:\Projects\App".to_string(),
-                prefix: Some("Specific app rule".to_string()),
-                include_cwd: true,
+                first_turn_prefix: Some("Specific app rule".to_string()),
+                include_cwd: Some(true),
+                ..Default::default()
             },
             WorkspaceContextRule {
                 path: r"D:\Proj".to_string(),
-                prefix: Some("Wrong boundary rule".to_string()),
-                include_cwd: false,
+                first_turn_prefix: Some("Wrong boundary rule".to_string()),
+                include_cwd: Some(false),
+                ..Default::default()
             },
         ],
     };

@@ -3,7 +3,7 @@ use crate::gemini_web::{GeminiError, GeminiWebManager};
 use crate::selectors::SelectorsConfig;
 use crate::session::{now_secs, SessionStore, TurnRecord};
 use crate::state_machine::CaptureEvent;
-use crate::workspace_context::{apply_workspace_prefix, WorkspaceContextsConfig};
+use crate::workspace_context::{OrcaHostEnv, WorkspaceContextsConfig};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -150,6 +150,7 @@ impl ActiveCancelRegistry {
 pub struct AcpServer {
     config: AppConfig,
     workspace_contexts: Option<WorkspaceContextsConfig>,
+    orca_host_env: OrcaHostEnv,
     store: Arc<Mutex<SessionStore>>,
     web: Option<Arc<GeminiWebManager>>,
     active_cancels: Arc<Mutex<ActiveCancelRegistry>>,
@@ -158,16 +159,20 @@ pub struct AcpServer {
 
 pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
     let store = SessionStore::new(&config.data_dir)?;
-    let workspace_contexts = match WorkspaceContextsConfig::load(
+    let orca_host_env = OrcaHostEnv::from_process_env();
+    let workspace_contexts = match WorkspaceContextsConfig::load_with_env_defaults(
         config.workspace_context_enabled,
         config.workspace_contexts_path.as_deref(),
         &config.data_dir,
+        config.env_bridge_node.as_deref(),
+        config.env_per_turn_prefix.as_deref(),
     ) {
-        Ok(Some((cfg, path))) => {
+        Ok(Some((cfg, source))) => {
             eprintln!(
-                "[gemini-web-acp] loaded {} workspace context rule(s) from {}",
+                "[gemini-web-acp] loaded workspace context (default={}, rules={}) from {}",
+                cfg.default.is_some(),
                 cfg.rules.len(),
-                path.display()
+                source
             );
             Some(cfg)
         }
@@ -236,6 +241,7 @@ pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
     let server = Arc::new(AcpServer {
         config,
         workspace_contexts,
+        orca_host_env,
         store: Arc::new(Mutex::new(store)),
         web,
         active_cancels: Arc::new(Mutex::new(ActiveCancelRegistry::default())),
@@ -589,19 +595,23 @@ impl AcpServer {
             }
         };
 
-        let should_inject_context =
+        let is_first_turn =
             !rec.context_injected && rec.history.is_empty() && rec.conversation_url.is_none();
-        let workspace_prefix = if should_inject_context {
-            self.workspace_contexts
-                .as_ref()
-                .and_then(|wc| wc.build_prefix_for_cwd(&rec.cwd))
-        } else {
-            None
+        let composed = match &self.workspace_contexts {
+            Some(wc) => wc.compose_prompt(
+                &rec.cwd,
+                &payload.text,
+                is_first_turn,
+                !payload.images.is_empty(),
+                &self.orca_host_env,
+            ),
+            None => crate::workspace_context::ComposedPrompt {
+                effective_text: payload.text.clone(),
+                injected_first_turn_context: false,
+                injected_per_turn_prefix: false,
+            },
         };
-        let effective_text = match &workspace_prefix {
-            Some(prefix) => apply_workspace_prefix(prefix, &payload.text),
-            None => payload.text.clone(),
-        };
+        let effective_text = composed.effective_text;
 
         let (turn_token, cancel_rx) = {
             let mut cancels = self.active_cancels.lock().await;
@@ -803,28 +813,30 @@ impl AcpServer {
             }
         }
 
-        let summary_line: String = payload
-            .text
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(120)
-            .collect();
-
         let image_note = if payload.images.is_empty() {
             String::new()
         } else {
             format!("Attached images: {}\n\n", payload.images.len())
         };
 
-        let chunks = vec![
-            format!("### Gemini Web Mock Response ({})\n\n", model.display_name()),
+        let prompt_echo = if payload.text.contains('\n') {
+            let fence = safe_backtick_fence(&payload.text);
+            format!(
+                "{}Received prompt:\n\n{}text\n{}\n{}\n\n",
+                image_note, fence, payload.text, fence
+            )
+        } else {
+            let summary_line: String = payload.text.chars().take(240).collect();
             format!(
                 "{}Received prompt: `{}`\n\n",
                 image_note,
                 summary_line.replace('`', "'")
-            ),
+            )
+        };
+
+        let chunks = vec![
+            format!("### Gemini Web Mock Response ({})\n\n", model.display_name()),
+            prompt_echo,
             "```rust\nfn status() -> &'static str {\n    \"gemini-web-acp mock ok\"\n}\n```"
                 .to_string(),
         ];

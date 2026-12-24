@@ -1,14 +1,28 @@
 {
+  "default": {
+    "bridge_node": "DESKTOP-ULIO8G8-win",
+    "per_turn_prefix": "@Http Only Sandbox Bridge",
+    "inject_orca_host_env": true,
+    "include_cwd": true,
+    "first_turn_prefix": null
+  },
   "rules": [
     {
       "path": "D:\\Other\\projects\\gemini-web-acp",
-      "prefix": "[Workspace context: local Rust project gemini-web-acp on Windows]",
-      "include_cwd": true
+      "bridge_node": "DESKTOP-ULIO8G8-win",
+      "per_turn_prefix": "@Http Only Sandbox Bridge",
+      "first_turn_prefix": "[Project: gemini-web-acp] Local Rust ACP v1 stdio agent on Windows ({cwd})."
     },
     {
-      "path": "D:\\Other\\projects",
-      "prefix": "[Workspace context: general local projects directory]",
-      "include_cwd": false
+      "path": "D:\\Projects\\remote-worker-repo",
+      "bridge_node": "remote-worker-node-01",
+      "per_turn_prefix": "@Http Only Sandbox Bridge",
+      "first_turn_prefix": "[Project: remote-worker-repo] Remote Linux workspace on node {bridge_node}."
+    },
+    {
+      "path": "D:\\Other\\notes_vault",
+      "per_turn_prefix": "",
+      "inject_orca_host_env": false
     }
   ]
 }

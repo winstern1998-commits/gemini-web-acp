@@ -24,6 +24,8 @@ pub struct AcpArgs {
     pub selectors_path: Option<PathBuf>,
     pub workspace_contexts_path: Option<PathBuf>,
     pub workspace_context_enabled: bool,
+    pub env_bridge_node: Option<String>,
+    pub env_per_turn_prefix: Option<String>,
     pub data_dir: PathBuf,
     pub mock: bool,
     pub auto_launch: bool,
@@ -40,6 +42,8 @@ impl From<AcpArgs> for AppConfig {
             selectors_path: a.selectors_path,
             workspace_contexts_path: a.workspace_contexts_path,
             workspace_context_enabled: a.workspace_context_enabled,
+            env_bridge_node: a.env_bridge_node,
+            env_per_turn_prefix: a.env_per_turn_prefix,
             data_dir: a.data_dir,
             mock: a.mock,
             auto_launch: a.auto_launch,
@@ -97,6 +101,15 @@ where
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
+
+    let env_bridge_node = std::env::var("GEMINI_WEB_ACP_BRIDGE_NODE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let env_per_turn_prefix = std::env::var("GEMINI_WEB_ACP_PER_TURN_PREFIX")
+        .ok()
+        .map(|s| s.trim().to_string());
 
     let env_auto_launch = match std::env::var("GEMINI_WEB_ACP_AUTO_LAUNCH") {
         Ok(v) => !matches!(
@@ -311,37 +324,23 @@ where
             data_dir,
         })),
         _ => {
-            if acp_flag || mock || tokens.is_empty() {
-                Ok(Command::Acp(AcpArgs {
-                    approval_mode,
-                    cdp_url,
-                    delivery_mode,
-                    default_model,
-                    selectors_path,
-                    workspace_contexts_path,
-                    workspace_context_enabled,
-                    data_dir,
-                    mock,
-                    auto_launch: auto_launch && !mock,
-                    turn_timeout_secs,
-                    max_open_tabs,
-                }))
-            } else {
-                Ok(Command::Acp(AcpArgs {
-                    approval_mode,
-                    cdp_url,
-                    delivery_mode,
-                    default_model,
-                    selectors_path,
-                    workspace_contexts_path,
-                    workspace_context_enabled,
-                    data_dir,
-                    mock,
-                    auto_launch: auto_launch && !mock,
-                    turn_timeout_secs,
-                    max_open_tabs,
-                }))
-            }
+            let _ = acp_flag;
+            Ok(Command::Acp(AcpArgs {
+                approval_mode,
+                cdp_url,
+                delivery_mode,
+                default_model,
+                selectors_path,
+                workspace_contexts_path,
+                workspace_context_enabled,
+                env_bridge_node,
+                env_per_turn_prefix,
+                data_dir,
+                mock,
+                auto_launch: auto_launch && !mock,
+                turn_timeout_secs,
+                max_open_tabs,
+            }))
         }
     }
 }
@@ -375,7 +374,8 @@ OPTIONS:
       --default-model <helium|neon|carbon> Default Gemini Web model (default: neon, env: GEMINI_WEB_ACP_DEFAULT_MODEL)
       --selectors <PATH>            Override DOM selectors JSON file
       --workspace-contexts <PATH>   Optional workspace context rules JSON (env: GEMINI_WEB_ACP_WORKSPACE_CONTEXTS)
-      --no-workspace-context        Disable optional workspace context injection
+      --no-workspace-context        Disable all workspace context & per-turn prefix injection
+                                    (env defaults: GEMINI_WEB_ACP_BRIDGE_NODE, GEMINI_WEB_ACP_PER_TURN_PREFIX)
       --data-dir <PATH>             Persistent data directory (default: %LOCALAPPDATA%\gemini-web-acp)
       --background                  (launch-chrome) Hide dedicated Chrome off-taskbar once CDP is ready
       --no-auto-launch              Disable automatic background Chrome launch (env: GEMINI_WEB_ACP_AUTO_LAUNCH=0)

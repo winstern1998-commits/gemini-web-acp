@@ -1641,6 +1641,16 @@ pub async fn run_doctor(args: &DoctorArgs) -> Result<(), String> {
 
     let loaded = SelectorsConfig::load(args.selectors_path.as_deref(), &args.data_dir)?;
     println!("Selectors: {}", loaded.source);
+    if let Ok(Some((wc, wc_path))) =
+        crate::workspace_context::WorkspaceContextsConfig::load(true, None, &args.data_dir)
+    {
+        println!(
+            "Workspace: {} (default={}, rules={})",
+            wc_path.display(),
+            wc.default.is_some(),
+            wc.rules.len()
+        );
+    }
 
     let cdp = CdpClient::new(args.cdp_url.clone());
     let version = match cdp.version().await {
