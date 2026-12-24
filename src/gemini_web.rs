@@ -1007,7 +1007,7 @@ pub fn auth_required_error(url: &str, reason: &str) -> GeminiError {
     }
 }
 
-pub fn run_launch_chrome(args: &LaunchChromeArgs) -> Result<(), String> {
+pub async fn run_launch_chrome(args: &LaunchChromeArgs) -> Result<(), String> {
     let (_, port) = parse_http_host_port(&args.cdp_url)?;
     let profile_dir = args.data_dir.join("chrome-profile");
     std::fs::create_dir_all(&profile_dir).map_err(|e| {
@@ -1040,15 +1040,55 @@ pub fn run_launch_chrome(args: &LaunchChromeArgs) -> Result<(), String> {
     println!("  CDP URL     : {}", args.cdp_url);
     println!("  Config      : {}", persisted_path.display());
     println!("  Start URL   : {}", args.url);
+    if args.background {
+        println!("  Mode        : background (off-taskbar once CDP is ready)");
+    }
 
     StdCommand::new(&chrome_exe)
         .arg(format!("--remote-debugging-port={}", port))
         .arg(format!("--user-data-dir={}", profile_dir.display()))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
+        .arg("--disable-backgrounding-occluded-windows")
+        .arg("--disable-renderer-backgrounding")
+        .arg("--disable-background-timer-throttling")
+        .arg("--disable-features=CalculateNativeWinOcclusion")
         .arg(&args.url)
         .spawn()
         .map_err(|e| format!("Failed to spawn Chrome: {}", e))?;
+
+    if args.background {
+        let cdp = CdpClient::new(args.cdp_url.clone());
+        let mut ready = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if cdp.version().await.is_ok() {
+                ready = true;
+                break;
+            }
+        }
+        if ready {
+            // Brief settle for top-level Chrome_WidgetWin_1 creation
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            match crate::window_ctrl::hide_chrome_windows(&args.cdp_url, &args.data_dir) {
+                Ok(summary) => {
+                    println!(
+                        "Dedicated Chrome hidden off-taskbar (PID {:?}, rect {}x{} at {},{}). Run 'gemini-web-acp show-chrome' to reveal.",
+                        summary.matched_pids,
+                        summary.target_rect.width,
+                        summary.target_rect.height,
+                        summary.target_rect.x,
+                        summary.target_rect.y
+                    );
+                }
+                Err(e) => {
+                    eprintln!("Warning: Chrome started, but failed to hide window: {}", e);
+                }
+            }
+        } else {
+            eprintln!("Warning: Chrome did not expose CDP within 15s; skipping auto-hide.");
+        }
+    }
 
     if port != 9222 {
         println!(

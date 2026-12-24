@@ -47,14 +47,33 @@ target\release\gemini-web-acp.exe
 ```powershell
 # 方式一：PowerShell 脚本（若系统默认禁用 ps1 脚本执行，可加 -ExecutionPolicy Bypass）
 powershell -ExecutionPolicy Bypass -File .\scripts\launch-chrome.ps1
-# 若 9222 端口已被占用，可指定其他端口（同时配合 --cdp-url 或 GEMINI_WEB_ACP_CDP_URL）：
+# 若 9222 端口已被占用，可指定其他端口（自动写入 %LOCALAPPDATA%\gemini-web-acp\config.json）：
 # powershell -ExecutionPolicy Bypass -File .\scripts\launch-chrome.ps1 -Port 9223
+# 已登录过账号后，可加 -Background 在 CDP 就绪后自动隐身到任务栏与 Alt+Tab 之外运行：
+# powershell -ExecutionPolicy Bypass -File .\scripts\launch-chrome.ps1 -Port 9223 -Background
 
-# 方式二：使用二进制子命令
+# 方式二：使用二进制子命令（同样支持 --background）
 .\target\release\gemini-web-acp.exe launch-chrome
+.\target\release\gemini-web-acp.exe launch-chrome --cdp-url http://127.0.0.1:9223 --background
 ```
 
 首次启动时，在弹出的 Chrome 窗口中正常登录你的 Google 账号并确认能打开 `https://gemini.google.com/app` 即可（后续复用同一 profile，无需重复登录）。
+
+### 后台隐身与随时唤出（Windows）
+
+登录完成后，可将专属 Chrome 移出任务栏与 Alt+Tab，同时保持真实桌面尺寸、不降频、不抢焦点：
+
+```powershell
+# 隐藏专属 Chrome（绝不会影响你的个人 Chrome 窗口）
+.\target\release\gemini-web-acp.exe hide-chrome
+# 或：powershell -ExecutionPolicy Bypass -File .\scripts\hide-chrome.ps1
+
+# 随时恢复到桌面查看或重新登录
+.\target\release\gemini-web-acp.exe show-chrome
+# 或：powershell -ExecutionPolicy Bypass -File .\scripts\show-chrome.ps1
+```
+
+> 若 Gemini Web 会话失效或触发人机验证返回 `401`，`gemini-web-acp` 会自动调用 `show-chrome` 将专属窗口恢复到前台，方便你直接完成登录。
 
 ## 接入 Orca
 

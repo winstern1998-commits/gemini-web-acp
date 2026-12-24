@@ -51,7 +51,19 @@ fn parses_version_and_subcommands() {
     );
     assert!(matches!(
         parse_args(["gemini-web-acp", "launch-chrome"]).unwrap(),
-        Command::LaunchChrome(_)
+        Command::LaunchChrome(ref a) if !a.background
+    ));
+    assert!(matches!(
+        parse_args(["gemini-web-acp", "launch-chrome", "--background"]).unwrap(),
+        Command::LaunchChrome(ref a) if a.background
+    ));
+    assert!(matches!(
+        parse_args(["gemini-web-acp", "hide-chrome"]).unwrap(),
+        Command::HideChrome(_)
+    ));
+    assert!(matches!(
+        parse_args(["gemini-web-acp", "show-chrome"]).unwrap(),
+        Command::ShowChrome(_)
     ));
     assert!(matches!(
         parse_args(["gemini-web-acp", "doctor"]).unwrap(),

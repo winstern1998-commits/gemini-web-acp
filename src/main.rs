@@ -2,6 +2,7 @@ use gemini_web_acp::acp::run_acp_stdio;
 use gemini_web_acp::cli::{help_text, parse_args, Command};
 use gemini_web_acp::config::{version_string, AppConfig};
 use gemini_web_acp::gemini_web::{run_doctor, run_launch_chrome};
+use gemini_web_acp::window_ctrl::{hide_chrome_windows, show_chrome_windows};
 use std::process::ExitCode;
 
 #[tokio::main]
@@ -23,8 +24,44 @@ async fn main() -> ExitCode {
             print!("{}", help_text());
             ExitCode::SUCCESS
         }
-        Command::LaunchChrome(args) => match run_launch_chrome(&args) {
+        Command::LaunchChrome(args) => match run_launch_chrome(&args).await {
             Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                ExitCode::from(1)
+            }
+        },
+        Command::HideChrome(args) => match hide_chrome_windows(&args.cdp_url, &args.data_dir) {
+            Ok(summary) => {
+                println!(
+                    "Hidden {} dedicated Chrome window(s) (PID {:?}) off-taskbar at ({}, {}, {}x{}).",
+                    summary.affected_windows,
+                    summary.matched_pids,
+                    summary.target_rect.x,
+                    summary.target_rect.y,
+                    summary.target_rect.width,
+                    summary.target_rect.height
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                ExitCode::from(1)
+            }
+        },
+        Command::ShowChrome(args) => match show_chrome_windows(&args.cdp_url, &args.data_dir) {
+            Ok(summary) => {
+                println!(
+                    "Restored {} dedicated Chrome window(s) (PID {:?}) on-screen at ({}, {}, {}x{}).",
+                    summary.affected_windows,
+                    summary.matched_pids,
+                    summary.target_rect.x,
+                    summary.target_rect.y,
+                    summary.target_rect.width,
+                    summary.target_rect.height
+                );
+                ExitCode::SUCCESS
+            }
             Err(e) => {
                 eprintln!("Error: {}", e);
                 ExitCode::from(1)

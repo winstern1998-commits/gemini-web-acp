@@ -9,6 +9,8 @@ pub enum Command {
     Help,
     Acp(AcpArgs),
     LaunchChrome(LaunchChromeArgs),
+    HideChrome(WindowControlArgs),
+    ShowChrome(WindowControlArgs),
     Doctor(DoctorArgs),
 }
 
@@ -42,6 +44,13 @@ pub struct LaunchChromeArgs {
     pub data_dir: PathBuf,
     pub chrome_path: Option<PathBuf>,
     pub url: String,
+    pub background: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowControlArgs {
+    pub cdp_url: String,
+    pub data_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +92,7 @@ where
     let mut approval_mode: Option<String> = None;
     let mut chrome_path: Option<PathBuf> = None;
     let mut launch_url = crate::config::GEMINI_APP_URL.to_string();
+    let mut background = false;
     let mut subcommand: Option<String> = None;
 
     let mut i = 0;
@@ -127,8 +137,17 @@ where
             "--url" => {
                 launch_url = next_val(tokens, &mut i, "--url")?;
             }
+            "--background" => {
+                background = true;
+            }
             "launch-chrome" if subcommand.is_none() => {
                 subcommand = Some("launch-chrome".to_string());
+            }
+            "hide-chrome" if subcommand.is_none() => {
+                subcommand = Some("hide-chrome".to_string());
+            }
+            "show-chrome" if subcommand.is_none() => {
+                subcommand = Some("show-chrome".to_string());
             }
             "doctor" if subcommand.is_none() => {
                 subcommand = Some("doctor".to_string());
@@ -160,6 +179,8 @@ where
                     if i + 1 < tokens.len()
                         && !tokens[i + 1].starts_with('-')
                         && tokens[i + 1] != "launch-chrome"
+                        && tokens[i + 1] != "hide-chrome"
+                        && tokens[i + 1] != "show-chrome"
                         && tokens[i + 1] != "doctor"
                     {
                         i += 1;
@@ -183,6 +204,15 @@ where
             data_dir,
             chrome_path,
             url: launch_url,
+            background,
+        })),
+        Some("hide-chrome") => Ok(Command::HideChrome(WindowControlArgs {
+            cdp_url,
+            data_dir,
+        })),
+        Some("show-chrome") => Ok(Command::ShowChrome(WindowControlArgs {
+            cdp_url,
+            data_dir,
         })),
         Some("doctor") => Ok(Command::Doctor(DoctorArgs {
             cdp_url,
@@ -228,7 +258,9 @@ pub fn help_text() -> &'static str {
 
 USAGE:
   gemini-web-acp --acp [OPTIONS]
-  gemini-web-acp launch-chrome [OPTIONS]
+  gemini-web-acp launch-chrome [--background] [OPTIONS]
+  gemini-web-acp hide-chrome [OPTIONS]
+  gemini-web-acp show-chrome [OPTIONS]
   gemini-web-acp doctor [OPTIONS]
   gemini-web-acp --version
 
@@ -242,10 +274,13 @@ OPTIONS:
       --default-model <helium|neon|carbon> Default Gemini Web model (default: neon, env: GEMINI_WEB_ACP_DEFAULT_MODEL)
       --selectors <PATH>            Override DOM selectors JSON file
       --data-dir <PATH>             Persistent data directory (default: %LOCALAPPDATA%\gemini-web-acp)
+      --background                  (launch-chrome) Hide dedicated Chrome off-taskbar once CDP is ready
       --mock                        Run built-in mock backend without Chrome
 
 SUBCOMMANDS:
   launch-chrome                     Launch Chrome with persistent profile & remote debugging
+  hide-chrome                       Move dedicated Chrome window off-screen and remove from taskbar/Alt+Tab
+  show-chrome                       Restore dedicated Chrome window onto the desktop for login/inspection
   doctor                            Check Chrome CDP connectivity, tabs, and login state
 "#
 }

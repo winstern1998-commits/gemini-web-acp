@@ -516,6 +516,24 @@ impl AcpServer {
                 url,
                 reason,
             }) => {
+                // Best-effort auto-reveal of dedicated Chrome window so user can sign in immediately
+                match crate::window_ctrl::show_chrome_windows(
+                    &self.config.cdp_url,
+                    &self.config.data_dir,
+                ) {
+                    Ok(summary) => {
+                        eprintln!(
+                            "[gemini-web-acp] auth required (401): auto-revealed {} dedicated Chrome window(s)",
+                            summary.affected_windows
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[gemini-web-acp] auth required (401): could not auto-reveal Chrome window: {}",
+                            e
+                        );
+                    }
+                }
                 self.send_error(
                     req_id,
                     401,

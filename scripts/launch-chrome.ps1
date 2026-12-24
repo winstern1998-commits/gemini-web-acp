@@ -2,7 +2,8 @@ param(
     [int]$Port = 9222,
     [string]$ProfileDir = (Join-Path $env:LOCALAPPDATA "gemini-web-acp\chrome-profile"),
     [string]$ChromePath = "",
-    [string]$Url = "https://gemini.google.com/app"
+    [string]$Url = "https://gemini.google.com/app",
+    [switch]$Background
 )
 
 $ErrorActionPreference = "Stop"
@@ -56,6 +57,10 @@ $chromeArgs = @(
     "--user-data-dir=$quotedProfile",
     "--no-first-run",
     "--no-default-browser-check",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling",
+    "--disable-features=CalculateNativeWinOcclusion",
     $Url
 )
 
@@ -65,6 +70,9 @@ Write-Host "  ProfileDir : $ProfileDir"
 Write-Host "  CDP URL    : $cdpUrl"
 Write-Host "  Config     : $configPath"
 Write-Host "  Start URL  : $Url"
+if ($Background) {
+    Write-Host "  Mode       : Background (off-taskbar once CDP is ready)"
+}
 
 Start-Process -FilePath $ChromePath -ArgumentList $chromeArgs | Out-Null
 
@@ -88,15 +96,24 @@ for ($i = 0; $i -lt 20; $i++) {
 
 Write-Host ""
 if ($ready) {
-    Write-Host "CDP is READY ($browserName) at http://127.0.0.1:$Port" -ForegroundColor Green
+    Write-Host "CDP is READY ($browserName) at $cdpUrl" -ForegroundColor Green
+    if ($Background) {
+        $binPath = Join-Path (Split-Path -Parent $PSScriptRoot) "target\release\gemini-web-acp.exe"
+        if (Test-Path $binPath) {
+            Start-Sleep -Milliseconds 500
+            & $binPath hide-chrome --cdp-url $cdpUrl --data-dir $dataDir
+        } else {
+            Write-Host "Warning: binary not found at $binPath; build release or run 'gemini-web-acp hide-chrome' manually." -ForegroundColor Yellow
+        }
+    }
 } else {
-    Write-Host "Warning: Chrome was launched, but http://127.0.0.1:$Port/json/version did not respond within 10s." -ForegroundColor Yellow
+    Write-Host "Warning: Chrome was launched, but $cdpUrl/json/version did not respond within 10s." -ForegroundColor Yellow
     Write-Host "Check whether port $Port is already in use by another process or try a different -Port value." -ForegroundColor Yellow
 }
 
 Write-Host "Sign in to Gemini Web in the opened Chrome window (only needed once), then run:" -ForegroundColor Green
 if ($Port -ne 9222) {
-    Write-Host "  .\target\release\gemini-web-acp.exe doctor --cdp-url http://127.0.0.1:$Port"
+    Write-Host "  .\target\release\gemini-web-acp.exe doctor --cdp-url $cdpUrl"
 } else {
     Write-Host "  .\target\release\gemini-web-acp.exe doctor"
 }

@@ -7,3 +7,4 @@ pub mod markdown;
 pub mod selectors;
 pub mod session;
 pub mod state_machine;
+pub mod window_ctrl;
