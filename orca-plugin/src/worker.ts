@@ -8,11 +8,15 @@ import { formatStatusBarDisplay } from './format'
 import type { ChromeControlAction, ChromeControlResult, UsageSnapshot, UsageState } from './protocol'
 
 const STORAGE_KEY = 'usageState'
+const PLUGIN_ID = 'gemini-web-usage'
+const DEFAULT_PLUGIN_KEY = `local.${PLUGIN_ID}`
 const STATUS_BAR_ID = 'gemini-web-usage'
-const PANEL_ID = 'gemini-web-usage'
+const PANEL_ID = 'usage'
 const DEFAULT_REFRESH_MINUTES = 5
 const AGENT_EVENT_COOLDOWN_MS = 60_000
 const INITIAL_REFRESH_DELAY_MS = 1_500
+const OPEN_PANEL_TIMEOUT_MS = 8_000
+const USAGE_COMMAND_TIMEOUT_MS = 30_000
 
 export type CommandExecResult = {
   stdout: string
@@ -23,13 +27,15 @@ export type CommandExecResult = {
 export type CommandRunner = (
   file: string,
   args: string[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  timeoutMs?: number
 ) => Promise<CommandExecResult>
 
 function defaultCommandRunner(
   file: string,
   args: string[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  timeoutMs: number = USAGE_COMMAND_TIMEOUT_MS
 ): Promise<CommandExecResult> {
   return new Promise((resolve, reject) => {
     const child = execFile(
@@ -37,7 +43,7 @@ function defaultCommandRunner(
       args,
       {
         windowsHide: true,
-        timeout: 30_000,
+        timeout: timeoutMs,
         maxBuffer: 1024 * 1024,
         signal
       },
@@ -121,6 +127,60 @@ export function resolveBinaryPath(
   return explicit || 'gemini-web-acp'
 }
 
+/**
+ * Resolve the executable path for the `orca` CLI without invoking a `.cmd` shim directly via
+ * `execFile` (Node 20+ rejects `.cmd` without `shell: true` with EINVAL on Windows).
+ */
+export function resolveOrcaCliPath(
+  env: NodeJS.ProcessEnv = process.env,
+  execPath: string = process.execPath,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const envCmd = env.ORCA_CLI_COMMAND?.trim()
+  if (envCmd) {
+    if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(envCmd)) {
+      const siblingExe = path.join(path.dirname(envCmd), 'orca.exe')
+      if (existsSync(siblingExe)) {
+        return siblingExe
+      }
+    }
+    if (existsSync(envCmd) || !path.isAbsolute(envCmd)) {
+      return envCmd
+    }
+  }
+
+  if (platform === 'win32') {
+    const rawPath = env.PATH || env.Path || ''
+    for (const dir of rawPath.split(path.delimiter)) {
+      const trimmed = dir.trim().replace(/^"|"$/g, '')
+      if (!trimmed) {
+        continue
+      }
+      const candidate = path.join(trimmed, 'orca.exe')
+      if (existsSync(candidate)) {
+        return candidate
+      }
+    }
+
+    const execDir = path.dirname(execPath)
+    const knownCandidates = [
+      path.join(execDir, 'resources', 'bin', 'orca.exe'),
+      path.resolve(execDir, '..', 'resources', 'bin', 'orca.exe'),
+      path.resolve(execDir, '..', '..', 'resources', 'bin', 'orca.exe'),
+      path.join(env.LOCALAPPDATA?.trim() || '', 'Programs', 'Orca', 'resources', 'bin', 'orca.exe'),
+      path.join(env.LOCALAPPDATA?.trim() || '', 'orca', 'app', 'resources', 'bin', 'orca.exe')
+    ]
+    for (const candidate of knownCandidates) {
+      if (candidate && existsSync(candidate)) {
+        return candidate
+      }
+    }
+    return 'orca.exe'
+  }
+
+  return 'orca'
+}
+
 export function readCachedUsageFile(dataDir: string = defaultDataDir()): UsageSnapshot | null {
   try {
     const usagePath = path.join(dataDir, 'usage.json')
@@ -146,6 +206,10 @@ function isUsageState(value: unknown): value is UsageState {
   )
 }
 
+function hasAnyUsageMetric(snapshot: UsageSnapshot | null | undefined): boolean {
+  return Boolean(snapshot?.current_usage || snapshot?.weekly_limit)
+}
+
 function parseUsageJsonOutput(stdout: string): UsageSnapshot | null {
   const trimmed = stdout.trim()
   if (!trimmed) {
@@ -162,11 +226,24 @@ function parseUsageJsonOutput(stdout: string): UsageSnapshot | null {
   return null
 }
 
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) {
+    return true
+  }
+  if (!err || typeof err !== 'object') {
+    return false
+  }
+  const code = (err as { code?: unknown }).code
+  const name = (err as { name?: unknown }).name
+  return code === 'ABORT_ERR' || name === 'AbortError'
+}
+
 let periodicTimer: ReturnType<typeof setInterval> | null = null
 let initialTimer: ReturnType<typeof setTimeout> | null = null
 let agentDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let activeAbort: AbortController | null = null
 let cachedPluginKey: string | null = null
+let isDeactivating = false
 
 function clearTimersAndAbort(): void {
   if (periodicTimer) {
@@ -188,7 +265,12 @@ function clearTimersAndAbort(): void {
 }
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
+  isDeactivating = false
   clearTimersAndAbort()
+
+  const runtimeKey = (orca as { pluginKey?: unknown }).pluginKey
+  cachedPluginKey =
+    typeof runtimeKey === 'string' && runtimeKey.trim() ? runtimeKey.trim() : DEFAULT_PLUGIN_KEY
 
   let state: UsageState = {
     snapshot: null,
@@ -221,6 +303,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   async function publishState(persist = true): Promise<void> {
+    if (isDeactivating) {
+      return
+    }
     const display = formatStatusBarDisplay(state)
     try {
       await orca.host.call('statusBar.update', {
@@ -232,17 +317,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         visible: true
       })
     } catch (err) {
-      orca.log(`statusBar.update skipped: ${err instanceof Error ? err.message : String(err)}`)
+      if (!isDeactivating) {
+        orca.log(`statusBar.update skipped: ${err instanceof Error ? err.message : String(err)}`)
+      }
     }
 
-    if (persist) {
+    if (persist && !isDeactivating) {
       try {
         await orca.storage.set(STORAGE_KEY, state)
       } catch {
         // Ignore transient storage errors
       }
     }
-    orca.panels.post('usage.updated', state)
+    if (!isDeactivating) {
+      orca.panels.post('usage.updated', state)
+    }
   }
 
   async function refreshUsage(reason: string): Promise<UsageState> {
@@ -252,6 +341,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     inflightRefresh = (async () => {
       const cfg = await readSettings()
+      if (isDeactivating) {
+        return state
+      }
       state = {
         ...state,
         refreshing: true,
@@ -263,20 +355,47 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       activeAbort = controller
 
       try {
-        const res = await activeRunner(cfg.binaryPath, ['usage', '--json'], controller.signal)
+        const res = await activeRunner(
+          cfg.binaryPath,
+          ['usage', '--json'],
+          controller.signal,
+          USAGE_COMMAND_TIMEOUT_MS
+        )
+        if (isDeactivating || controller.signal.aborted) {
+          return state
+        }
         const parsed = parseUsageJsonOutput(res.stdout)
         if (parsed) {
-          state = {
-            snapshot: parsed,
-            refreshing: false,
-            lastError: parsed.error ?? null,
-            binaryPath: cfg.binaryPath
+          // QA Minor #2: if offline/error snapshot has no metrics at all, preserve previously
+          // hydrated metrics (marked stale) instead of wiping them out with nulls.
+          if (!hasAnyUsageMetric(parsed) && hasAnyUsageMetric(state.snapshot)) {
+            const errMsg =
+              parsed.error ?? (res.stderr.trim() || 'Chrome CDP 不可达，当前显示缓存数据')
+            state = {
+              snapshot: {
+                ...state.snapshot!,
+                stale: true,
+                error: errMsg
+              },
+              refreshing: false,
+              lastError: errMsg,
+              binaryPath: cfg.binaryPath
+            }
+          } else {
+            state = {
+              snapshot: parsed,
+              refreshing: false,
+              lastError: parsed.error ?? null,
+              binaryPath: cfg.binaryPath
+            }
           }
         } else {
           const errMsg =
             res.stderr.trim() || `gemini-web-acp usage exited with code ${res.exitCode}`
           state = {
-            ...state,
+            snapshot: hasAnyUsageMetric(state.snapshot)
+              ? { ...state.snapshot!, stale: true, error: errMsg }
+              : state.snapshot,
             refreshing: false,
             lastError: errMsg,
             binaryPath: cfg.binaryPath
@@ -287,9 +406,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           `refresh(${reason}) done: cur=${state.snapshot?.current_usage?.percent ?? '--'}% wk=${state.snapshot?.weekly_limit?.percent ?? '--'}% stale=${state.snapshot?.stale ?? true}`
         )
       } catch (err) {
+        // QA Minor #1: do NOT write deactivate() abort errors into lastError or storage.
+        if (isDeactivating || isAbortError(err, controller.signal)) {
+          state = {
+            ...state,
+            refreshing: false
+          }
+          return state
+        }
         const msg = err instanceof Error ? err.message : String(err)
         state = {
-          ...state,
+          snapshot: hasAnyUsageMetric(state.snapshot)
+            ? { ...state.snapshot!, stale: true, error: msg }
+            : state.snapshot,
           refreshing: false,
           lastError: msg,
           binaryPath: cfg.binaryPath
@@ -302,37 +431,76 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         inflightRefresh = null
       }
 
-      await publishState(true)
+      if (!isDeactivating) {
+        await publishState(true)
+      }
       return state
     })()
 
     return inflightRefresh
   }
 
-  async function openDetailsPanel(): Promise<void> {
-    const orcaCli = process.env.ORCA_CLI_COMMAND?.trim() || 'orca'
+  async function discoverPluginKey(orcaCli: string): Promise<string | null> {
     try {
-      if (!cachedPluginKey) {
-        const listed = await activeRunner(orcaCli, ['plugin', 'list'])
-        const match = listed.stdout
-          .split(/\r?\n/)
-          .map((line) => line.trim().split(/\s+/)[0] ?? '')
-          .find((key) => key === STATUS_BAR_ID || key.endsWith(`.${STATUS_BAR_ID}`))
-        cachedPluginKey = match || `local.${STATUS_BAR_ID}`
+      const listed = await activeRunner(orcaCli, ['plugin', 'list'], undefined, OPEN_PANEL_TIMEOUT_MS)
+      if (listed.exitCode !== 0) {
+        return null
       }
-      const res = await activeRunner(orcaCli, [
-        'plugin',
-        'open',
-        cachedPluginKey,
-        '--panel',
-        PANEL_ID
-      ])
-      if (res.exitCode !== 0 && cachedPluginKey !== `local.${STATUS_BAR_ID}`) {
-        cachedPluginKey = `local.${STATUS_BAR_ID}`
-        await activeRunner(orcaCli, ['plugin', 'open', cachedPluginKey, '--panel', PANEL_ID])
+      const match = listed.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim().split(/\s+/)[0] ?? '')
+        .find((key) => key === PLUGIN_ID || key.endsWith(`.${PLUGIN_ID}`))
+      return match || null
+    } catch {
+      return null
+    }
+  }
+
+  async function openDetailsPanel(): Promise<void> {
+    const orcaCli = resolveOrcaCliPath()
+    const targetKey = cachedPluginKey || DEFAULT_PLUGIN_KEY
+    try {
+      const res = await activeRunner(
+        orcaCli,
+        ['plugin', 'open', targetKey, '--panel', PANEL_ID],
+        undefined,
+        OPEN_PANEL_TIMEOUT_MS
+      )
+      if (res.exitCode === 0) {
+        return
       }
+
+      const detail = (res.stderr || res.stdout).trim()
+      if (/no_workspace|no workspace/i.test(detail)) {
+        orca.log(`open panel skipped (no workspace focused): ${detail}`)
+        return
+      }
+
+      // If the plugin is installed under a non-local publisher prefix, discover once and retry
+      const discovered = await discoverPluginKey(orcaCli)
+      if (discovered && discovered !== targetKey) {
+        cachedPluginKey = discovered
+        const retry = await activeRunner(
+          orcaCli,
+          ['plugin', 'open', discovered, '--panel', PANEL_ID],
+          undefined,
+          OPEN_PANEL_TIMEOUT_MS
+        )
+        if (retry.exitCode === 0) {
+          return
+        }
+        const retryDetail = (retry.stderr || retry.stdout).trim()
+        orca.log(`open panel failed (exit ${retry.exitCode}): ${retryDetail || 'unknown error'}`)
+        return
+      }
+
+      orca.log(
+        `open panel failed via ${orcaCli} (exit ${res.exitCode}): ${detail || 'unknown error'}`
+      )
     } catch (err) {
-      orca.log(`open panel failed: ${err instanceof Error ? err.message : String(err)}`)
+      orca.log(
+        `open panel failed via ${orcaCli}: ${err instanceof Error ? err.message : String(err)}`
+      )
     }
   }
 
@@ -340,12 +508,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const cfg = await readSettings()
     const subcmd = action === 'show' ? 'show-chrome' : 'hide-chrome'
     try {
-      const res = await activeRunner(cfg.binaryPath, [subcmd])
+      const res = await activeRunner(cfg.binaryPath, [subcmd], undefined, 15_000)
       const output = (res.stdout || res.stderr).trim()
       if (res.exitCode === 0) {
         return {
           ok: true,
-          message: output || (action === 'show' ? '已恢复显示专属 Chrome 窗口' : '已将专属 Chrome 隐藏到任务栏外')
+          message:
+            output ||
+            (action === 'show' ? '已恢复显示专属 Chrome 窗口' : '已将专属 Chrome 隐藏到任务栏外')
         }
       }
       return {
@@ -405,10 +575,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('usage.refresh', () => refreshUsage('panel'))
   orca.panels.handle('chrome.control', ({ action }) => runChromeControl(action))
 
-  // 3. Register commands (status bar click -> open details panel + immediate live refresh)
+  // 3. Register commands (status bar click -> immediately open panel + parallel live refresh)
   orca.commands.register('open-usage', async () => {
-    void openDetailsPanel()
+    const openPromise = openDetailsPanel()
     void refreshUsage('status-bar-click')
+    await openPromise
     return undefined
   })
   orca.commands.register('refresh-usage', async () => {
@@ -430,7 +601,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     agentDebounceTimer = setTimeout(() => {
       agentDebounceTimer = null
-      if (Date.now() - lastRefreshCompletedAt >= AGENT_EVENT_COOLDOWN_MS) {
+      if (!isDeactivating && Date.now() - lastRefreshCompletedAt >= AGENT_EVENT_COOLDOWN_MS) {
         void refreshUsage('agent-done')
       }
     }, 5_000)
@@ -442,6 +613,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // 5. Watch settings changes & start periodic background polling
   orca.settings.onDidChange(() => {
     void readSettings().then((next) => {
+      if (isDeactivating) {
+        return
+      }
       state = { ...state, binaryPath: next.binaryPath }
       schedulePeriodicRefresh(next.refreshIntervalMinutes)
     })
@@ -452,7 +626,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // Delayed initial background refresh so startup & `orca plugin check` never block
   initialTimer = setTimeout(() => {
     initialTimer = null
-    void refreshUsage('startup')
+    if (!isDeactivating) {
+      void refreshUsage('startup')
+    }
   }, INITIAL_REFRESH_DELAY_MS)
   if (typeof (initialTimer as { unref?: () => void }).unref === 'function') {
     ;(initialTimer as { unref: () => void }).unref()
@@ -460,5 +636,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 }
 
 export function deactivate(): void {
+  isDeactivating = true
   clearTimersAndAbort()
 }

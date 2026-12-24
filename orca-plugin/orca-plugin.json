@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "gemini-web-usage",
   "name": "Gemini Web Usage",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Displays Gemini Web 5-hour and weekly usage limits in Orca's status bar and sidebar panel via gemini-web-acp.",
   "repository": "https://github.com/winstern1998-commits/gemini-web-acp",
   "engines": {
@@ -29,7 +29,7 @@
         "id": "gemini-web-usage",
         "alignment": "left",
         "icon": "gauge",
-        "text": "Gemini --",
+        "text": "G --",
         "tone": "neutral",
         "tooltip": "Gemini Web Usage — click to inspect and refresh",
         "command": "open-usage"
@@ -37,11 +37,11 @@
     ],
     "panels": [
       {
-        "id": "gemini-web-usage",
+        "id": "usage",
         "title": "Gemini Web Usage",
         "icon": "gauge",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "src/panel.html",
+        "ui": "html"
       }
     ],
     "settings": [

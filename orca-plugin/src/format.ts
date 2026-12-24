@@ -10,6 +10,7 @@ export type StatusBarDisplay = {
 
 const MAX_TEXT_LEN = 64
 const MAX_TOOLTIP_LEN = 256
+const TOOLTIP_BAR_WIDTH = 8
 
 export function usageTone(percent: number | null | undefined): UsageTone {
   if (typeof percent !== 'number' || !Number.isFinite(percent)) {
@@ -22,6 +23,12 @@ export function usageTone(percent: number | null | undefined): UsageTone {
     return 'warning'
   }
   return 'neutral'
+}
+
+export function renderUnicodeBar(percent: number, width: number = TOOLTIP_BAR_WIDTH): string {
+  const clamped = Number.isFinite(percent) ? Math.max(0, Math.min(100, Math.round(percent))) : 0
+  const filled = clamped === 0 ? 0 : Math.max(1, Math.min(width, Math.round((clamped / 100) * width)))
+  return '▓'.repeat(filled) + '░'.repeat(width - filled)
 }
 
 export function maxUsagePercent(snapshot: UsageSnapshot | null): number | null {
@@ -74,42 +81,45 @@ export function formatStatusBarDisplay(
   const cur = snap?.current_usage
   const wk = snap?.weekly_limit
 
-  let text = 'Gemini --'
+  // Compact text tailored to Orca's narrow left status bar plugin slot (avoids clipping)
+  let text = 'G --'
   if (cur && wk) {
-    text = `Gemini ${cur.percent}% · 周 ${wk.percent}%`
+    text = `G ${cur.percent}% · 周${wk.percent}%`
   } else if (cur) {
-    text = `Gemini ${cur.percent}%`
+    text = `G ${cur.percent}%`
   } else if (wk) {
-    text = `Gemini 周 ${wk.percent}%`
+    text = `G 周${wk.percent}%`
   } else if (state.refreshing) {
-    text = 'Gemini ...'
+    text = 'G ...'
   }
   text = truncateText(text, MAX_TEXT_LEN)
 
   const maxPct = maxUsagePercent(snap)
   const tone = usageTone(maxPct)
 
-  const parts: string[] = []
-  const header = snap?.plan ? `Gemini Web (${snap.plan})` : 'Gemini Web Usage'
-  parts.push(header)
+  const lines: string[] = []
+  const header = snap?.plan ? `Gemini Web (${snap.plan})` : 'Gemini Web'
+  lines.push(header)
 
   if (cur) {
-    const reset = cur.reset_text ? ` (${cur.reset_text})` : ''
-    parts.push(`5h: ${cur.percent}%${reset}`)
+    const bar = renderUnicodeBar(cur.percent)
+    const reset = cur.reset_text ? ` · ${cur.reset_text}` : ''
+    lines.push(`5h  ${bar} ${cur.percent}%${reset}`)
   }
   if (wk) {
-    const reset = wk.reset_text ? ` (${wk.reset_text})` : ''
-    parts.push(`周: ${wk.percent}%${reset}`)
+    const bar = renderUnicodeBar(wk.percent)
+    const reset = wk.reset_text ? ` · ${wk.reset_text}` : ''
+    lines.push(`周  ${bar} ${wk.percent}%${reset}`)
   }
   if (snap && (cur || wk)) {
-    const staleTag = snap.stale ? ' [缓存]' : ''
-    parts.push(`更新于 ${formatRelativeAge(snap.fetched_at_ms, nowMs)}${staleTag}`)
+    const staleTag = snap.stale ? ` (${formatRelativeAge(snap.fetched_at_ms, nowMs)} 缓存)` : ''
+    lines.push(`点击打开图形面板并刷新${staleTag}`)
   } else if (state.lastError || snap?.error) {
-    parts.push(state.lastError || snap?.error || '未连接 Chrome')
+    lines.push(state.lastError || snap?.error || '未连接 Chrome')
   } else {
-    parts.push('点击打开详情并刷新')
+    lines.push('点击打开图形面板并刷新')
   }
 
-  const tooltip = truncateText(parts.join(' · '), MAX_TOOLTIP_LEN)
+  const tooltip = truncateText(lines.join('\n'), MAX_TOOLTIP_LEN)
   return { text, tone, tooltip }
 }

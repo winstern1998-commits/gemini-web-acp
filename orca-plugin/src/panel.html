@@ -1,0 +1,808 @@
+<!doctype html>
+<html lang="zh-CN" class="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Gemini Web Usage</title>
+    <style>
+      :root {
+        --bg: var(--orca-background, #141416);
+        --fg: var(--orca-foreground, #eceef2);
+        --muted-fg: var(--orca-muted-foreground, #8e929c);
+        --surface: var(--orca-card, #1b1c20);
+        --surface-inner: var(--orca-popover, #16171b);
+        --surface-hover: var(--orca-secondary, #25272d);
+        --border-color: var(--orca-border, rgba(255, 255, 255, 0.09));
+        --track-bg: var(--orca-muted, rgba(255, 255, 255, 0.08));
+        --pill-bg: rgba(255, 255, 255, 0.07);
+        --pill-border: rgba(255, 255, 255, 0.11);
+        --bar-green: #22c55e;
+        --bar-amber: #f59e0b;
+        --bar-red: #ef4444;
+        --warn-bg: rgba(245, 158, 11, 0.11);
+        --warn-border: rgba(245, 158, 11, 0.32);
+        --warn-fg: #fbbf24;
+        --err-bg: rgba(239, 68, 68, 0.12);
+        --err-border: rgba(239, 68, 68, 0.34);
+        --err-fg: #f87171;
+        --ok-fg: #4ade80;
+        --font-sans: var(
+          --orca-font-sans,
+          -apple-system,
+          BlinkMacSystemFont,
+          'Segoe UI',
+          'PingFang SC',
+          'Microsoft YaHei',
+          sans-serif
+        );
+      }
+
+      html.light {
+        --bg: var(--orca-background, #f7f7f8);
+        --fg: var(--orca-foreground, #18181b);
+        --muted-fg: var(--orca-muted-foreground, #6b7280);
+        --surface: var(--orca-card, #ffffff);
+        --surface-inner: var(--orca-secondary, #f3f4f6);
+        --surface-hover: var(--orca-accent, #e5e7eb);
+        --border-color: var(--orca-border, rgba(0, 0, 0, 0.09));
+        --track-bg: rgba(0, 0, 0, 0.08);
+        --pill-bg: rgba(0, 0, 0, 0.05);
+        --pill-border: rgba(0, 0, 0, 0.1);
+        --warn-bg: rgba(245, 158, 11, 0.12);
+        --warn-border: rgba(217, 119, 6, 0.32);
+        --warn-fg: #b45309;
+        --err-bg: rgba(239, 68, 68, 0.1);
+        --err-border: rgba(220, 38, 38, 0.3);
+        --err-fg: #b91c1c;
+        --ok-fg: #15803d;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: var(--font-sans);
+        font-size: 12.5px;
+        line-height: 1.45;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .root {
+        padding: 12px;
+      }
+
+      .outer-card {
+        background: var(--surface);
+        border: 1px solid var(--border-color);
+        border-radius: 12px;
+        padding: 13px;
+        display: flex;
+        flex-direction: column;
+        gap: 11px;
+      }
+
+      /* Top Header */
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+      }
+
+      .brand-icon {
+        width: 17px;
+        height: 17px;
+        flex: 0 0 auto;
+        display: block;
+      }
+
+      .brand-title {
+        font-size: 13.5px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .plan-pill {
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 6px;
+        border-radius: 999px;
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        background: var(--pill-bg);
+        border: 1px solid var(--pill-border);
+        color: var(--fg);
+        flex: 0 0 auto;
+      }
+
+      .plan-pill[hidden] {
+        display: none;
+      }
+
+      .header-meta {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex: 0 0 auto;
+      }
+
+      .updated-at {
+        font-size: 11px;
+        color: var(--muted-fg);
+        white-space: nowrap;
+      }
+
+      .icon-btn {
+        width: 24px;
+        height: 24px;
+        padding: 0;
+        border-radius: 6px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--muted-fg);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        transition:
+          background-color 140ms ease,
+          color 140ms ease,
+          border-color 140ms ease;
+      }
+
+      .icon-btn:hover:not(:disabled) {
+        background: var(--surface-hover);
+        color: var(--fg);
+        border-color: var(--border-color);
+      }
+
+      .icon-btn:disabled {
+        opacity: 0.6;
+        cursor: default;
+      }
+
+      .icon-btn svg {
+        width: 13.5px;
+        height: 13.5px;
+      }
+
+      @keyframes spin {
+        from {
+          transform: rotate(0deg);
+        }
+        to {
+          transform: rotate(360deg);
+        }
+      }
+
+      .spinning {
+        animation: spin 0.85s linear infinite;
+      }
+
+      /* Inner Metrics Card (Antigravity aesthetic) */
+      .inner-card {
+        background: var(--surface-inner);
+        border: 1px solid var(--border-color);
+        border-radius: 10px;
+        padding: 11px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .inner-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .inner-subtitle {
+        font-size: 11.5px;
+        font-weight: 500;
+        color: var(--muted-fg);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .inner-unit {
+        font-size: 11px;
+        font-weight: 500;
+        color: var(--muted-fg);
+        flex: 0 0 auto;
+      }
+
+      .metric-list {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .metric-row {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .metric-row[hidden] {
+        display: none;
+      }
+
+      .metric-top {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .metric-label-group {
+        display: flex;
+        align-items: baseline;
+        gap: 5px;
+        min-width: 0;
+        flex-wrap: wrap;
+      }
+
+      .metric-name {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--fg);
+        white-space: nowrap;
+      }
+
+      .metric-reset {
+        font-size: 11px;
+        color: var(--muted-fg);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .metric-pct {
+        font-size: 12px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        color: var(--fg);
+        flex: 0 0 auto;
+      }
+
+      .bar-track {
+        width: 100%;
+        height: 6px;
+        border-radius: 999px;
+        background: var(--track-bg);
+        overflow: hidden;
+      }
+
+      .bar-fill {
+        height: 100%;
+        width: 0%;
+        border-radius: 999px;
+        background: var(--bar-green);
+        transition:
+          width 280ms cubic-bezier(0.22, 1, 0.36, 1),
+          background-color 200ms ease;
+      }
+
+      .bar-fill.tone-green {
+        background: var(--bar-green);
+      }
+
+      .bar-fill.tone-amber {
+        background: var(--bar-amber);
+      }
+
+      .bar-fill.tone-red {
+        background: var(--bar-red);
+      }
+
+      .empty-metrics {
+        padding: 10px 2px 4px;
+        color: var(--muted-fg);
+        font-size: 12px;
+        text-align: center;
+      }
+
+      .empty-metrics[hidden] {
+        display: none;
+      }
+
+      /* Banner */
+      .banner {
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 11.5px;
+        line-height: 1.45;
+        border: 1px solid var(--warn-border);
+        background: var(--warn-bg);
+        color: var(--warn-fg);
+        word-break: break-word;
+      }
+
+      .banner.is-error {
+        border-color: var(--err-border);
+        background: var(--err-bg);
+        color: var(--err-fg);
+      }
+
+      .banner[hidden] {
+        display: none;
+      }
+
+      /* Footer */
+      .footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        padding-top: 2px;
+      }
+
+      .extra-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 3px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        background: var(--pill-bg);
+        border: 1px solid var(--pill-border);
+        color: var(--muted-fg);
+      }
+
+      .extra-pill strong {
+        color: var(--fg);
+        font-weight: 600;
+      }
+
+      .actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-left: auto;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 26px;
+        padding: 0 9px;
+        border-radius: 7px;
+        border: 1px solid var(--border-color);
+        background: var(--surface-inner);
+        color: var(--fg);
+        font-family: inherit;
+        font-size: 11.5px;
+        font-weight: 500;
+        cursor: pointer;
+        transition:
+          background-color 140ms ease,
+          border-color 140ms ease;
+      }
+
+      .btn:hover:not(:disabled) {
+        background: var(--surface-hover);
+      }
+
+      .btn:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+
+      .btn-ghost {
+        background: transparent;
+        border-color: transparent;
+        color: var(--muted-fg);
+      }
+
+      .btn-ghost:hover:not(:disabled) {
+        background: var(--surface-hover);
+        color: var(--fg);
+      }
+
+      .btn svg {
+        width: 12px;
+        height: 12px;
+        flex: 0 0 auto;
+      }
+
+      .feedback {
+        font-size: 11px;
+        color: var(--muted-fg);
+        padding: 0 2px;
+      }
+
+      .feedback.is-ok {
+        color: var(--ok-fg);
+      }
+
+      .feedback.is-err {
+        color: var(--err-fg);
+      }
+
+      .feedback[hidden] {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="root">
+      <section class="outer-card" aria-label="Gemini Web Usage">
+        <!-- Top Header -->
+        <header class="header">
+          <div class="brand">
+            <svg
+              class="brand-icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              xmlns="http://www.w3.org/2000/svg"
+              aria-hidden="true"
+            >
+              <defs>
+                <linearGradient id="geminiSparkle" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#60a5fa" />
+                  <stop offset="52%" stop-color="#818cf8" />
+                  <stop offset="100%" stop-color="#c084fc" />
+                </linearGradient>
+              </defs>
+              <path
+                d="M12 2C12.7 7.1 16.9 11.3 22 12C16.9 12.7 12.7 16.9 12 22C11.3 16.9 7.1 12.7 2 12C7.1 11.3 11.3 7.1 12 2Z"
+                fill="url(#geminiSparkle)"
+              />
+            </svg>
+            <span class="brand-title">Gemini Web</span>
+            <span id="plan-pill" class="plan-pill" hidden>PRO</span>
+          </div>
+          <div class="header-meta">
+            <span id="updated-at" class="updated-at">等待同步</span>
+            <button
+              id="btn-refresh"
+              class="icon-btn"
+              type="button"
+              title="立即刷新"
+              aria-label="立即刷新"
+            >
+              <svg
+                id="refresh-svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <polyline points="21 3 21 9 15 9" />
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <!-- Inner Rounded Metrics Card -->
+        <div class="inner-card">
+          <div class="inner-header">
+            <span id="inner-subtitle" class="inner-subtitle">gemini.google.com/usage</span>
+            <span class="inner-unit">已用</span>
+          </div>
+
+          <div class="metric-list">
+            <!-- 5h / Current Usage -->
+            <div id="row-5h" class="metric-row" hidden>
+              <div class="metric-top">
+                <div class="metric-label-group">
+                  <span class="metric-name">Gemini · 5h</span>
+                  <span id="reset-5h" class="metric-reset"></span>
+                </div>
+                <span id="pct-5h" class="metric-pct">0%</span>
+              </div>
+              <div class="bar-track" role="progressbar" aria-label="Gemini 5小时用量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="track-5h">
+                <div id="fill-5h" class="bar-fill tone-green"></div>
+              </div>
+            </div>
+
+            <!-- Weekly Limit -->
+            <div id="row-wk" class="metric-row" hidden>
+              <div class="metric-top">
+                <div class="metric-label-group">
+                  <span class="metric-name">Gemini · 每周</span>
+                  <span id="reset-wk" class="metric-reset"></span>
+                </div>
+                <span id="pct-wk" class="metric-pct">0%</span>
+              </div>
+              <div class="bar-track" role="progressbar" aria-label="Gemini 每周限额" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="track-wk">
+                <div id="fill-wk" class="bar-fill tone-green"></div>
+              </div>
+            </div>
+
+            <div id="empty-metrics" class="empty-metrics">
+              暂无用量数据，点击右上角刷新或确认专属 Chrome 已登录。
+            </div>
+          </div>
+        </div>
+
+        <!-- Inline Stale / Error / 401 Banner -->
+        <div id="banner" class="banner" hidden></div>
+
+        <!-- Footer Controls -->
+        <footer class="footer">
+          <span class="extra-pill">
+            <span>Extra usage:</span>
+            <strong id="extra-value">--</strong>
+          </span>
+          <div class="actions">
+            <button id="btn-show" class="btn" type="button" title="显示专属 Chrome 窗口">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                <polyline points="15 3 21 3 21 9" />
+                <line x1="10" y1="14" x2="21" y2="3" />
+              </svg>
+              <span>显示 Chrome</span>
+            </button>
+            <button id="btn-hide" class="btn btn-ghost" type="button" title="隐藏专属 Chrome 到后台">
+              <span>隐藏 Chrome</span>
+            </button>
+          </div>
+        </footer>
+
+        <div id="feedback" class="feedback" hidden></div>
+      </section>
+    </main>
+
+    <script>
+      'use strict'
+      ;(function () {
+        var latestState = {
+          snapshot: null,
+          refreshing: false,
+          lastError: null,
+          binaryPath: null
+        }
+        var chromeBusy = false
+
+        var els = {
+          planPill: document.getElementById('plan-pill'),
+          updatedAt: document.getElementById('updated-at'),
+          btnRefresh: document.getElementById('btn-refresh'),
+          refreshSvg: document.getElementById('refresh-svg'),
+          innerSubtitle: document.getElementById('inner-subtitle'),
+          row5h: document.getElementById('row-5h'),
+          reset5h: document.getElementById('reset-5h'),
+          pct5h: document.getElementById('pct-5h'),
+          track5h: document.getElementById('track-5h'),
+          fill5h: document.getElementById('fill-5h'),
+          rowWk: document.getElementById('row-wk'),
+          resetWk: document.getElementById('reset-wk'),
+          pctWk: document.getElementById('pct-wk'),
+          trackWk: document.getElementById('track-wk'),
+          fillWk: document.getElementById('fill-wk'),
+          emptyMetrics: document.getElementById('empty-metrics'),
+          banner: document.getElementById('banner'),
+          extraValue: document.getElementById('extra-value'),
+          btnShow: document.getElementById('btn-show'),
+          btnHide: document.getElementById('btn-hide'),
+          feedback: document.getElementById('feedback')
+        }
+
+        function clampPercent(val) {
+          var n = Number(val)
+          if (!Number.isFinite(n)) return 0
+          return Math.max(0, Math.min(100, Math.round(n)))
+        }
+
+        function barToneClass(pct) {
+          if (pct >= 85) return 'tone-red'
+          if (pct >= 60) return 'tone-amber'
+          return 'tone-green'
+        }
+
+        function formatRelativeAge(fetchedAtMs) {
+          if (typeof fetchedAtMs !== 'number' || !Number.isFinite(fetchedAtMs)) {
+            return '等待同步'
+          }
+          var diffSec = Math.max(0, Math.floor((Date.now() - fetchedAtMs) / 1000))
+          if (diffSec < 60) return '更新于 刚刚'
+          var mins = Math.floor(diffSec / 60)
+          if (mins < 60) return '更新于 ' + mins + ' 分钟前'
+          var hours = Math.floor(mins / 60)
+          if (hours < 24) return '更新于 ' + hours + ' 小时前'
+          var days = Math.floor(hours / 24)
+          return '更新于 ' + days + ' 天前'
+        }
+
+        function applyMetricRow(metric, rowEl, resetEl, pctEl, trackEl, fillEl) {
+          if (!metric || typeof metric.percent !== 'number') {
+            rowEl.hidden = true
+            return false
+          }
+          var pct = clampPercent(metric.percent)
+          rowEl.hidden = false
+          resetEl.textContent = metric.reset_text ? '· ' + metric.reset_text : ''
+          pctEl.textContent = pct + '%'
+          trackEl.setAttribute('aria-valuenow', String(pct))
+          fillEl.className = 'bar-fill ' + barToneClass(pct)
+          fillEl.style.width = pct > 0 ? Math.max(pct, 2) + '%' : '0%'
+          return true
+        }
+
+        function render(state) {
+          if (!state || typeof state !== 'object') return
+          latestState = state
+          var snap = state.snapshot || null
+          var isRefreshing = Boolean(state.refreshing)
+
+          if (snap && snap.plan) {
+            els.planPill.textContent = snap.plan
+            els.planPill.hidden = false
+            els.innerSubtitle.textContent = 'Gemini Web · ' + snap.plan
+          } else {
+            els.planPill.hidden = true
+            els.innerSubtitle.textContent = 'gemini.google.com/usage'
+          }
+
+          els.updatedAt.textContent = isRefreshing
+            ? '正在刷新…'
+            : snap && typeof snap.fetched_at_ms === 'number'
+              ? formatRelativeAge(snap.fetched_at_ms) + (snap.stale ? ' · 缓存' : '')
+              : '等待同步'
+
+          els.btnRefresh.disabled = isRefreshing
+          if (isRefreshing) {
+            els.refreshSvg.classList.add('spinning')
+          } else {
+            els.refreshSvg.classList.remove('spinning')
+          }
+
+          var has5h = applyMetricRow(
+            snap && snap.current_usage,
+            els.row5h,
+            els.reset5h,
+            els.pct5h,
+            els.track5h,
+            els.fill5h
+          )
+          var hasWk = applyMetricRow(
+            snap && snap.weekly_limit,
+            els.rowWk,
+            els.resetWk,
+            els.pctWk,
+            els.trackWk,
+            els.fillWk
+          )
+          els.emptyMetrics.hidden = has5h || hasWk
+
+          els.extraValue.textContent = snap && snap.extra_usage ? snap.extra_usage : '--'
+
+          var errMsg = state.lastError || (snap && snap.error) || ''
+          var isStale = Boolean(snap && snap.stale)
+          if (errMsg || isStale) {
+            var needsAuth = /401|sign in|login|captcha|登录|验证/i.test(errMsg)
+            els.banner.hidden = false
+            els.banner.className = needsAuth ? 'banner is-error' : 'banner'
+            if (needsAuth) {
+              els.banner.textContent =
+                '需要登录 Google 账号或完成验证：请点击下方「显示 Chrome」完成后再刷新。' +
+                (errMsg ? '（' + errMsg + '）' : '')
+            } else if (errMsg) {
+              els.banner.textContent =
+                (has5h || hasWk ? '未能实时同步（当前展示缓存）：' : '未能连接 Chrome：') + errMsg
+            } else {
+              els.banner.textContent = '当前展示本地缓存数据，点击右上角刷新同步最新用量。'
+            }
+          } else {
+            els.banner.hidden = true
+          }
+        }
+
+        function setFeedback(message, ok) {
+          if (!message) {
+            els.feedback.hidden = true
+            return
+          }
+          els.feedback.hidden = false
+          els.feedback.className = 'feedback ' + (ok ? 'is-ok' : 'is-err')
+          els.feedback.textContent = message
+        }
+
+        function triggerRefresh() {
+          if (!window.orca || !window.orca.plugin) return
+          els.btnRefresh.disabled = true
+          els.refreshSvg.classList.add('spinning')
+          els.updatedAt.textContent = '正在刷新…'
+          window.orca.plugin.request('usage.refresh').then(
+            function (nextState) {
+              render(nextState)
+            },
+            function (err) {
+              render({
+                snapshot: latestState.snapshot,
+                refreshing: false,
+                lastError: err && err.message ? err.message : String(err),
+                binaryPath: latestState.binaryPath
+              })
+            }
+          )
+        }
+
+        function triggerChrome(action) {
+          if (chromeBusy || !window.orca || !window.orca.plugin) return
+          chromeBusy = true
+          els.btnShow.disabled = true
+          els.btnHide.disabled = true
+          setFeedback(action === 'show' ? '正在唤出专属 Chrome…' : '正在隐藏专属 Chrome…', true)
+          window.orca.plugin.request('chrome.control', { action: action }).then(
+            function (res) {
+              setFeedback(
+                res && res.message ? res.message : action === 'show' ? '已显示 Chrome' : '已隐藏 Chrome',
+                Boolean(res && res.ok)
+              )
+            },
+            function (err) {
+              setFeedback(err && err.message ? err.message : String(err), false)
+            }
+          ).finally(function () {
+            chromeBusy = false
+            els.btnShow.disabled = false
+            els.btnHide.disabled = false
+          })
+        }
+
+        els.btnRefresh.addEventListener('click', triggerRefresh)
+        els.btnShow.addEventListener('click', function () {
+          triggerChrome('show')
+        })
+        els.btnHide.addEventListener('click', function () {
+          triggerChrome('hide')
+        })
+
+        // Keep relative time label fresh while panel stays open
+        setInterval(function () {
+          if (!latestState.refreshing && latestState.snapshot) {
+            els.updatedAt.textContent =
+              formatRelativeAge(latestState.snapshot.fetched_at_ms) +
+              (latestState.snapshot.stale ? ' · 缓存' : '')
+          }
+        }, 30000)
+
+        if (window.orca && window.orca.plugin) {
+          window.orca.plugin.on('usage.updated', function (nextState) {
+            render(nextState)
+          })
+          window.orca.plugin.request('usage.get').then(
+            function (initialState) {
+              render(initialState)
+            },
+            function (err) {
+              render({
+                snapshot: null,
+                refreshing: false,
+                lastError: err && err.message ? err.message : String(err),
+                binaryPath: null
+              })
+            }
+          )
+        }
+      })()
+    </script>
+  </body>
+</html>
