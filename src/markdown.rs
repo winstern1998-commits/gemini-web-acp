@@ -27,6 +27,7 @@ pub fn html_to_markdown(html: &str) -> String {
 struct RenderCtx {
     out: String,
     in_pre: bool,
+    preserve_leading_space: bool,
     list_stack: Vec<ListKind>,
     blockquote_depth: usize,
 }
@@ -55,7 +56,7 @@ fn render_node(node: &Node, ctx: &mut RenderCtx) {
                     return;
                 }
                 if collapsed == " " {
-                    if ctx.out.is_empty()
+                    if (ctx.out.is_empty() && !ctx.preserve_leading_space)
                         || ctx.out.ends_with('\n')
                         || ctx.out.ends_with(' ')
                     {
@@ -67,7 +68,7 @@ fn render_node(node: &Node, ctx: &mut RenderCtx) {
                         write_blockquote_prefix(ctx);
                     }
                     if collapsed.starts_with(' ')
-                        && (ctx.out.is_empty()
+                        && ((ctx.out.is_empty() && !ctx.preserve_leading_space)
                             || ctx.out.ends_with('\n')
                             || ctx.out.ends_with(' '))
                     {
@@ -167,43 +168,13 @@ fn render_element(el: &Element, ctx: &mut RenderCtx) {
             ctx.out.push_str("---\n\n");
         }
         "strong" | "b" => {
-            let inner = render_inline_fragment(&el.children);
-            let trimmed = inner.trim();
-            if !trimmed.is_empty() {
-                if inner.starts_with(' ') && !ctx.out.ends_with(' ') && !ctx.out.ends_with('\n') {
-                    ctx.out.push(' ');
-                }
-                ctx.out.push_str("**");
-                ctx.out.push_str(trimmed);
-                ctx.out.push_str("**");
-                if inner.ends_with(' ') {
-                    ctx.out.push(' ');
-                }
-            }
+            emit_inline_wrapper(&el.children, "**", ctx);
         }
         "em" | "i" => {
-            let inner = render_inline_fragment(&el.children);
-            let trimmed = inner.trim();
-            if !trimmed.is_empty() {
-                if inner.starts_with(' ') && !ctx.out.ends_with(' ') && !ctx.out.ends_with('\n') {
-                    ctx.out.push(' ');
-                }
-                ctx.out.push('*');
-                ctx.out.push_str(trimmed);
-                ctx.out.push('*');
-                if inner.ends_with(' ') {
-                    ctx.out.push(' ');
-                }
-            }
+            emit_inline_wrapper(&el.children, "*", ctx);
         }
         "del" | "s" | "strike" => {
-            let inner = render_inline_fragment(&el.children);
-            let trimmed = inner.trim();
-            if !trimmed.is_empty() {
-                ctx.out.push_str("~~");
-                ctx.out.push_str(trimmed);
-                ctx.out.push_str("~~");
-            }
+            emit_inline_wrapper(&el.children, "~~", ctx);
         }
         "code" => {
             if ctx.in_pre {
@@ -241,6 +212,7 @@ fn render_element(el: &Element, ctx: &mut RenderCtx) {
             let mut sub = RenderCtx {
                 out: String::new(),
                 in_pre: false,
+                preserve_leading_space: false,
                 list_stack: Vec::new(),
                 blockquote_depth: 0,
             };
@@ -553,7 +525,16 @@ fn pad_row(row: &[String], cols: usize) -> Vec<String> {
     for i in 0..cols {
         let cell = row
             .get(i)
-            .map(|s| s.replace('|', "\\|").replace('\n', " "))
+            .map(|s| {
+                let single_line = s
+                    .replace("\r\n", "\n")
+                    .split('\n')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                single_line.replace('|', "\\|")
+            })
             .unwrap_or_default();
         out.push(cell.trim().to_string());
     }
@@ -589,8 +570,53 @@ fn collect_table_rows(el: &Element, in_thead: bool, out: &mut Vec<(bool, Vec<Str
     }
 }
 
+fn emit_inline_wrapper(children: &[Node], marker: &str, ctx: &mut RenderCtx) {
+    let inner = render_inline_fragment(children);
+    let leading_space = inner.starts_with(char::is_whitespace);
+    let trailing_space = inner.ends_with(char::is_whitespace);
+    let trimmed = inner.trim();
+
+    if trimmed.is_empty() {
+        // Preserve a whitespace-only bold/italic span as a single space between neighbors
+        if (leading_space || trailing_space)
+            && !ctx.out.is_empty()
+            && !ctx.out.ends_with('\n')
+            && !ctx.out.ends_with(' ')
+        {
+            ctx.out.push(' ');
+        }
+        return;
+    }
+
+    if leading_space {
+        if !ctx.out.is_empty() && !ctx.out.ends_with(' ') && !ctx.out.ends_with('\n') {
+            ctx.out.push(' ');
+        }
+    } else if ctx.out.ends_with(marker) && !ctx.out.ends_with(&format!("\\{}", marker)) {
+        // Merge directly adjacent identical wrappers (e.g. <b>7</b><b>个</b> -> **7个**, never **7****个**)
+        let new_len = ctx.out.len() - marker.len();
+        ctx.out.truncate(new_len);
+        ctx.out.push_str(trimmed);
+        ctx.out.push_str(marker);
+        if trailing_space {
+            ctx.out.push(' ');
+        }
+        return;
+    }
+
+    ctx.out.push_str(marker);
+    ctx.out.push_str(trimmed);
+    ctx.out.push_str(marker);
+    if trailing_space {
+        ctx.out.push(' ');
+    }
+}
+
 fn render_inline_fragment(nodes: &[Node]) -> String {
-    let mut sub = RenderCtx::default();
+    let mut sub = RenderCtx {
+        preserve_leading_space: true,
+        ..Default::default()
+    };
     render_nodes(nodes, &mut sub);
     sub.out
 }

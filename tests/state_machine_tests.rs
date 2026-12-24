@@ -19,6 +19,7 @@ fn two_phase_thinking_timeline_then_streamed_deltas() {
         thought_complete: false,
         response_html: String::new(),
         auth_blocked: None,
+        ..Default::default()
     };
     let out1 = sm.step(&s1);
     assert_eq!(
@@ -43,6 +44,7 @@ fn two_phase_thinking_timeline_then_streamed_deltas() {
         thought_complete: true,
         response_html: "<p>Hello</p>".to_string(),
         auth_blocked: None,
+        ..Default::default()
     };
     let out2 = sm.step(&s2);
     assert_eq!(
@@ -235,5 +237,111 @@ fn does_not_prematurely_finish_empty_during_thinking_to_answer_transition() {
     match sm.step(&answer) {
         StepOutcome::Done { full_markdown, .. } => assert_eq!(full_markdown, "测试通过"),
         other => panic!("expected Done with 测试通过, got {:?}", other),
+    }
+}
+
+#[test]
+fn safe_block_boundary_streaming_seals_intro_and_emits_full_6x7_table_intact() {
+    let mut sm = ResponseCaptureMachine::with_stable_polls(DeliveryMode::Stream, 2);
+
+    // Poll 1: Block 0 is still actively growing mid-bold -> MUST stay buffered (0 message chunks)
+    let p1 = DomSnapshot {
+        is_generating: true,
+        response_blocks_html: vec![
+            r#"<p><span>当前 <b>Http Only</b></span></p>"#.to_string(),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(sm.step(&p1), StepOutcome::Continue(vec![]));
+
+    // Poll 2: Block 0 finishes and Block 1 (table) begins with ONLY 2 header columns ->
+    // Block 0 is now sealed and streams immediately; partial 2-column table stays buffered!
+    let full_intro_html = r#"<p><span>当前 <b>Http Only Sandbox Bridge</b> 共注册了 <b>7 个节点</b>，其中 <b>3 个在线</b>、<b>4 个离线</b>：</span></p>"#;
+    let partial_table_html = r#"<table><thead><tr><th>节点 ID (<code>node_id</code>)</th><th>状态</th></tr></thead></table>"#;
+    let p2 = DomSnapshot {
+        is_generating: true,
+        response_blocks_html: vec![
+            full_intro_html.to_string(),
+            partial_table_html.to_string(),
+        ],
+        ..Default::default()
+    };
+    let out2 = sm.step(&p2);
+    assert_eq!(
+        out2,
+        StepOutcome::Continue(vec![CaptureEvent::MessageChunk(
+            "当前 **Http Only Sandbox Bridge** 共注册了 **7 个节点**，其中 **3 个在线**、**4 个离线**：".to_string()
+        )])
+    );
+
+    // Poll 3: Table expands to all 6 columns and 7 data rows (still generating as last block) -> still buffered
+    let mut rows = String::new();
+    for i in 1..=7 {
+        let status = if i <= 3 { "🟢 在线" } else { "⚪ 离线" };
+        rows.push_str(&format!(
+            "<tr><td><p><code>node-{i}</code></p></td><td><p>{status}</p></td><td><p>Linux (<code>x86_64</code>)</p></td><td><p><code>/root</code></p></td><td><p><code>0.3.0</code></p></td><td><p>{i} 秒前</p></td></tr>"
+        ));
+    }
+    let full_table_html = format!(
+        r#"<table><thead><tr><th>节点 ID (<code>node_id</code>)</th><th>状态</th><th>环境 / 硬件</th><th>默认目录</th><th>Worker 版本</th><th>最近心跳</th></tr></thead><tbody>{}</tbody></table>"#,
+        rows
+    );
+    let p3 = DomSnapshot {
+        is_generating: true,
+        response_blocks_html: vec![
+            full_intro_html.to_string(),
+            full_table_html.clone(),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(sm.step(&p3), StepOutcome::Continue(vec![]));
+
+    // Poll 4: Block 2 (closing question) begins -> Block 1 (complete 6x7 table) is now sealed & streams intact!
+    let closing_html = r#"<p><span>需要我对其中某个在线节点执行命令或查看状态吗？</span></p>"#;
+    let p4 = DomSnapshot {
+        is_generating: true,
+        response_blocks_html: vec![
+            full_intro_html.to_string(),
+            full_table_html.clone(),
+            closing_html.to_string(),
+        ],
+        ..Default::default()
+    };
+    let out4 = sm.step(&p4);
+    let table_chunk = match out4 {
+        StepOutcome::Continue(ev) => {
+            assert_eq!(ev.len(), 1);
+            match &ev[0] {
+                CaptureEvent::MessageChunk(s) => s.clone(),
+                other => panic!("expected MessageChunk, got {:?}", other),
+            }
+        }
+        other => panic!("expected Continue with sealed table, got {:?}", other),
+    };
+    assert!(table_chunk.starts_with("\n\n| 节点 ID (`node_id`) | 状态 | 环境 / 硬件 | 默认目录 | Worker 版本 | 最近心跳 |"));
+    for i in 1..=7 {
+        assert!(table_chunk.contains(&format!("| `node-{}` |", i)), "missing row {}", i);
+    }
+
+    // Polls 5 & 6: Generation finishes and stabilizes -> Block 2 emits cleanly on Done!
+    let settled = DomSnapshot {
+        is_generating: false,
+        ..p4.clone()
+    };
+    assert_eq!(sm.step(&settled), StepOutcome::Continue(vec![]));
+    match sm.step(&settled) {
+        StepOutcome::Done { events, full_markdown, .. } => {
+            assert_eq!(
+                events,
+                vec![CaptureEvent::MessageChunk(
+                    "\n\n需要我对其中某个在线节点执行命令或查看状态吗？".to_string()
+                )]
+            );
+            assert!(!full_markdown.contains("****"));
+            assert!(full_markdown.contains("当前 **Http Only Sandbox Bridge** 共注册了 **7 个节点**"));
+            assert!(full_markdown.contains("| `node-7` | ⚪ 离线 |"));
+            assert!(full_markdown.ends_with("需要我对其中某个在线节点执行命令或查看状态吗？"));
+        }
+        other => panic!("expected Done, got {:?}", other),
     }
 }

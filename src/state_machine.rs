@@ -14,8 +14,11 @@ pub struct DomSnapshot {
     /// Ordered timeline items (thought step lines and tool connector badges).
     pub thought_items: Vec<String>,
     pub thought_complete: bool,
-    /// Raw HTML of the latest model response container.
+    /// Raw HTML of the latest model response container (fallback when blocks are not provided).
     pub response_html: String,
+    /// Ordered top-level block HTML snippets inside the latest response body container.
+    /// Used for Safe Block-Boundary Streaming (Plan A).
+    pub response_blocks_html: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +47,11 @@ pub struct ResponseCaptureMachine {
     emitted_thoughts: Vec<String>,
     emitted_heading: Option<String>,
     emitted_complete: bool,
+    /// Block-boundary streaming state (Plan A)
+    emitted_block_count: usize,
+    latest_blocks_md: Vec<String>,
+    using_block_mode: bool,
+    /// Legacy full-HTML prefix streaming fallback state
     emitted_markdown: String,
     latest_markdown: String,
     last_observed_signature: Option<(Vec<String>, String)>,
@@ -65,6 +73,9 @@ impl ResponseCaptureMachine {
             emitted_thoughts: Vec::new(),
             emitted_heading: None,
             emitted_complete: false,
+            emitted_block_count: 0,
+            latest_blocks_md: Vec::new(),
+            using_block_mode: false,
             emitted_markdown: String::new(),
             latest_markdown: String::new(),
             last_observed_signature: None,
@@ -128,29 +139,53 @@ impl ResponseCaptureMachine {
         }
 
         // Phase 2: Answer generation
-        let new_markdown = if snapshot.response_html.trim().is_empty() {
-            String::new()
-        } else {
-            html_to_markdown(&snapshot.response_html)
-        };
+        if !snapshot.response_blocks_html.is_empty() {
+            self.using_block_mode = true;
+            let blocks_md: Vec<String> = snapshot
+                .response_blocks_html
+                .iter()
+                .map(|h| html_to_markdown(h))
+                .filter(|m| !m.is_empty())
+                .collect();
 
-        if !new_markdown.is_empty() {
-            self.seen_activity = true;
-            self.latest_markdown = new_markdown.clone();
+            if !blocks_md.is_empty() {
+                self.seen_activity = true;
+                self.latest_blocks_md = blocks_md;
+                self.latest_markdown = self.latest_blocks_md.join("\n\n");
 
-            if self.delivery_mode == DeliveryMode::Stream {
-                if self.emitted_markdown.is_empty() {
-                    events.push(CaptureEvent::MessageChunk(new_markdown.clone()));
-                    self.emitted_markdown = new_markdown.clone();
-                } else if new_markdown.starts_with(&self.emitted_markdown)
-                    && new_markdown.len() > self.emitted_markdown.len()
-                {
-                    let delta = &new_markdown[self.emitted_markdown.len()..];
-                    events.push(CaptureEvent::MessageChunk(delta.to_string()));
-                    self.emitted_markdown = new_markdown.clone();
+                // Safe Block-Boundary Streaming (Plan A):
+                // While generating, ONLY emit finalized/sealed blocks [0 .. N-1]
+                // (those followed by a subsequent block). Keep the actively-growing
+                // last block buffered so mid-tag <b>/<code> and partial <table> headers
+                // are NEVER split or corrupted.
+                if self.delivery_mode == DeliveryMode::Stream && snapshot.is_generating {
+                    let sealed_count = self.latest_blocks_md.len().saturating_sub(1);
+                    self.emit_blocks_up_to(sealed_count, &mut events);
                 }
-                // Note: If DOM reflow mutated an earlier prefix so `starts_with` is false,
-                // we intentionally hold emission to prevent duplicate/garbled output.
+            }
+        } else if !self.using_block_mode {
+            let new_markdown = if snapshot.response_html.trim().is_empty() {
+                String::new()
+            } else {
+                html_to_markdown(&snapshot.response_html)
+            };
+
+            if !new_markdown.is_empty() {
+                self.seen_activity = true;
+                self.latest_markdown = new_markdown.clone();
+
+                if self.delivery_mode == DeliveryMode::Stream {
+                    if self.emitted_markdown.is_empty() {
+                        events.push(CaptureEvent::MessageChunk(new_markdown.clone()));
+                        self.emitted_markdown = new_markdown.clone();
+                    } else if new_markdown.starts_with(&self.emitted_markdown)
+                        && new_markdown.len() > self.emitted_markdown.len()
+                    {
+                        let delta = &new_markdown[self.emitted_markdown.len()..];
+                        events.push(CaptureEvent::MessageChunk(delta.to_string()));
+                        self.emitted_markdown = new_markdown.clone();
+                    }
+                }
             }
         }
 
@@ -185,24 +220,41 @@ impl ResponseCaptureMachine {
         };
 
         if has_meaningful_output && self.stable_poll_count >= required_polls {
-            match self.delivery_mode {
-                DeliveryMode::Final => {
-                    if !self.latest_markdown.is_empty() {
-                        events.push(CaptureEvent::MessageChunk(self.latest_markdown.clone()));
-                        self.emitted_markdown = self.latest_markdown.clone();
+            if self.using_block_mode {
+                match self.delivery_mode {
+                    DeliveryMode::Final => {
+                        if !self.latest_markdown.is_empty() {
+                            events.push(CaptureEvent::MessageChunk(self.latest_markdown.clone()));
+                            self.emitted_block_count = self.latest_blocks_md.len();
+                        }
+                    }
+                    DeliveryMode::Stream => {
+                        let total = self.latest_blocks_md.len();
+                        self.emit_blocks_up_to(total, &mut events);
                     }
                 }
-                DeliveryMode::Stream => {
-                    if !self.latest_markdown.is_empty() {
-                        if self.emitted_markdown.is_empty() {
+            } else {
+                match self.delivery_mode {
+                    DeliveryMode::Final => {
+                        if !self.latest_markdown.is_empty() {
                             events.push(CaptureEvent::MessageChunk(self.latest_markdown.clone()));
                             self.emitted_markdown = self.latest_markdown.clone();
-                        } else if self.latest_markdown.starts_with(&self.emitted_markdown)
-                            && self.latest_markdown.len() > self.emitted_markdown.len()
-                        {
-                            let tail = &self.latest_markdown[self.emitted_markdown.len()..];
-                            events.push(CaptureEvent::MessageChunk(tail.to_string()));
-                            self.emitted_markdown = self.latest_markdown.clone();
+                        }
+                    }
+                    DeliveryMode::Stream => {
+                        if !self.latest_markdown.is_empty() {
+                            if self.emitted_markdown.is_empty() {
+                                events.push(CaptureEvent::MessageChunk(
+                                    self.latest_markdown.clone(),
+                                ));
+                                self.emitted_markdown = self.latest_markdown.clone();
+                            } else if self.latest_markdown.starts_with(&self.emitted_markdown)
+                                && self.latest_markdown.len() > self.emitted_markdown.len()
+                            {
+                                let tail = &self.latest_markdown[self.emitted_markdown.len()..];
+                                events.push(CaptureEvent::MessageChunk(tail.to_string()));
+                                self.emitted_markdown = self.latest_markdown.clone();
+                            }
                         }
                     }
                 }
@@ -216,6 +268,20 @@ impl ResponseCaptureMachine {
         }
 
         StepOutcome::Continue(events)
+    }
+
+    fn emit_blocks_up_to(&mut self, target_count: usize, events: &mut Vec<CaptureEvent>) {
+        let limit = target_count.min(self.latest_blocks_md.len());
+        while self.emitted_block_count < limit {
+            let block = &self.latest_blocks_md[self.emitted_block_count];
+            let chunk = if self.emitted_block_count == 0 {
+                block.clone()
+            } else {
+                format!("\n\n{}", block)
+            };
+            events.push(CaptureEvent::MessageChunk(chunk));
+            self.emitted_block_count += 1;
+        }
     }
 }
 

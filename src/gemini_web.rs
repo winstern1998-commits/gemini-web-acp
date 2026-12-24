@@ -811,27 +811,81 @@ impl GeminiWebManager {
                     }}
                 }}
 
-                // 5. Phase 2: Latest model response HTML (strictly scoped to real response body, NEVER raw section wrapper)
-                const extractCleanHtml = (el) => {{
-                    if (!el) return '';
+                // 5. Phase 2: Latest model response HTML & ordered top-level block HTMLs
+                // (strictly scoped to real response body, NEVER raw section wrapper)
+                const stripExcluded = (el) => {{
                     const clone = el.cloneNode(true);
                     for (const ex of cfg.response_exclude_selectors || []) {{
                         try {{
                             clone.querySelectorAll(ex).forEach(n => n.remove());
                         }} catch (_) {{}}
                     }}
-                    return clone.innerHTML || '';
+                    return clone;
+                }};
+                const extractCleanHtml = (el) => {{
+                    if (!el) return '';
+                    return stripExcluded(el).innerHTML || '';
+                }};
+                const extractCleanBlocks = (el) => {{
+                    if (!el) return [];
+                    const clone = stripExcluded(el);
+                    const leafTags = new Set([
+                        'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+                        'ul', 'ol', 'table', 'pre', 'blockquote', 'hr', 'code-block'
+                    ]);
+                    const hasProseOutsideTable = (node) => {{
+                        for (const el of node.querySelectorAll('p, ul, ol, h1, h2, h3, h4, h5, h6, pre, blockquote')) {{
+                            if (!el.closest('table')) return true;
+                        }}
+                        return false;
+                    }};
+                    const isLeafBlock = (node) => {{
+                        if (!node || node.nodeType !== 1) return false;
+                        const tag = node.tagName.toLowerCase();
+                        if (leafTags.has(tag) || node.classList.contains('code-block')) return true;
+                        if (tag === 'div' && node.querySelector('table') && !hasProseOutsideTable(node)) {{
+                            return true;
+                        }}
+                        return false;
+                    }};
+                    let container = clone;
+                    while (container.children.length === 1) {{
+                        const only = container.children[0];
+                        if (only.tagName.toLowerCase() !== 'div' || isLeafBlock(only)) break;
+                        const hasDirectText = Array.from(container.childNodes).some(
+                            n => n.nodeType === 3 && (n.nodeValue || '').trim().length > 0
+                        );
+                        if (hasDirectText) break;
+                        container = only;
+                    }}
+                    const blocks = [];
+                    for (const child of Array.from(container.children)) {{
+                        const html = (child.outerHTML || '').trim();
+                        const text = (child.innerText || child.textContent || '').trim();
+                        if (html && (text.length > 0 || child.querySelector('hr, img'))) {{
+                            blocks.push(html);
+                        }}
+                    }}
+                    if (blocks.length === 0) {{
+                        const fallback = (clone.innerHTML || '').trim();
+                        if (fallback) blocks.push(fallback);
+                    }}
+                    return blocks;
                 }};
 
                 let responseHtml = '';
+                let responseBlocksHtml = [];
                 if (bodyEl) {{
                     responseHtml = extractCleanHtml(bodyEl);
+                    responseBlocksHtml = extractCleanBlocks(bodyEl);
                 }} else if (!newTurn) {{
                     for (const s of cfg.response_containers || []) {{
                         try {{
                             const els = document.querySelectorAll(s);
                             if (els.length > baseResponses) {{
-                                responseHtml = extractCleanHtml(els[els.length - 1]);
+                                const targetEl = els[els.length - 1];
+                                responseHtml = extractCleanHtml(targetEl);
+                                responseBlocksHtml = extractCleanBlocks(targetEl);
                                 break;
                             }}
                         }} catch (_) {{}}
@@ -845,7 +899,8 @@ impl GeminiWebManager {
                     thoughtHeading,
                     thoughtItems,
                     thoughtComplete,
-                    responseHtml
+                    responseHtml,
+                    responseBlocksHtml
                 }};
             }})()"#,
             cfg = selectors_json,
@@ -895,6 +950,15 @@ fn parse_snapshot_value(val: &Value) -> DomSnapshot {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let response_blocks_html = val
+        .get("responseBlocksHtml")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
 
     DomSnapshot {
         url,
@@ -904,6 +968,7 @@ fn parse_snapshot_value(val: &Value) -> DomSnapshot {
         thought_items,
         thought_complete,
         response_html,
+        response_blocks_html,
     }
 }
 

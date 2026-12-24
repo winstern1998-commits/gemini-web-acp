@@ -139,3 +139,127 @@ fn strips_2026_gemini_web_followup_chips_action_bar_and_thinking_blocks() {
     let md = html_to_markdown(html);
     assert_eq!(md, "你好！有什么我可以帮你的？");
 }
+
+#[test]
+fn preserves_inline_whitespace_and_prevents_quadruple_asterisk_artifacts() {
+    // 1. Real Gemini Web 2026 intro paragraph with <b> tags
+    let html1 = r#"<p dir="ltr"><span>当前 <b>Http Only Sandbox Bridge</b> 共注册了 <b>7 个节点</b>，其中 <b>3 个在线</b>、<b>4 个离线</b>：</span></p>"#;
+    assert_eq!(
+        html_to_markdown(html1),
+        "当前 **Http Only Sandbox Bridge** 共注册了 **7 个节点**，其中 **3 个在线**、**4 个离线**："
+    );
+
+    // 2. Adjacent bold spans with leading/trailing spaces inside tags must preserve spaces and never produce ****
+    let html2 = r#"<p>当前 <b>Http</b><b> Only</b><b> Sandbox</b><b> Bridge</b> 共注册了 <b>7</b><b> 个</b>节点，其中 <b>3 </b><b>个</b>在线</p>"#;
+    let md2 = html_to_markdown(html2);
+    assert!(!md2.contains("****"), "must not contain ****: {}", md2);
+    assert_eq!(
+        md2,
+        "当前 **Http** **Only** **Sandbox** **Bridge** 共注册了 **7** **个**节点，其中 **3** **个**在线"
+    );
+
+    // 3. Directly adjacent bold spans with no spaces merge cleanly instead of ****
+    let html3 = r#"<p><b>7</b><b>个</b></p>"#;
+    assert_eq!(html_to_markdown(html3), "**7个**");
+
+    // 4. Adjacent span/code/strong nodes preserve whitespace
+    let html4 = r#"<p><span>Node</span> <code>dorm-nas</code> <strong>online</strong></p>"#;
+    assert_eq!(html_to_markdown(html4), "Node `dorm-nas` **online**");
+}
+
+#[test]
+fn converts_gemini_2026_multicolumn_table_with_nested_divs_code_emoji_and_pipes() {
+    let html = r#"
+        <div>
+          <table>
+            <thead>
+              <tr>
+                <th scope="col"><div><p dir="ltr"><span>节点 ID (<code>node_id</code>)</span></p></div><span aria-hidden="true" data-hide-from-message-actions=""></span></th>
+                <th scope="col"><div><p dir="ltr"><span>状态</span></p></div></th>
+                <th scope="col"><div><p dir="ltr"><span>环境 / 硬件</span></p></div></th>
+                <th scope="col"><div><p dir="ltr"><span>默认目录</span></p></div></th>
+                <th scope="col"><div><p dir="ltr"><span>Worker 版本</span></p></div></th>
+                <th scope="col"><div><p dir="ltr"><span>最近心跳</span></p></div></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><div><p><span><code>ser867858595636</code></span></p></div></td>
+                <td><div><p><span>🟢 在线</span></p></div></td>
+                <td><div><p><span>Linux (<code>x86_64</code> | main)</span></p></div></td>
+                <td><div><p><span><code>/root</code></span></p></div></td>
+                <td><div><p><span><code>0.3.0</code></span></p></div></td>
+                <td><div><p><span>6 秒前</span></p></div></td>
+              </tr>
+            </tbody>
+          </table>
+          <div data-hide-from-message-actions=""><button data-testid="table-more-options-button"><span aria-hidden="true">more_horiz</span></button></div>
+        </div>
+    "#;
+    let md = html_to_markdown(html);
+    assert!(!md.contains("more_horiz"), "table chrome leaked:\n{}", md);
+    assert_eq!(
+        md,
+        "| 节点 ID (`node_id`) | 状态 | 环境 / 硬件 | 默认目录 | Worker 版本 | 最近心跳 |\n\
+         | --- | --- | --- | --- | --- | --- |\n\
+         | `ser867858595636` | 🟢 在线 | Linux (`x86_64` \\| main) | `/root` | `0.3.0` | 6 秒前 |"
+    );
+}
+
+#[test]
+fn optional_live_captured_blocks_verification() {
+    let Ok(path) = std::env::var("GEMINI_WEB_ACP_LIVE_BLOCKS_JSON") else {
+        return;
+    };
+    let raw = std::fs::read_to_string(&path).expect("read live blocks json");
+    let blocks: Vec<String> = serde_json::from_str(&raw).expect("parse live blocks json");
+    let mut sm = gemini_web_acp::state_machine::ResponseCaptureMachine::with_stable_polls(
+        gemini_web_acp::config::DeliveryMode::Stream,
+        2,
+    );
+    let mut streamed = String::new();
+    // Simulate block-by-block arrival while generating
+    for end in 1..=blocks.len() {
+        let snap = gemini_web_acp::state_machine::DomSnapshot {
+            is_generating: true,
+            response_blocks_html: blocks[..end].to_vec(),
+            ..Default::default()
+        };
+        if let gemini_web_acp::state_machine::StepOutcome::Continue(evs) = sm.step(&snap) {
+            for e in evs {
+                if let gemini_web_acp::state_machine::CaptureEvent::MessageChunk(s) = e {
+                    streamed.push_str(&s);
+                }
+            }
+        }
+    }
+    let settled = gemini_web_acp::state_machine::DomSnapshot {
+        is_generating: false,
+        response_blocks_html: blocks,
+        ..Default::default()
+    };
+    let _ = sm.step(&settled);
+    match sm.step(&settled) {
+        gemini_web_acp::state_machine::StepOutcome::Done {
+            events,
+            full_markdown,
+            ..
+        } => {
+            for e in events {
+                if let gemini_web_acp::state_machine::CaptureEvent::MessageChunk(s) = e {
+                    streamed.push_str(&s);
+                }
+            }
+            assert_eq!(streamed, full_markdown, "streamed chunks must equal full markdown");
+            assert!(!full_markdown.contains("****"), "found **** artifact");
+            assert!(full_markdown.contains("Http Only Sandbox Bridge"));
+            let table_lines: Vec<&str> = full_markdown
+                .lines()
+                .filter(|l| l.starts_with('|'))
+                .collect();
+            assert_eq!(table_lines.len(), 9, "expected header + separator + 7 data rows");
+            println!("=== VERIFIED LIVE CONVERTED MARKDOWN ===\n{}\n=== END ===", full_markdown);
+        }
+        other => panic!("expected Done, got {:?}", other),
+    }
+}
