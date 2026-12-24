@@ -6,10 +6,14 @@ use crate::config::{
 };
 use crate::lock::FileLock;
 use crate::selectors::SelectorsConfig;
-use crate::state_machine::{CaptureEvent, DomSnapshot, ResponseCaptureMachine, StepOutcome};
+use crate::state_machine::{
+    CaptureEvent, ConfirmationCard, DomSnapshot, PermissionDecision, ResponseCaptureMachine,
+    StepOutcome,
+};
 use crate::tab_pool::ManagedTabStore;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::Arc;
@@ -211,7 +215,7 @@ impl GeminiWebManager {
         Ok(new_client)
     }
 
-    pub async fn run_prompt<F, U>(
+    pub async fn run_prompt<F, U, P, PFut>(
         &self,
         session_id: &str,
         prompt_text: &str,
@@ -221,10 +225,13 @@ impl GeminiWebManager {
         mut cancel_rx: watch::Receiver<bool>,
         mut on_event: F,
         mut on_conversation_url: U,
+        mut on_confirmation: P,
     ) -> Result<PromptRunResult, GeminiError>
     where
         F: FnMut(CaptureEvent),
         U: FnMut(String),
+        P: FnMut(ConfirmationCard, watch::Receiver<bool>) -> PFut,
+        PFut: Future<Output = PermissionDecision>,
     {
         if *cancel_rx.borrow() {
             return Err(GeminiError::Cancelled);
@@ -244,7 +251,7 @@ impl GeminiWebManager {
         .map_err(|e| GeminiError::Internal(format!("Setup lock join error: {}", e)))?
         .map_err(GeminiError::Transport)?;
 
-        let (_target_id, mut conn, is_fresh_tab, mut busy_guard) = self
+        let (target_id, mut conn, is_fresh_tab, mut busy_guard) = self
             .ensure_session_tab(&cdp, session_id, target_url, &mut cancel_rx)
             .await?;
 
@@ -276,8 +283,9 @@ impl GeminiWebManager {
         // Poll two-phase DOM state machine
         let mut machine = ResponseCaptureMachine::new(self.delivery_mode);
         let mut captured_url = existing_conversation_url.map(|s| s.to_string());
-        let deadline =
+        let mut deadline =
             tokio::time::Instant::now() + Duration::from_secs(self.turn_timeout_secs);
+        let mut extra_markdown_notes: Vec<String> = Vec::new();
 
         loop {
             if *cancel_rx.borrow() {
@@ -315,13 +323,155 @@ impl GeminiWebManager {
                         on_event(ev);
                     }
                 }
+                StepOutcome::ConfirmationRequired { events, card } => {
+                    // 1. Flush any preceding response text / card summary chunks to Orca first
+                    for ev in events {
+                        on_event(ev);
+                    }
+                    let current_md = machine.full_markdown();
+                    if !card.title.is_empty() && !current_md.contains(&card.title) {
+                        let preview = if card.summary.is_empty() {
+                            format!("### {}", card.title)
+                        } else {
+                            format!("### {}\n\n{}", card.title, card.summary)
+                        };
+                        let chunk = if current_md.is_empty() && extra_markdown_notes.is_empty() {
+                            preview.clone()
+                        } else {
+                            format!("\n\n{}", preview)
+                        };
+                        on_event(CaptureEvent::MessageChunk(chunk));
+                        extra_markdown_notes.push(preview);
+                    }
+
+                    // 2. Pause turn settlement and invoke Orca's native session/request_permission UI
+                    let wait_started = tokio::time::Instant::now();
+                    let decision = on_confirmation(card.clone(), cancel_rx.clone()).await;
+                    deadline += wait_started.elapsed();
+
+                    match decision {
+                        PermissionDecision::Confirm => {
+                            if *cancel_rx.borrow() {
+                                let _ = self.click_confirmation_button(&mut conn, &card, false).await;
+                                return Err(GeminiError::Cancelled);
+                            }
+                            match self.click_confirmation_button(&mut conn, &card, true).await {
+                                Ok(true) => {
+                                    eprintln!(
+                                        "[gemini-web-acp] clicked Confirm ('{}') on hidden Chrome tab for card '{}'",
+                                        card.confirm_label, card.title
+                                    );
+                                }
+                                Ok(false) => {
+                                    eprintln!(
+                                        "[gemini-web-acp] warning: active Confirm button not found when confirming card '{}'",
+                                        card.title
+                                    );
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "[gemini-web-acp] warning: failed clicking Confirm on card '{}': {}",
+                                        card.title, e
+                                    );
+                                }
+                            }
+                            machine.begin_post_confirmation_wait();
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                                res = cancel_rx.changed() => {
+                                    if res.is_ok() && *cancel_rx.borrow() {
+                                        let _ = self.click_stop_button(&mut conn).await;
+                                        return Err(GeminiError::Cancelled);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        PermissionDecision::Cancel => {
+                            let _ = self.click_confirmation_button(&mut conn, &card, false).await;
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            let mut full_markdown = machine.full_markdown();
+                            for note in &extra_markdown_notes {
+                                if !full_markdown.contains(note) {
+                                    if !full_markdown.is_empty() {
+                                        full_markdown.push_str("\n\n");
+                                    }
+                                    full_markdown.push_str(note);
+                                }
+                            }
+                            return Ok(PromptRunResult {
+                                full_markdown,
+                                thoughts: machine.emitted_thoughts().to_vec(),
+                                conversation_url: captured_url,
+                            });
+                        }
+                        PermissionDecision::Cancelled => {
+                            let _ = self.click_confirmation_button(&mut conn, &card, false).await;
+                            return Err(GeminiError::Cancelled);
+                        }
+                        PermissionDecision::ShowChrome => {
+                            // Activate the exact tab in Chrome and reveal the Chrome window, WITHOUT clicking Cancel!
+                            if let Err(e) = cdp.activate_tab(&target_id).await {
+                                eprintln!(
+                                    "[gemini-web-acp] warning: could not activate tab '{}' before show_chrome: {}",
+                                    target_id, e
+                                );
+                            }
+                            let active_cdp = self.current_cdp_url().await;
+                            if let Err(e) = crate::window_ctrl::show_chrome_windows(
+                                &active_cdp,
+                                &self.data_dir,
+                            ) {
+                                eprintln!(
+                                    "[gemini-web-acp] warning: show_chrome failed during confirmation handoff: {}",
+                                    e
+                                );
+                            }
+                            let handoff_note =
+                                "已为你呼出 Chrome 窗口，请在网页端确认或取消该操作。";
+                            let mut full_markdown = machine.full_markdown();
+                            for note in &extra_markdown_notes {
+                                if !full_markdown.contains(note) {
+                                    if !full_markdown.is_empty() {
+                                        full_markdown.push_str("\n\n");
+                                    }
+                                    full_markdown.push_str(note);
+                                }
+                            }
+                            let chunk = if full_markdown.is_empty() {
+                                handoff_note.to_string()
+                            } else {
+                                format!("\n\n{}", handoff_note)
+                            };
+                            on_event(CaptureEvent::MessageChunk(chunk));
+                            if !full_markdown.is_empty() {
+                                full_markdown.push_str("\n\n");
+                            }
+                            full_markdown.push_str(handoff_note);
+                            return Ok(PromptRunResult {
+                                full_markdown,
+                                thoughts: machine.emitted_thoughts().to_vec(),
+                                conversation_url: captured_url,
+                            });
+                        }
+                    }
+                }
                 StepOutcome::Done {
                     events,
-                    full_markdown,
+                    mut full_markdown,
                     thoughts,
                 } => {
                     for ev in events {
                         on_event(ev);
+                    }
+                    for note in &extra_markdown_notes {
+                        if !full_markdown.contains(note) {
+                            if !full_markdown.is_empty() {
+                                full_markdown = format!("{}\n\n{}", note, full_markdown);
+                            } else {
+                                full_markdown = note.clone();
+                            }
+                        }
                     }
                     return Ok(PromptRunResult {
                         full_markdown,
@@ -1134,6 +1284,172 @@ impl GeminiWebManager {
         Ok(())
     }
 
+    async fn click_confirmation_button(
+        &self,
+        conn: &mut CdpConnection,
+        card: &ConfirmationCard,
+        is_confirm: bool,
+    ) -> Result<bool, String> {
+        let selectors_json = serde_json::to_string(&self.selectors).map_err(|e| e.to_string())?;
+        let target_test_id = if is_confirm {
+            &card.confirm_test_id
+        } else {
+            &card.cancel_test_id
+        };
+        let target_test_id_json =
+            serde_json::to_string(target_test_id).map_err(|e| e.to_string())?;
+        let target_label_json = serde_json::to_string(if is_confirm {
+            &card.confirm_label
+        } else {
+            &card.cancel_label
+        })
+        .map_err(|e| e.to_string())?;
+        let is_confirm_js = if is_confirm { "true" } else { "false" };
+
+        let expr = format!(
+            r#"(() => {{
+                const cfg = {cfg};
+                const targetTestId = {target_test_id};
+                const targetLabel = ({target_label} || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                const wantConfirm = {is_confirm};
+
+                const isVisible = (el) => {{
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }};
+                const isEnabledVisible = (btn) => {{
+                    if (!btn || !isVisible(btn)) return false;
+                    if (btn.disabled) return false;
+                    if (btn.getAttribute('disabled') !== null) return false;
+                    if ((btn.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return false;
+                    const dataDis = btn.getAttribute('data-disabled');
+                    if (dataDis !== null && dataDis.toLowerCase() !== 'false') return false;
+                    return true;
+                }};
+                const cleanText = (el) => {{
+                    if (!el) return '';
+                    const clone = el.cloneNode(true);
+                    clone.querySelectorAll("[aria-hidden='true'], mat-icon, svg").forEach(n => n.remove());
+                    return (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
+                }};
+                const isExcluded = (el) => {{
+                    if (!el) return true;
+                    for (const s of cfg.confirmation_exclude_containers || []) {{
+                        try {{ if (el.closest(s)) return true; }} catch (_) {{}}
+                    }}
+                    for (const s of cfg.thinking_container || []) {{
+                        try {{ if (el.closest(s)) return true; }} catch (_) {{}}
+                    }}
+                    return false;
+                }};
+                const matchesLabel = (text, labels) => {{
+                    const cleaned = (text || '').replace(/\s+/g, ' ').trim();
+                    if (!cleaned || cleaned.length > 32) return false;
+                    const lower = cleaned.toLowerCase();
+                    for (const raw of labels || []) {{
+                        const label = (raw || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                        if (!label) continue;
+                        if (lower === label) return true;
+                        if (/^[\x00-\x7f]+$/.test(label)) {{
+                            if (lower.startsWith(label)) {{
+                                const ch = lower.charAt(label.length);
+                                if (ch === ' ' || ch === '(' || ch === '-') return true;
+                            }}
+                        }} else if (lower.startsWith(label) && cleaned.length <= 12) {{
+                            return true;
+                        }}
+                    }}
+                    return false;
+                }};
+
+                let latestTurn = null;
+                for (const s of cfg.turn_containers || []) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        if (els.length > 0) {{
+                            latestTurn = els[els.length - 1];
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                if (!latestTurn) return false;
+
+                const clickBtn = (btn) => {{
+                    try {{ btn.scrollIntoView({{ block: 'nearest' }}); }} catch (_) {{}}
+                    btn.click();
+                    return true;
+                }};
+
+                // Pass 1: Explicit confirmation card containers (newest first)
+                for (const s of cfg.confirmation_card_containers || []) {{
+                    try {{
+                        const cards = Array.from(latestTurn.querySelectorAll(s)).reverse();
+                        for (const cardEl of cards) {{
+                            if (isExcluded(cardEl) || !isVisible(cardEl)) continue;
+                            const btns = Array.from(cardEl.querySelectorAll('button')).filter(isEnabledVisible);
+                            let confirmBtn = null;
+                            let cancelBtn = null;
+                            for (const b of btns) {{
+                                const txt = cleanText(b);
+                                const tid = b.getAttribute('data-test-id') || b.getAttribute('data-testid') || '';
+                                const isC = matchesLabel(txt, cfg.confirmation_confirm_labels)
+                                    || ((cfg.confirmation_confirm_buttons || []).some(sel => {{ try {{ return b.matches(sel); }} catch (_) {{ return false; }} }})
+                                        && !matchesLabel(txt, cfg.confirmation_cancel_labels));
+                                const isX = matchesLabel(txt, cfg.confirmation_cancel_labels)
+                                    || ((cfg.confirmation_cancel_buttons || []).some(sel => {{ try {{ return b.matches(sel); }} catch (_) {{ return false; }} }})
+                                        && !matchesLabel(txt, cfg.confirmation_confirm_labels));
+                                if (!confirmBtn && isC) confirmBtn = b;
+                                else if (!cancelBtn && isX) cancelBtn = b;
+                                if (targetTestId && tid === targetTestId) {{
+                                    if (wantConfirm) confirmBtn = b;
+                                    else cancelBtn = b;
+                                }}
+                            }}
+                            if (confirmBtn && cancelBtn && confirmBtn !== cancelBtn) {{
+                                return clickBtn(wantConfirm ? confirmBtn : cancelBtn);
+                            }}
+                        }}
+                    }} catch (_) {{}}
+                }}
+
+                // Pass 2: Generic container fallback requiring BOTH active confirm & cancel buttons
+                const allBtns = Array.from(latestTurn.querySelectorAll('button')).filter(b => !isExcluded(b) && isEnabledVisible(b));
+                const confirms = allBtns.filter(b => matchesLabel(cleanText(b), cfg.confirmation_confirm_labels));
+                const cancels = allBtns.filter(b => matchesLabel(cleanText(b), cfg.confirmation_cancel_labels));
+                for (let ci = confirms.length - 1; ci >= 0; ci--) {{
+                    const cb = confirms[ci];
+                    for (let xi = cancels.length - 1; xi >= 0; xi--) {{
+                        const xb = cancels[xi];
+                        if (cb === xb) continue;
+                        let p = cb.parentElement;
+                        let matched = false;
+                        for (let depth = 0; depth < 4 && p && p !== latestTurn; depth++) {{
+                            if (p.contains(xb)) {{ matched = true; break; }}
+                            p = p.parentElement;
+                        }}
+                        if (matched) {{
+                            const chosen = wantConfirm ? cb : xb;
+                            if (!targetLabel || cleanText(chosen).toLowerCase() === targetLabel || true) {{
+                                return clickBtn(chosen);
+                            }}
+                        }}
+                    }}
+                }}
+                return false;
+            }})()"#,
+            cfg = selectors_json,
+            target_test_id = target_test_id_json,
+            target_label = target_label_json,
+            is_confirm = is_confirm_js,
+        );
+
+        let val = conn.evaluate_json(&expr).await?;
+        Ok(val.as_bool().unwrap_or(false))
+    }
+
     async fn capture_dom_snapshot(
         &self,
         conn: &mut CdpConnection,
@@ -1204,6 +1520,7 @@ impl GeminiWebManager {
 
                 // 2. Locate NEWEST turn container (strictly newer than baseline!)
                 let newTurn = null;
+                let currentTurnId = null;
                 for (const s of cfg.turn_containers || []) {{
                     try {{
                         const turns = document.querySelectorAll(s);
@@ -1215,6 +1532,7 @@ impl GeminiWebManager {
                                 || null;
                             if (turns.length > baseTurns || (candId && candId !== baseLastTurnId)) {{
                                 newTurn = candidate;
+                                currentTurnId = candId || ('turn-' + turns.length);
                             }}
                             break;
                         }}
@@ -1395,16 +1713,172 @@ impl GeminiWebManager {
                     }}
                 }}
 
+                // 6. Active confirmation card detection (strictly inside latest newTurn!)
+                const isEnabledVisibleButton = (btn) => {{
+                    if (!btn || !isVisible(btn)) return false;
+                    if (btn.disabled) return false;
+                    if (btn.getAttribute('disabled') !== null) return false;
+                    if ((btn.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return false;
+                    const dataDis = btn.getAttribute('data-disabled');
+                    if (dataDis !== null && dataDis.toLowerCase() !== 'false') return false;
+                    return true;
+                }};
+                const isConfirmationExcluded = (el) => {{
+                    if (!el) return true;
+                    for (const s of cfg.confirmation_exclude_containers || []) {{
+                        try {{ if (el.closest(s)) return true; }} catch (_) {{}}
+                    }}
+                    for (const s of cfg.thinking_container || []) {{
+                        try {{ if (el.closest(s)) return true; }} catch (_) {{}}
+                    }}
+                    return false;
+                }};
+                const matchesConfirmOrCancel = (text, labels) => {{
+                    const cleaned = (text || '').replace(/\s+/g, ' ').trim();
+                    if (!cleaned || cleaned.length > 32) return false;
+                    const lower = cleaned.toLowerCase();
+                    for (const raw of labels || []) {{
+                        const label = (raw || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                        if (!label) continue;
+                        if (lower === label) return true;
+                        if (/^[\x00-\x7f]+$/.test(label)) {{
+                            if (lower.startsWith(label)) {{
+                                const ch = lower.charAt(label.length);
+                                if (ch === ' ' || ch === '(' || ch === '-') return true;
+                            }}
+                        }} else if (lower.startsWith(label) && cleaned.length <= 12) {{
+                            return true;
+                        }}
+                    }}
+                    return false;
+                }};
+                const buildCardPayload = (container, confirmBtn, cancelBtn) => {{
+                    let title = '';
+                    for (const s of cfg.confirmation_card_titles || []) {{
+                        try {{
+                            const h = container.querySelector(s);
+                            if (h) {{
+                                const t = cleanText(h);
+                                if (t) {{ title = t; break; }}
+                            }}
+                        }} catch (_) {{}}
+                    }}
+                    if (!title) title = 'Gemini Web Confirmation';
+
+                    let summaryHtml = '';
+                    let summaryText = '';
+                    for (const s of cfg.confirmation_card_bodies || []) {{
+                        try {{
+                            const b = container.querySelector(s);
+                            if (b) {{
+                                summaryHtml = b.innerHTML || '';
+                                summaryText = (b.innerText || b.textContent || '').trim();
+                                if (summaryText || summaryHtml) break;
+                            }}
+                        }} catch (_) {{}}
+                    }}
+                    if (!summaryText && !summaryHtml) {{
+                        const clone = container.cloneNode(true);
+                        clone.querySelectorAll('button, [aria-hidden="true"], mat-icon, svg').forEach(n => n.remove());
+                        for (const s of cfg.confirmation_card_titles || []) {{
+                            try {{ clone.querySelectorAll(s).forEach(n => n.remove()); }} catch (_) {{}}
+                        }}
+                        summaryHtml = clone.innerHTML || '';
+                        summaryText = (clone.innerText || clone.textContent || '').trim();
+                    }}
+                    return {{
+                        title,
+                        summaryHtml,
+                        summaryText,
+                        confirmLabel: cleanText(confirmBtn),
+                        cancelLabel: cleanText(cancelBtn),
+                        confirmTestId: confirmBtn.getAttribute('data-test-id') || confirmBtn.getAttribute('data-testid') || null,
+                        cancelTestId: cancelBtn.getAttribute('data-test-id') || cancelBtn.getAttribute('data-testid') || null
+                    }};
+                }};
+
+                let activeConfirmationCard = null;
+                if (newTurn) {{
+                    // Pass 1: Explicit confirmation action card containers (newest first)
+                    for (const s of cfg.confirmation_card_containers || []) {{
+                        try {{
+                            const cards = Array.from(newTurn.querySelectorAll(s)).reverse();
+                            for (const cardEl of cards) {{
+                                if (isConfirmationExcluded(cardEl) || !isVisible(cardEl)) continue;
+                                const btns = Array.from(cardEl.querySelectorAll('button')).filter(isEnabledVisibleButton);
+                                let confirmBtn = null;
+                                let cancelBtn = null;
+                                for (const b of btns) {{
+                                    const txt = cleanText(b);
+                                    const isC = matchesConfirmOrCancel(txt, cfg.confirmation_confirm_labels)
+                                        || ((cfg.confirmation_confirm_buttons || []).some(sel => {{ try {{ return b.matches(sel); }} catch (_) {{ return false; }} }})
+                                            && !matchesConfirmOrCancel(txt, cfg.confirmation_cancel_labels));
+                                    const isX = matchesConfirmOrCancel(txt, cfg.confirmation_cancel_labels)
+                                        || ((cfg.confirmation_cancel_buttons || []).some(sel => {{ try {{ return b.matches(sel); }} catch (_) {{ return false; }} }})
+                                            && !matchesConfirmOrCancel(txt, cfg.confirmation_confirm_labels));
+                                    if (!confirmBtn && isC) confirmBtn = b;
+                                    else if (!cancelBtn && isX) cancelBtn = b;
+                                }}
+                                if (confirmBtn && cancelBtn && confirmBtn !== cancelBtn) {{
+                                    activeConfirmationCard = buildCardPayload(cardEl, confirmBtn, cancelBtn);
+                                    break;
+                                }}
+                            }}
+                        }} catch (_) {{}}
+                        if (activeConfirmationCard) break;
+                    }}
+
+                    // Pass 2: Generic card/action container fallback (strictly requires BOTH enabled confirm + cancel buttons)
+                    if (!activeConfirmationCard) {{
+                        const allBtns = Array.from(newTurn.querySelectorAll('button')).filter(
+                            b => !isConfirmationExcluded(b) && isEnabledVisibleButton(b)
+                        );
+                        const confirms = allBtns.filter(b => matchesConfirmOrCancel(cleanText(b), cfg.confirmation_confirm_labels));
+                        const cancels = allBtns.filter(b => matchesConfirmOrCancel(cleanText(b), cfg.confirmation_cancel_labels));
+                        for (let ci = confirms.length - 1; ci >= 0 && !activeConfirmationCard; ci--) {{
+                            const cb = confirms[ci];
+                            for (let xi = cancels.length - 1; xi >= 0; xi--) {{
+                                const xb = cancels[xi];
+                                if (cb === xb) continue;
+                                let lca = cb.parentElement;
+                                let foundLca = null;
+                                for (let depth = 0; depth < 4 && lca && lca !== newTurn; depth++) {{
+                                    if (lca.contains(xb)) {{ foundLca = lca; break; }}
+                                    lca = lca.parentElement;
+                                }}
+                                if (foundLca) {{
+                                    let cardRoot = foundLca;
+                                    let walk = foundLca;
+                                    for (let up = 0; up < 3 && walk && walk.parentElement && walk.parentElement !== newTurn; up++) {{
+                                        const tag = (walk.tagName || '').toLowerCase();
+                                        const role = (walk.getAttribute('role') || '').toLowerCase();
+                                        if (tag === 'section' || tag === 'article' || role === 'dialog' || role === 'region' || walk.querySelector('h2, h3, h4')) {{
+                                            cardRoot = walk;
+                                            break;
+                                        }}
+                                        walk = walk.parentElement;
+                                        cardRoot = walk;
+                                    }}
+                                    activeConfirmationCard = buildCardPayload(cardRoot, cb, xb);
+                                    break;
+                                }}
+                            }}
+                        }}
+                    }}
+                }}
+
                 return {{
                     url,
                     authBlocked,
                     isGenerating,
                     completionConfirmed,
+                    turnId: currentTurnId,
                     thoughtHeading,
                     thoughtItems,
                     thoughtComplete,
                     responseHtml,
-                    responseBlocksHtml
+                    responseBlocksHtml,
+                    activeConfirmationCard
                 }};
             }})()"#,
             cfg = selectors_json,
@@ -1433,6 +1907,10 @@ fn parse_snapshot_value(val: &Value) -> DomSnapshot {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let completion_confirmed = val.get("completionConfirmed").and_then(|v| v.as_bool());
+    let turn_id = val
+        .get("turnId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     let thought_heading = val
         .get("thoughtHeading")
         .and_then(|v| v.as_str())
@@ -1464,18 +1942,71 @@ fn parse_snapshot_value(val: &Value) -> DomSnapshot {
                 .collect()
         })
         .unwrap_or_default();
+    let active_confirmation_card = val
+        .get("activeConfirmationCard")
+        .and_then(parse_confirmation_card_value);
 
     DomSnapshot {
         url,
         auth_blocked,
         is_generating,
         completion_confirmed,
+        turn_id,
         thought_heading,
         thought_items,
         thought_complete,
         response_html,
         response_blocks_html,
+        active_confirmation_card,
     }
+}
+
+pub fn parse_confirmation_card_value(val: &Value) -> Option<ConfirmationCard> {
+    let obj = val.as_object()?;
+    let title = obj.get("title").and_then(|v| v.as_str())?.trim();
+    let confirm_label = obj.get("confirmLabel").and_then(|v| v.as_str())?.trim();
+    let cancel_label = obj.get("cancelLabel").and_then(|v| v.as_str())?.trim();
+    if confirm_label.is_empty() || cancel_label.is_empty() {
+        return None;
+    }
+    let summary_html = obj
+        .get("summaryHtml")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let summary_text = obj
+        .get("summaryText")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let summary = if !summary_html.trim().is_empty() {
+        let md = crate::markdown::html_to_markdown(summary_html);
+        if md.trim().is_empty() {
+            summary_text.trim().to_string()
+        } else {
+            md.trim().to_string()
+        }
+    } else {
+        summary_text.trim().to_string()
+    };
+    let confirm_test_id = obj
+        .get("confirmTestId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let cancel_test_id = obj
+        .get("cancelTestId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    Some(ConfirmationCard::new(
+        if title.is_empty() {
+            "Gemini Web Confirmation"
+        } else {
+            title
+        },
+        summary,
+        confirm_label,
+        cancel_label,
+        confirm_test_id,
+        cancel_test_id,
+    ))
 }
 
 pub fn is_conversation_url(url: &str) -> bool {
