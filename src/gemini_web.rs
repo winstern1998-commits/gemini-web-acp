@@ -408,7 +408,6 @@ impl GeminiWebManager {
             self.turn_idle_timeout_secs,
         );
         let mut last_snapshot_sig: Option<SnapshotActivitySignature> = None;
-        let mut extra_markdown_notes: Vec<String> = Vec::new();
 
         loop {
             if *cancel_rx.borrow() {
@@ -460,24 +459,11 @@ impl GeminiWebManager {
                 }
                 StepOutcome::ConfirmationRequired { events, card } => {
                     timeout_tracker.record_activity(poll_now);
-                    // 1. Flush any preceding response text / card summary chunks to Orca first
+                    // 1. Flush any genuine preceding assistant text before opening the native permission card.
+                    // Do NOT re-inject the confirmation card title/body as assistant Markdown:
+                    // `on_confirmation` renders it via `tool_call` + `session/request_permission`.
                     for ev in events {
                         on_event(ev);
-                    }
-                    let current_md = machine.full_markdown();
-                    if !card.title.is_empty() && !current_md.contains(&card.title) {
-                        let preview = if card.summary.is_empty() {
-                            format!("### {}", card.title)
-                        } else {
-                            format!("### {}\n\n{}", card.title, card.summary)
-                        };
-                        let chunk = if current_md.is_empty() && extra_markdown_notes.is_empty() {
-                            preview.clone()
-                        } else {
-                            format!("\n\n{}", preview)
-                        };
-                        on_event(CaptureEvent::MessageChunk(chunk));
-                        extra_markdown_notes.push(preview);
                     }
 
                     // 2. Pause turn settlement and invoke Orca's native session/request_permission UI
@@ -526,17 +512,8 @@ impl GeminiWebManager {
                         PermissionDecision::Cancel => {
                             let _ = self.click_confirmation_button(&mut conn, &card, false).await;
                             tokio::time::sleep(Duration::from_millis(200)).await;
-                            let mut full_markdown = machine.full_markdown();
-                            for note in &extra_markdown_notes {
-                                if !full_markdown.contains(note) {
-                                    if !full_markdown.is_empty() {
-                                        full_markdown.push_str("\n\n");
-                                    }
-                                    full_markdown.push_str(note);
-                                }
-                            }
                             return Ok(PromptRunResult {
-                                full_markdown,
+                                full_markdown: machine.full_markdown(),
                                 thoughts: machine.emitted_thoughts().to_vec(),
                                 conversation_url: captured_url,
                             });
@@ -566,14 +543,6 @@ impl GeminiWebManager {
                             let handoff_note =
                                 "已为你呼出 Chrome 窗口，请在网页端确认或取消该操作。";
                             let mut full_markdown = machine.full_markdown();
-                            for note in &extra_markdown_notes {
-                                if !full_markdown.contains(note) {
-                                    if !full_markdown.is_empty() {
-                                        full_markdown.push_str("\n\n");
-                                    }
-                                    full_markdown.push_str(note);
-                                }
-                            }
                             let chunk = if full_markdown.is_empty() {
                                 handoff_note.to_string()
                             } else {
@@ -594,14 +563,12 @@ impl GeminiWebManager {
                 }
                 StepOutcome::Done {
                     events,
-                    mut full_markdown,
+                    full_markdown,
                     thoughts,
                 } => {
                     for ev in events {
                         on_event(ev);
                     }
-                    full_markdown =
-                        prepend_extra_markdown_notes(&extra_markdown_notes, full_markdown);
                     return Ok(PromptRunResult {
                         full_markdown,
                         thoughts,
@@ -1961,7 +1928,8 @@ impl GeminiWebManager {
                                         if (rawStepType) hasStructuredSteps = true;
                                         const t = cleanText(st);
                                         if (!t) continue;
-                                        if (rawStepType === 'COMPLETE' || completeMarkersLower.includes(t.toLowerCase())) {{
+                                        const normalizedMarker = t.replace(/^[✓✔☑•\-–—\s]+/, '').trim().toLowerCase();
+                                        if (rawStepType === 'COMPLETE' || completeMarkersLower.includes(normalizedMarker)) {{
                                             thoughtComplete = true;
                                             continue;
                                         }}
@@ -2014,18 +1982,52 @@ impl GeminiWebManager {
                 }}
 
                 // 5. Phase 2: Latest model response HTML & ordered top-level block HTMLs
+                // Always exclude interactive/historical confirmation action cards from Phase 2
+                // response extraction (cloned subtree only; live DOM stays intact for step 6!).
+                const confirmationExcludeSelectors = [
+                    ...(cfg.confirmation_card_containers || []),
+                    "section[data-test-id='confirmation-action-card']",
+                    "section[data-testid='confirmation-action-card']",
+                    "[data-test-id='confirmation-action-card']",
+                    "[data-testid='confirmation-action-card']",
+                    "[data-card-style='permission']",
+                    "[data-test-id='confirmation-buttons-row']",
+                    "[data-testid='confirmation-buttons-row']"
+                ];
+                const allResponseExcludeSelectors = [
+                    ...(cfg.response_exclude_selectors || []),
+                    ...confirmationExcludeSelectors
+                ];
+                const matchesAnySelector = (el, list) => {{
+                    if (!el || !el.matches) return false;
+                    for (const s of list) {{
+                        try {{
+                            if (el.matches(s)) return true;
+                        }} catch (_) {{}}
+                    }}
+                    return false;
+                }};
                 const stripExcluded = (el) => {{
+                    if (!el || matchesAnySelector(el, allResponseExcludeSelectors)) {{
+                        return document.createElement('div');
+                    }}
                     const clone = el.cloneNode(true);
-                    for (const ex of cfg.response_exclude_selectors || []) {{
+                    for (const ex of allResponseExcludeSelectors) {{
                         try {{
                             clone.querySelectorAll(ex).forEach(n => n.remove());
                         }} catch (_) {{}}
                     }}
                     return clone;
                 }};
+                const hasMeaningfulContent = (node) => {{
+                    if (!node) return false;
+                    const text = (node.innerText || node.textContent || '').trim();
+                    return text.length > 0 || !!node.querySelector('hr, img, [data-math], math');
+                }};
                 const extractCleanHtml = (el) => {{
                     if (!el) return '';
-                    return stripExcluded(el).innerHTML || '';
+                    const cleaned = stripExcluded(el);
+                    return hasMeaningfulContent(cleaned) ? (cleaned.innerHTML || '') : '';
                 }};
                 const extractCleanBlocks = (el) => {{
                     if (!el) return [];
@@ -2072,13 +2074,13 @@ impl GeminiWebManager {
                     }}
                     const blocks = [];
                     for (const child of Array.from(container.children)) {{
+                        if (matchesAnySelector(child, allResponseExcludeSelectors)) continue;
                         const html = (child.outerHTML || '').trim();
-                        const text = (child.innerText || child.textContent || '').trim();
-                        if (html && (text.length > 0 || child.querySelector('hr, img, [data-math], math'))) {{
+                        if (html && hasMeaningfulContent(child)) {{
                             blocks.push(html);
                         }}
                     }}
-                    if (blocks.length === 0) {{
+                    if (blocks.length === 0 && hasMeaningfulContent(clone)) {{
                         const fallback = (clone.innerHTML || '').trim();
                         if (fallback) blocks.push(fallback);
                     }}

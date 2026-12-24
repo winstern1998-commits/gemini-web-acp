@@ -151,6 +151,13 @@
     "[data-testid='chat-response-action-bar']",
     "[data-testid='spark-thinking-steps']",
     "[data-test-id='spark-thinking-steps']",
+    "section[data-test-id='confirmation-action-card']",
+    "section[data-testid='confirmation-action-card']",
+    "[data-test-id='confirmation-action-card']",
+    "[data-testid='confirmation-action-card']",
+    "[data-card-style='permission']",
+    "[data-test-id='confirmation-buttons-row']",
+    "[data-testid='confirmation-buttons-row']",
     "[aria-hidden='true']",
     "model-thoughts",
     "button"

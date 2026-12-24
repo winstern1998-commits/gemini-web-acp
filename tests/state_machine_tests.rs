@@ -651,4 +651,157 @@ fn embedded_selectors_prioritize_task_mode_spark_thinking_step() {
             .any(|s| s.contains("spark-thinking-steps")),
         "response_exclude_selectors must exclude spark-thinking-steps"
     );
+    assert!(
+        cfg.response_exclude_selectors
+            .iter()
+            .any(|s| s.contains("confirmation-action-card")),
+        "response_exclude_selectors must exclude confirmation-action-card"
+    );
+    assert!(
+        cfg.response_exclude_selectors
+            .iter()
+            .any(|s| s.contains("data-card-style='permission'")),
+        "response_exclude_selectors must exclude data-card-style='permission'"
+    );
+}
+
+#[test]
+fn late_thought_chunks_and_complete_marker_suppressed_after_answer_streaming_starts() {
+    // 1. Block-boundary streaming mode (Plan A)
+    let mut sm = ResponseCaptureMachine::with_stable_polls(DeliveryMode::Stream, 2);
+
+    let p1 = DomSnapshot {
+        url: "https://gemini.google.com/app/late-thought-1".to_string(),
+        is_generating: true,
+        completion_confirmed: Some(false),
+        thought_heading: Some("Thinking it through…".to_string()),
+        thought_items: vec![
+            "Checking repository state".to_string(),
+            "[Tool] Http Only Sandbox Bridge".to_string(),
+        ],
+        thought_complete: false,
+        ..Default::default()
+    };
+    let out1 = sm.step(&p1);
+    assert_eq!(
+        out1,
+        StepOutcome::Continue(vec![
+            CaptureEvent::ThoughtChunk("Thinking it through…\n".to_string()),
+            CaptureEvent::ThoughtChunk("Checking repository state\n".to_string()),
+            CaptureEvent::ThoughtChunk("[Tool] Http Only Sandbox Bridge\n".to_string()),
+        ])
+    );
+
+    // Poll 2: Phase 2 answer begins streaming (Block 0 seals & emits MessageChunk)
+    let p2 = DomSnapshot {
+        response_blocks_html: vec![
+            "<p>First paragraph of the final reply.</p>".to_string(),
+            "<p>Second paragraph still growing...".to_string(),
+        ],
+        ..p1.clone()
+    };
+    assert_eq!(
+        sm.step(&p2),
+        StepOutcome::Continue(vec![CaptureEvent::MessageChunk(
+            "First paragraph of the final reply.".to_string()
+        )])
+    );
+
+    // Poll 3: Late heading summary update + late step + "✓ Complete" + thought_complete=true
+    // arrive AFTER MessageChunk has already started streaming -> MUST emit ZERO ThoughtChunks!
+    let p3 = DomSnapshot {
+        thought_heading: Some("Checked repository state and summarized findings.".to_string()),
+        thought_items: vec![
+            "Checking repository state".to_string(),
+            "[Tool] Http Only Sandbox Bridge".to_string(),
+            "Late trailing reasoning step".to_string(),
+            "✓ Complete".to_string(),
+        ],
+        thought_complete: true,
+        response_blocks_html: vec![
+            "<p>First paragraph of the final reply.</p>".to_string(),
+            "<p>Second paragraph finished cleanly.</p>".to_string(),
+            "<p>Third closing paragraph.</p>".to_string(),
+        ],
+        ..p2.clone()
+    };
+    let out3 = sm.step(&p3);
+    assert_eq!(
+        out3,
+        StepOutcome::Continue(vec![CaptureEvent::MessageChunk(
+            "\n\nSecond paragraph finished cleanly.".to_string()
+        )]),
+        "late thought heading/steps/Complete must NOT emit ThoughtChunk after answer streaming starts"
+    );
+
+    // Poll 4 & 5: Settle -> emits remaining block cleanly without any ThoughtChunk
+    let settled = DomSnapshot {
+        is_generating: false,
+        completion_confirmed: Some(true),
+        ..p3.clone()
+    };
+    assert_eq!(sm.step(&settled), StepOutcome::Continue(vec![]));
+    match sm.step(&settled) {
+        StepOutcome::Done {
+            events,
+            full_markdown,
+            thoughts,
+        } => {
+            assert_eq!(
+                events,
+                vec![CaptureEvent::MessageChunk(
+                    "\n\nThird closing paragraph.".to_string()
+                )]
+            );
+            assert_eq!(
+                full_markdown,
+                "First paragraph of the final reply.\n\nSecond paragraph finished cleanly.\n\nThird closing paragraph."
+            );
+            assert!(
+                !thoughts.iter().any(|t| t.contains("Late trailing")),
+                "suppressed late thoughts should not be recorded as emitted: {:?}",
+                thoughts
+            );
+            assert!(
+                !thoughts.iter().any(|t| t == "Complete"),
+                "suppressed late Complete should not be recorded as emitted: {:?}",
+                thoughts
+            );
+        }
+        other => panic!("expected Done, got {:?}", other),
+    }
+
+    // 2. Legacy full-HTML streaming mode: late thoughts also suppressed after first MessageChunk
+    let mut legacy = ResponseCaptureMachine::with_stable_polls(DeliveryMode::Stream, 1);
+    let l1 = DomSnapshot {
+        is_generating: true,
+        thought_items: vec!["Initial thought".to_string()],
+        response_html: "<p>Answer part 1</p>".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        legacy.step(&l1),
+        StepOutcome::Continue(vec![
+            CaptureEvent::ThoughtChunk("Initial thought\n".to_string()),
+            CaptureEvent::MessageChunk("Answer part 1".to_string()),
+        ])
+    );
+
+    let l2 = DomSnapshot {
+        is_generating: true,
+        thought_heading: Some("Late summary heading".to_string()),
+        thought_items: vec![
+            "Initial thought".to_string(),
+            "Late legacy step".to_string(),
+            "✓ Complete".to_string(),
+        ],
+        thought_complete: true,
+        response_html: "<p>Answer part 1 and part 2</p>".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        legacy.step(&l2),
+        StepOutcome::Continue(vec![CaptureEvent::MessageChunk(" and part 2".to_string())]),
+        "legacy mode must also suppress late ThoughtChunks after MessageChunk starts"
+    );
 }

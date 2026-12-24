@@ -261,6 +261,52 @@ fn extract_card_from_container_html(
     ))
 }
 
+/// Strip Gemini Web confirmation action card subtrees from Phase 2 response HTML
+/// so interactive/historical permission cards never leak into assistant Markdown.
+pub fn strip_confirmation_card_html(html: &str) -> String {
+    let mut out = html.to_string();
+    loop {
+        let mut removed = false;
+        let bytes = out.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'<' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() {
+                if let Some(gt_rel) = out[i..].find('>') {
+                    let open_tag = &out[i..=i + gt_rel];
+                    if is_confirmation_card_open_tag(open_tag) {
+                        if let Some((end_idx, _)) = find_matching_element_end(&out, i) {
+                            out.replace_range(i..end_idx, "");
+                            removed = true;
+                            break;
+                        }
+                    }
+                    i += gt_rel + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if !removed {
+            break;
+        }
+    }
+    out
+}
+
+fn is_confirmation_card_open_tag(open_tag: &str) -> bool {
+    let lower_tag = open_tag.to_ascii_lowercase();
+    lower_tag.contains("data-test-id=\"confirmation-action-card\"")
+        || lower_tag.contains("data-test-id='confirmation-action-card'")
+        || lower_tag.contains("data-testid=\"confirmation-action-card\"")
+        || lower_tag.contains("data-testid='confirmation-action-card'")
+        || lower_tag.contains("data-card-style=\"permission\"")
+        || lower_tag.contains("data-card-style='permission'")
+        || lower_tag.contains("data-test-id=\"confirmation-buttons-row\"")
+        || lower_tag.contains("data-test-id='confirmation-buttons-row'")
+        || lower_tag.contains("data-testid=\"confirmation-buttons-row\"")
+        || lower_tag.contains("data-testid='confirmation-buttons-row'")
+}
+
 fn strip_excluded_html_blocks(html: &str) -> String {
     let mut out = html.to_string();
     loop {
@@ -647,6 +693,11 @@ pub struct ResponseCaptureMachine {
     emitted_thoughts: Vec<String>,
     emitted_heading: Option<String>,
     emitted_complete: bool,
+    /// Set once any non-empty `CaptureEvent::MessageChunk` has been emitted in the
+    /// current response phase. Suppresses late/trailing `ThoughtChunk` emissions so
+    /// Orca never splits an in-progress assistant reply with a mid-reply divider.
+    /// Reset on `begin_post_confirmation_wait()` and `roll_over_to_new_turn()`.
+    answer_streaming_started: bool,
     /// Block-boundary streaming state (Plan A)
     emitted_block_count: usize,
     emitted_blocks_snapshot: Vec<String>,
@@ -693,6 +744,7 @@ impl ResponseCaptureMachine {
             emitted_thoughts: Vec::new(),
             emitted_heading: None,
             emitted_complete: false,
+            answer_streaming_started: false,
             emitted_block_count: 0,
             emitted_blocks_snapshot: Vec::new(),
             latest_blocks_md: Vec::new(),
@@ -760,6 +812,7 @@ impl ResponseCaptureMachine {
         self.post_confirm_baseline_markdown = self.latest_markdown.clone();
         self.post_confirm_baseline_thoughts = self.emitted_thoughts.clone();
         self.post_confirm_baseline_turn_id = self.active_turn_id.clone();
+        self.answer_streaming_started = false;
         self.stable_poll_count = 0;
         self.last_observed_signature = None;
     }
@@ -784,13 +837,23 @@ impl ResponseCaptureMachine {
 
         let mut events = Vec::new();
 
+        // If Gemini entered a fresh post-confirm thinking cycle where `thought_complete`
+        // cleared back to false, allow the new cycle's completion marker to emit cleanly
+        // before the post-confirm answer begins streaming.
+        if self.post_confirm_active && !snapshot.thought_complete && self.emitted_complete {
+            self.emitted_complete = false;
+        }
+
         // Phase 1: Thinking / hidden tool timeline
+        // Once real answer Markdown has started streaming in the current response phase
+        // (`self.answer_streaming_started`), suppress late/trailing `ThoughtChunk`
+        // emissions so Orca never splits an in-progress assistant reply with a mid-reply divider.
         if let Some(heading) = &snapshot.thought_heading {
             let trimmed = heading.trim();
             if !trimmed.is_empty() && self.emitted_heading.as_deref() != Some(trimmed) {
                 self.emitted_heading = Some(trimmed.to_string());
                 let key = normalize_thought_key(trimmed);
-                if self.seen_headings.insert(key) {
+                if self.seen_headings.insert(key) && !self.answer_streaming_started {
                     let line = format!("{}\n", trimmed);
                     self.emitted_thoughts.push(trimmed.to_string());
                     events.push(CaptureEvent::ThoughtChunk(line));
@@ -814,27 +877,33 @@ impl ResponseCaptureMachine {
 
         for (trimmed, key) in diff_new_timeline_items(&self.emitted_timeline_keys, &incoming_items)
         {
-            if key == "complete" {
+            if is_complete_thought_marker(&key) {
                 if !self.emitted_complete {
                     self.emitted_complete = true;
                     self.emitted_timeline_keys.push(key.clone());
-                    self.emitted_thoughts.push("Complete".to_string());
-                    events.push(CaptureEvent::ThoughtChunk("Complete\n".to_string()));
-                    self.seen_activity = true;
+                    if !self.answer_streaming_started {
+                        self.emitted_thoughts.push("Complete".to_string());
+                        events.push(CaptureEvent::ThoughtChunk("Complete\n".to_string()));
+                        self.seen_activity = true;
+                    }
                 }
                 continue;
             }
             self.emitted_timeline_keys.push(key.clone());
-            self.emitted_thoughts.push((*trimmed).to_string());
-            events.push(CaptureEvent::ThoughtChunk(format!("{}\n", trimmed)));
-            self.seen_activity = true;
+            if !self.answer_streaming_started {
+                self.emitted_thoughts.push((*trimmed).to_string());
+                events.push(CaptureEvent::ThoughtChunk(format!("{}\n", trimmed)));
+                self.seen_activity = true;
+            }
         }
 
         if snapshot.thought_complete && !self.emitted_complete {
             self.emitted_complete = true;
-            self.emitted_thoughts.push("Complete".to_string());
-            events.push(CaptureEvent::ThoughtChunk("Complete\n".to_string()));
-            self.seen_activity = true;
+            if !self.answer_streaming_started {
+                self.emitted_thoughts.push("Complete".to_string());
+                events.push(CaptureEvent::ThoughtChunk("Complete\n".to_string()));
+                self.seen_activity = true;
+            }
         }
 
         // Phase 2: Answer generation
@@ -843,7 +912,8 @@ impl ResponseCaptureMachine {
             let blocks_md: Vec<String> = snapshot
                 .response_blocks_html
                 .iter()
-                .map(|h| html_to_markdown(h))
+                .map(|h| strip_confirmation_card_html(h))
+                .map(|h| html_to_markdown(&h))
                 .filter(|m| !m.is_empty())
                 .collect();
 
@@ -886,7 +956,8 @@ impl ResponseCaptureMachine {
             let new_markdown = if snapshot.response_html.trim().is_empty() {
                 String::new()
             } else {
-                html_to_markdown(&snapshot.response_html)
+                let cleaned = strip_confirmation_card_html(&snapshot.response_html);
+                html_to_markdown(&cleaned)
             };
 
             if !new_markdown.is_empty() {
@@ -900,12 +971,18 @@ impl ResponseCaptureMachine {
                         } else {
                             format!("\n\n{}", new_markdown)
                         };
+                        if !chunk.trim().is_empty() {
+                            self.answer_streaming_started = true;
+                        }
                         events.push(CaptureEvent::MessageChunk(chunk));
                         self.emitted_markdown = new_markdown.clone();
                     } else if new_markdown.starts_with(&self.emitted_markdown)
                         && new_markdown.len() > self.emitted_markdown.len()
                     {
                         let delta = &new_markdown[self.emitted_markdown.len()..];
+                        if !delta.trim().is_empty() {
+                            self.answer_streaming_started = true;
+                        }
                         events.push(CaptureEvent::MessageChunk(delta.to_string()));
                         self.emitted_markdown = new_markdown.clone();
                     }
@@ -1048,6 +1125,7 @@ impl ResponseCaptureMachine {
         self.emitted_timeline_keys.clear();
         self.emitted_heading = None;
         self.emitted_complete = false;
+        self.answer_streaming_started = false;
         self.stable_poll_count = 0;
         self.last_observed_signature = None;
     }
@@ -1067,6 +1145,9 @@ impl ResponseCaptureMachine {
                         } else {
                             joined
                         };
+                        if !chunk.trim().is_empty() {
+                            self.answer_streaming_started = true;
+                        }
                         events.push(CaptureEvent::MessageChunk(chunk));
                         self.emitted_blocks_snapshot = self.latest_blocks_md.clone();
                         self.emitted_block_count = total;
@@ -1084,12 +1165,18 @@ impl ResponseCaptureMachine {
                 } else {
                     format!("\n\n{}", self.latest_markdown)
                 };
+                if !chunk.trim().is_empty() {
+                    self.answer_streaming_started = true;
+                }
                 events.push(CaptureEvent::MessageChunk(chunk));
                 self.emitted_markdown = self.latest_markdown.clone();
             } else if self.latest_markdown.starts_with(&self.emitted_markdown)
                 && self.latest_markdown.len() > self.emitted_markdown.len()
             {
                 let tail = &self.latest_markdown[self.emitted_markdown.len()..];
+                if !tail.trim().is_empty() {
+                    self.answer_streaming_started = true;
+                }
                 events.push(CaptureEvent::MessageChunk(tail.to_string()));
                 self.emitted_markdown = self.latest_markdown.clone();
             }
@@ -1107,6 +1194,9 @@ impl ResponseCaptureMachine {
             } else {
                 block.clone()
             };
+            if !chunk.trim().is_empty() {
+                self.answer_streaming_started = true;
+            }
             events.push(CaptureEvent::MessageChunk(chunk));
             if self.emitted_blocks_snapshot.len() == self.emitted_block_count {
                 self.emitted_blocks_snapshot.push(block.clone());
@@ -1182,4 +1272,13 @@ fn normalize_thought_key(s: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase()
+}
+
+fn is_complete_thought_marker(key: &str) -> bool {
+    let stripped = key
+        .trim_start_matches(|c: char| {
+            matches!(c, '✓' | '✔' | '☑' | '•' | '-' | '–' | '—') || c.is_whitespace()
+        })
+        .trim();
+    matches!(stripped, "complete" | "completed" | "完成")
 }
