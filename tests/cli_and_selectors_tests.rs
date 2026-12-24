@@ -108,10 +108,22 @@ fn extracts_prompt_blocks_with_file_mentions_and_embedded_context() {
         }
     ]);
     let text = extract_prompt_text(Some(&blocks));
-    assert!(text.contains("Review this file"));
-    assert!(text.contains("[File: main.rs](file:///D:/proj/src/main.rs)"));
-    assert!(text.contains("--- Context: file:///D:/proj/Cargo.toml ---"));
-    assert!(text.contains("```toml\n[package]\nname = \"demo\"\n```"));
+    assert!(text.contains("Review this file"), "got:\n{}", text);
+    assert!(
+        text.contains("[Referenced file: D:/proj/src/main.rs]"),
+        "got:\n{}",
+        text
+    );
+    assert!(
+        text.contains("--- Context: D:/proj/Cargo.toml ---"),
+        "got:\n{}",
+        text
+    );
+    assert!(
+        text.contains("```toml\n[package]\nname = \"demo\"\n```"),
+        "got:\n{}",
+        text
+    );
 }
 
 #[test]

@@ -31,7 +31,7 @@ struct RenderCtx {
     in_italic: bool,
     in_strike: bool,
     preserve_leading_space: bool,
-    list_stack: Vec<ListKind>,
+    list_stack: Vec<ListLevel>,
     blockquote_depth: usize,
 }
 
@@ -39,6 +39,12 @@ struct RenderCtx {
 enum ListKind {
     Unordered,
     Ordered(usize),
+}
+
+#[derive(Clone, Copy)]
+struct ListLevel {
+    kind: ListKind,
+    item_indent_width: usize,
 }
 
 fn render_nodes(nodes: &[Node], ctx: &mut RenderCtx) {
@@ -101,12 +107,17 @@ fn render_element(el: &Element, ctx: &mut RenderCtx) {
         || has_class(el, "copy-button")
         || has_class(el, "table-footer")
         || el.attrs.contains_key("data-hide-from-message-actions")
+        || el.attrs.contains_key("data-suppress-highlight-to-ask")
         || el.attrs
             .get("data-testid")
             .map(|v| {
                 matches!(
                     v.as_str(),
-                    "elicitation" | "chat-response-action-bar" | "spark-thinking-steps"
+                    "elicitation"
+                        | "chat-response-action-bar"
+                        | "spark-thinking-steps"
+                        | "download-code-button"
+                        | "gem-copy-button"
                 )
             })
             .unwrap_or(false)
@@ -116,12 +127,38 @@ fn render_element(el: &Element, ctx: &mut RenderCtx) {
             .unwrap_or(false)
         || el.attrs.get("aria-hidden").map(|v| v == "true").unwrap_or(false)
     {
-        // Note: code-block-decoration is inspected by render_code_block_wrapper directly
+        // Note: code-block-decoration and data-suppress-highlight-to-ask are inspected
+        // by render_code_block_wrapper directly when handling a code block wrapper.
         return;
     }
 
-    // Gemini custom <code-block> or div.code-block wrapper
-    if tag == "code-block" || has_class(el, "code-block") {
+    // Gemini 2026 KaTeX / MathML elements: extract clean LaTeX from `data-math` or `<annotation>`
+    if let Some(latex_raw) = el.attrs.get("data-math") {
+        let latex = decode_entities(latex_raw);
+        let trimmed = latex.trim();
+        if !trimmed.is_empty() {
+            let is_block = is_block_math_element(el);
+            emit_math(trimmed, is_block, ctx);
+            return;
+        }
+    }
+    if tag == "math" || has_class(el, "katex-display") || has_class(el, "katex") {
+        if let Some(latex) = find_math_annotation(el) {
+            let is_block = is_block_math_element(el);
+            emit_math(&latex, is_block, ctx);
+            return;
+        }
+    }
+
+    // Gemini custom <code-block>, div.code-block, or 2026 [data-testid="code-block"] wrapper
+    if tag == "code-block"
+        || has_class(el, "code-block")
+        || el
+            .attrs
+            .get("data-testid")
+            .map(|v| v == "code-block")
+            .unwrap_or(false)
+    {
         render_code_block_wrapper(el, ctx);
         return;
     }
@@ -247,7 +284,10 @@ fn render_element(el: &Element, ctx: &mut RenderCtx) {
             } else if !ctx.out.ends_with('\n') {
                 ctx.out.push('\n');
             }
-            ctx.list_stack.push(ListKind::Unordered);
+            ctx.list_stack.push(ListLevel {
+                kind: ListKind::Unordered,
+                item_indent_width: 2,
+            });
             render_nodes(&el.children, ctx);
             ctx.list_stack.pop();
             if is_top {
@@ -266,7 +306,10 @@ fn render_element(el: &Element, ctx: &mut RenderCtx) {
                 .get("start")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(1);
-            ctx.list_stack.push(ListKind::Ordered(start));
+            ctx.list_stack.push(ListLevel {
+                kind: ListKind::Ordered(start),
+                item_indent_width: 3,
+            });
             render_nodes(&el.children, ctx);
             ctx.list_stack.pop();
             if is_top {
@@ -277,17 +320,30 @@ fn render_element(el: &Element, ctx: &mut RenderCtx) {
             if !ctx.out.is_empty() && !ctx.out.ends_with('\n') {
                 ctx.out.push('\n');
             }
-            let depth = ctx.list_stack.len().saturating_sub(1);
+            let parent_indent: usize = ctx
+                .list_stack
+                .iter()
+                .take(ctx.list_stack.len().saturating_sub(1))
+                .map(|lvl| lvl.item_indent_width)
+                .sum();
             write_blockquote_prefix(ctx);
-            for _ in 0..depth {
-                ctx.out.push_str("  ");
+            for _ in 0..parent_indent {
+                ctx.out.push(' ');
             }
             match ctx.list_stack.last_mut() {
-                Some(ListKind::Ordered(n)) => {
-                    ctx.out.push_str(&format!("{}. ", *n));
-                    *n += 1;
-                }
-                _ => {
+                Some(level) => match &mut level.kind {
+                    ListKind::Ordered(n) => {
+                        let marker = format!("{}. ", *n);
+                        level.item_indent_width = marker.len();
+                        ctx.out.push_str(&marker);
+                        *n += 1;
+                    }
+                    ListKind::Unordered => {
+                        level.item_indent_width = 2;
+                        ctx.out.push_str("- ");
+                    }
+                },
+                None => {
                     ctx.out.push_str("- ");
                 }
             }
@@ -346,7 +402,10 @@ fn render_code_block_wrapper(el: &Element, ctx: &mut RenderCtx) {
 fn find_decoration_language(el: &Element) -> Option<String> {
     for child in &el.children {
         if let Node::Element(c) = child {
-            if has_class(c, "code-block-decoration") || has_class(c, "code-header") {
+            if has_class(c, "code-block-decoration")
+                || has_class(c, "code-header")
+                || c.attrs.contains_key("data-suppress-highlight-to-ask")
+            {
                 for sub in &c.children {
                     if let Node::Element(s) = sub {
                         if matches!(s.tag.as_str(), "span" | "div" | "p") {
@@ -365,6 +424,14 @@ fn find_decoration_language(el: &Element) -> Option<String> {
                     }
                 }
             }
+            if c.attrs.get("role").map(|v| v == "region").unwrap_or(false) {
+                if let Some(label) = c.attrs.get("aria-label") {
+                    let text = decode_entities(label).trim().to_string();
+                    if is_plausible_lang_label(&text) {
+                        return Some(text.to_ascii_lowercase());
+                    }
+                }
+            }
             if let Some(found) = find_decoration_language(c) {
                 return Some(found);
             }
@@ -380,12 +447,118 @@ fn is_plausible_lang_label(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "copy" | "copy code" | "copied" | "复制" | "复制代码"
+        "copy"
+            | "copy code"
+            | "copied"
+            | "download"
+            | "download code"
+            | "content_copy"
+            | "arrow_circle_down"
+            | "复制"
+            | "复制代码"
+            | "下载"
+            | "下载代码"
     ) {
         return false;
     }
     text.chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '#' | '-' | '_' | '.'))
+}
+
+fn is_block_math_element(el: &Element) -> bool {
+    if el.tag == "div" || has_class(el, "math-block") || has_class(el, "katex-display") {
+        return true;
+    }
+    if el
+        .attrs
+        .get("display")
+        .map(|d| d.eq_ignore_ascii_case("block"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(math_el) = find_first_element(el, "math") {
+        if math_el
+            .attrs
+            .get("display")
+            .map(|d| d.eq_ignore_ascii_case("block"))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    find_first_element_with_class(el, "katex-display").is_some()
+}
+
+fn find_math_annotation(el: &Element) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    collect_math_annotation(el, &mut fallback)
+        .or(fallback)
+        .map(|s| decode_entities(&s).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn collect_math_annotation(el: &Element, fallback: &mut Option<String>) -> Option<String> {
+    if el.tag == "annotation" {
+        let text = extract_raw_text(&el.children);
+        if !text.trim().is_empty() {
+            let enc = el
+                .attrs
+                .get("encoding")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if enc.contains("tex") {
+                return Some(text);
+            }
+            if fallback.is_none() {
+                *fallback = Some(text);
+            }
+        }
+    }
+    for child in &el.children {
+        if let Node::Element(c) = child {
+            if let Some(found) = collect_math_annotation(c, fallback) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_first_element_with_class<'a>(el: &'a Element, class_name: &str) -> Option<&'a Element> {
+    for child in &el.children {
+        if let Node::Element(c) = child {
+            if has_class(c, class_name) {
+                return Some(c);
+            }
+            if let Some(found) = find_first_element_with_class(c, class_name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn emit_math(latex: &str, is_block: bool, ctx: &mut RenderCtx) {
+    if is_block {
+        ensure_blank_line(ctx);
+        write_blockquote_prefix(ctx);
+        ctx.out.push_str("$$\n");
+        for line in latex.replace("\r\n", "\n").lines() {
+            write_blockquote_prefix(ctx);
+            ctx.out.push_str(line);
+            ctx.out.push('\n');
+        }
+        write_blockquote_prefix(ctx);
+        ctx.out.push_str("$$\n\n");
+    } else {
+        if ctx.out.ends_with('\n') && ctx.blockquote_depth > 0 {
+            write_blockquote_prefix(ctx);
+        }
+        ctx.out.push('$');
+        ctx.out.push_str(latex);
+        ctx.out.push('$');
+    }
 }
 
 fn detect_code_language(el: &Element) -> Option<String> {
@@ -744,8 +917,9 @@ fn write_blockquote_prefix(ctx: &mut RenderCtx) {
 }
 
 fn write_list_continuation_indent(ctx: &mut RenderCtx) {
-    for _ in 0..ctx.list_stack.len() {
-        ctx.out.push_str("  ");
+    let total: usize = ctx.list_stack.iter().map(|lvl| lvl.item_indent_width).sum();
+    for _ in 0..total {
+        ctx.out.push(' ');
     }
 }
 

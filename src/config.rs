@@ -20,6 +20,8 @@ pub struct PersistedConfig {
     pub cdp_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_open_tabs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<ModelChoice>,
 }
 
 pub fn load_persisted_config(data_dir: &Path) -> Option<PersistedConfig> {
@@ -100,6 +102,30 @@ pub fn resolve_max_open_tabs(
         }
     }
     DEFAULT_MAX_OPEN_TABS
+}
+
+/// Resolve `default_model` with priority:
+/// 1. explicit `--default-model` CLI flag
+/// 2. `GEMINI_WEB_ACP_DEFAULT_MODEL` environment variable
+/// 3. `<data_dir>/config.json` (`default_model`)
+/// 4. default `ModelChoice::Neon`
+pub fn resolve_default_model(
+    cli_val: Option<ModelChoice>,
+    env_val: Option<ModelChoice>,
+    data_dir: &Path,
+) -> ModelChoice {
+    if let Some(m) = cli_val {
+        return m;
+    }
+    if let Some(m) = env_val {
+        return m;
+    }
+    if let Some(cfg) = load_persisted_config(data_dir) {
+        if let Some(m) = cfg.default_model {
+            return m;
+        }
+    }
+    ModelChoice::Neon
 }
 
 /// Pick an available local TCP port for Chrome CDP.
@@ -214,6 +240,8 @@ pub struct AppConfig {
     pub delivery_mode: DeliveryMode,
     pub default_model: ModelChoice,
     pub selectors_path: Option<PathBuf>,
+    pub workspace_contexts_path: Option<PathBuf>,
+    pub workspace_context_enabled: bool,
     pub data_dir: PathBuf,
     pub mock: bool,
     pub auto_launch: bool,

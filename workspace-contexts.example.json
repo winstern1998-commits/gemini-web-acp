@@ -1,0 +1,14 @@
+{
+  "rules": [
+    {
+      "path": "D:\\Other\\projects\\gemini-web-acp",
+      "prefix": "[Workspace context: local Rust project gemini-web-acp on Windows]",
+      "include_cwd": true
+    },
+    {
+      "path": "D:\\Other\\projects",
+      "prefix": "[Workspace context: general local projects directory]",
+      "include_cwd": false
+    }
+  ]
+}

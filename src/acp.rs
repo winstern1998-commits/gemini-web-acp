@@ -3,6 +3,7 @@ use crate::gemini_web::{GeminiError, GeminiWebManager};
 use crate::selectors::SelectorsConfig;
 use crate::session::{now_secs, SessionStore, TurnRecord};
 use crate::state_machine::CaptureEvent;
+use crate::workspace_context::{apply_workspace_prefix, WorkspaceContextsConfig};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -148,6 +149,7 @@ impl ActiveCancelRegistry {
 
 pub struct AcpServer {
     config: AppConfig,
+    workspace_contexts: Option<WorkspaceContextsConfig>,
     store: Arc<Mutex<SessionStore>>,
     web: Option<Arc<GeminiWebManager>>,
     active_cancels: Arc<Mutex<ActiveCancelRegistry>>,
@@ -156,6 +158,28 @@ pub struct AcpServer {
 
 pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
     let store = SessionStore::new(&config.data_dir)?;
+    let workspace_contexts = match WorkspaceContextsConfig::load(
+        config.workspace_context_enabled,
+        config.workspace_contexts_path.as_deref(),
+        &config.data_dir,
+    ) {
+        Ok(Some((cfg, path))) => {
+            eprintln!(
+                "[gemini-web-acp] loaded {} workspace context rule(s) from {}",
+                cfg.rules.len(),
+                path.display()
+            );
+            Some(cfg)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!(
+                "[gemini-web-acp] warning: ignoring invalid workspace contexts config: {}",
+                e
+            );
+            None
+        }
+    };
     let web = if config.mock {
         eprintln!(
             "[gemini-web-acp] starting ACP v1 stdio server in MOCK mode (delivery={}, default_model={}, data_dir={})",
@@ -211,6 +235,7 @@ pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
 
     let server = Arc::new(AcpServer {
         config,
+        workspace_contexts,
         store: Arc::new(Mutex::new(store)),
         web,
         active_cancels: Arc::new(Mutex::new(ActiveCancelRegistry::default())),
@@ -564,13 +589,31 @@ impl AcpServer {
             }
         };
 
+        let should_inject_context =
+            !rec.context_injected && rec.history.is_empty() && rec.conversation_url.is_none();
+        let workspace_prefix = if should_inject_context {
+            self.workspace_contexts
+                .as_ref()
+                .and_then(|wc| wc.build_prefix_for_cwd(&rec.cwd))
+        } else {
+            None
+        };
+        let effective_text = match &workspace_prefix {
+            Some(prefix) => apply_workspace_prefix(prefix, &payload.text),
+            None => payload.text.clone(),
+        };
+
         let (turn_token, cancel_rx) = {
             let mut cancels = self.active_cancels.lock().await;
             cancels.register(&session_id)
         };
 
         let outcome = if self.config.mock {
-            self.run_mock_prompt(&rec.session_id, &payload, rec.model, cancel_rx)
+            let mock_payload = PromptPayload {
+                text: effective_text.clone(),
+                images: payload.images.clone(),
+            };
+            self.run_mock_prompt(&rec.session_id, &mock_payload, rec.model, cancel_rx)
                 .await
         } else if let Some(web) = &self.web {
             let materialized = if payload.images.is_empty() {
@@ -599,7 +642,7 @@ impl AcpServer {
             let res = web
                 .run_prompt(
                     &rec.session_id,
-                    &payload.text,
+                    &effective_text,
                     &image_paths,
                     rec.model,
                     rec.conversation_url.as_deref(),
@@ -662,6 +705,7 @@ impl AcpServer {
                 {
                     let store = self.store.lock().await;
                     if let Err(e) = store.update(&session_id, |r| {
+                        r.context_injected = true;
                         if let Some(url) = result.conversation_url.clone() {
                             r.conversation_url = Some(url);
                         }
@@ -953,12 +997,15 @@ pub fn extract_prompt_payload(prompt_val: Option<&Value>) -> PromptPayload {
                         continue;
                     }
                 }
-                if !name.is_empty() && !uri.is_empty() {
-                    parts.push(format!("[File: {}]({})", name, uri));
-                } else if !uri.is_empty() {
-                    parts.push(format!("[File: {}]", uri));
+                if !uri.is_empty() {
+                    let display = format_resource_display(uri);
+                    if !name.is_empty() && !display_ends_with_name(&display, name) {
+                        parts.push(format!("[Referenced file: {} ({})]", name, display));
+                    } else {
+                        parts.push(format!("[Referenced file: {}]", display));
+                    }
                 } else if !name.is_empty() {
-                    parts.push(format!("[File: {}]", name));
+                    parts.push(format!("[Referenced file: {}]", name));
                 }
             }
             "resource" => {
@@ -994,14 +1041,16 @@ pub fn extract_prompt_payload(prompt_val: Option<&Value>) -> PromptPayload {
                             continue;
                         }
                     }
+                    let display = format_resource_display(uri);
                     if let Some(text) = res.get("text").and_then(|v| v.as_str()) {
-                        let lang = mime_to_fence_lang(mime, uri);
+                        let lang = mime_to_fence_lang(mime, &display);
+                        let fence = safe_backtick_fence(text);
                         parts.push(format!(
-                            "--- Context: {} ---\n```{}\n{}\n```",
-                            uri, lang, text
+                            "--- Context: {} ---\n{}{}\n{}\n{}",
+                            display, fence, lang, text, fence
                         ));
                     } else {
-                        parts.push(format!("[Embedded resource: {}]", uri));
+                        parts.push(format!("[Embedded resource: {}]", display));
                     }
                 }
             }
@@ -1193,8 +1242,52 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn format_resource_display(uri: &str) -> String {
+    let trimmed = uri.trim();
+    let (base, frag) = match trimmed.split_once('#') {
+        Some((b, f)) if !f.is_empty() => (b, Some(f)),
+        _ => (trimmed, None),
+    };
+    if let Some(path) = file_uri_to_local_path(base) {
+        let p = path.to_string_lossy().into_owned();
+        if let Some(f) = frag {
+            format!("{}#{}", p, f)
+        } else {
+            p
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn display_ends_with_name(display: &str, name: &str) -> bool {
+    let base = display.split('#').next().unwrap_or(display);
+    let file_part = base.rsplit(['/', '\\']).next().unwrap_or(base);
+    file_part.eq_ignore_ascii_case(name.trim())
+}
+
+fn safe_backtick_fence(content: &str) -> String {
+    let mut fence_len = 3usize;
+    let mut run = 0usize;
+    for ch in content.chars() {
+        if ch == '`' {
+            run += 1;
+            if run >= fence_len {
+                fence_len = run + 1;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    std::iter::repeat('`').take(fence_len).collect()
+}
+
 fn mime_to_fence_lang(mime: &str, uri: &str) -> &'static str {
-    let lower_uri = uri.to_ascii_lowercase();
+    let lower_uri = uri
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(uri)
+        .to_ascii_lowercase();
     if lower_uri.ends_with(".rs") {
         "rust"
     } else if lower_uri.ends_with(".ts") || lower_uri.ends_with(".tsx") {
@@ -1207,8 +1300,16 @@ fn mime_to_fence_lang(mime: &str, uri: &str) -> &'static str {
         "json"
     } else if lower_uri.ends_with(".toml") {
         "toml"
+    } else if lower_uri.ends_with(".yaml") || lower_uri.ends_with(".yml") {
+        "yaml"
     } else if lower_uri.ends_with(".ps1") {
         "powershell"
+    } else if lower_uri.ends_with(".sh") || lower_uri.ends_with(".bash") {
+        "bash"
+    } else if lower_uri.ends_with(".sql") {
+        "sql"
+    } else if lower_uri.ends_with(".go") {
+        "go"
     } else if lower_uri.ends_with(".md") || mime.contains("markdown") {
         "markdown"
     } else {

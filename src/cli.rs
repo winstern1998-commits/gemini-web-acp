@@ -1,6 +1,6 @@
 use crate::config::{
-    default_data_dir, resolve_cdp_url, resolve_max_open_tabs, AppConfig, DeliveryMode, ModelChoice,
-    DEFAULT_TURN_TIMEOUT_SECS,
+    default_data_dir, resolve_cdp_url, resolve_default_model, resolve_max_open_tabs, AppConfig,
+    DeliveryMode, ModelChoice, DEFAULT_TURN_TIMEOUT_SECS,
 };
 use std::path::PathBuf;
 
@@ -22,6 +22,8 @@ pub struct AcpArgs {
     pub delivery_mode: DeliveryMode,
     pub default_model: ModelChoice,
     pub selectors_path: Option<PathBuf>,
+    pub workspace_contexts_path: Option<PathBuf>,
+    pub workspace_context_enabled: bool,
     pub data_dir: PathBuf,
     pub mock: bool,
     pub auto_launch: bool,
@@ -36,6 +38,8 @@ impl From<AcpArgs> for AppConfig {
             delivery_mode: a.delivery_mode,
             default_model: a.default_model,
             selectors_path: a.selectors_path,
+            workspace_contexts_path: a.workspace_contexts_path,
+            workspace_context_enabled: a.workspace_context_enabled,
             data_dir: a.data_dir,
             mock: a.mock,
             auto_launch: a.auto_launch,
@@ -85,9 +89,14 @@ where
     };
 
     let env_model = match std::env::var("GEMINI_WEB_ACP_DEFAULT_MODEL") {
-        Ok(v) if !v.trim().is_empty() => ModelChoice::parse(&v)?,
-        _ => ModelChoice::Neon,
+        Ok(v) if !v.trim().is_empty() => Some(ModelChoice::parse(&v)?),
+        _ => None,
     };
+
+    let env_workspace_contexts = std::env::var("GEMINI_WEB_ACP_WORKSPACE_CONTEXTS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
 
     let env_auto_launch = match std::env::var("GEMINI_WEB_ACP_AUTO_LAUNCH") {
         Ok(v) => !matches!(
@@ -110,8 +119,10 @@ where
 
     let mut cli_cdp_url: Option<String> = None;
     let mut delivery_mode = env_delivery;
-    let mut default_model = env_model;
+    let mut cli_default_model: Option<ModelChoice> = None;
     let mut selectors_path: Option<PathBuf> = None;
+    let mut workspace_contexts_path: Option<PathBuf> = env_workspace_contexts;
+    let mut workspace_context_enabled = true;
     let mut data_dir = default_data_dir();
     let mut mock = false;
     let mut auto_launch = env_auto_launch;
@@ -169,11 +180,18 @@ where
             }
             "--default-model" => {
                 let val = next_val(tokens, &mut i, "--default-model")?;
-                default_model = ModelChoice::parse(&val)?;
+                cli_default_model = Some(ModelChoice::parse(&val)?);
             }
             "--selectors" => {
                 let val = next_val(tokens, &mut i, "--selectors")?;
                 selectors_path = Some(PathBuf::from(val));
+            }
+            "--workspace-contexts" => {
+                let val = next_val(tokens, &mut i, "--workspace-contexts")?;
+                workspace_contexts_path = Some(PathBuf::from(val));
+            }
+            "--no-workspace-context" => {
+                workspace_context_enabled = false;
             }
             "--data-dir" => {
                 let val = next_val(tokens, &mut i, "--data-dir")?;
@@ -207,8 +225,11 @@ where
                         "--approval-mode" => approval_mode = Some(val.to_string()),
                         "--cdp-url" => cli_cdp_url = Some(val.to_string()),
                         "--delivery-mode" => delivery_mode = DeliveryMode::parse(val)?,
-                        "--default-model" => default_model = ModelChoice::parse(val)?,
+                        "--default-model" => cli_default_model = Some(ModelChoice::parse(val)?),
                         "--selectors" => selectors_path = Some(PathBuf::from(val)),
+                        "--workspace-contexts" => {
+                            workspace_contexts_path = Some(PathBuf::from(val));
+                        }
                         "--data-dir" => data_dir = PathBuf::from(val),
                         "--chrome-path" => chrome_path = Some(PathBuf::from(val)),
                         "--url" => launch_url = val.to_string(),
@@ -266,6 +287,7 @@ where
 
     let cdp_url = resolve_cdp_url(cli_cdp_url.as_deref(), env_cdp.as_deref(), &data_dir);
     let max_open_tabs = resolve_max_open_tabs(cli_max_tabs, env_max_tabs, &data_dir);
+    let default_model = resolve_default_model(cli_default_model, env_model, &data_dir);
 
     match subcommand.as_deref() {
         Some("launch-chrome") => Ok(Command::LaunchChrome(LaunchChromeArgs {
@@ -296,6 +318,8 @@ where
                     delivery_mode,
                     default_model,
                     selectors_path,
+                    workspace_contexts_path,
+                    workspace_context_enabled,
                     data_dir,
                     mock,
                     auto_launch: auto_launch && !mock,
@@ -309,6 +333,8 @@ where
                     delivery_mode,
                     default_model,
                     selectors_path,
+                    workspace_contexts_path,
+                    workspace_context_enabled,
                     data_dir,
                     mock,
                     auto_launch: auto_launch && !mock,
@@ -348,6 +374,8 @@ OPTIONS:
       --delivery-mode <stream|final> Output delivery mode (default: stream, env: GEMINI_WEB_ACP_DELIVERY_MODE)
       --default-model <helium|neon|carbon> Default Gemini Web model (default: neon, env: GEMINI_WEB_ACP_DEFAULT_MODEL)
       --selectors <PATH>            Override DOM selectors JSON file
+      --workspace-contexts <PATH>   Optional workspace context rules JSON (env: GEMINI_WEB_ACP_WORKSPACE_CONTEXTS)
+      --no-workspace-context        Disable optional workspace context injection
       --data-dir <PATH>             Persistent data directory (default: %LOCALAPPDATA%\gemini-web-acp)
       --background                  (launch-chrome) Hide dedicated Chrome off-taskbar once CDP is ready
       --no-auto-launch              Disable automatic background Chrome launch (env: GEMINI_WEB_ACP_AUTO_LAUNCH=0)

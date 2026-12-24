@@ -795,8 +795,6 @@ impl GeminiWebManager {
             return;
         }
 
-        tokio::time::sleep(Duration::from_millis(350)).await;
-
         let pick_expr = format!(
             r#"(() => {{
                 const cfg = {cfg};
@@ -805,11 +803,13 @@ impl GeminiWebManager {
                     const lower = (text || '').toLowerCase();
                     return aliases.some(a => lower.includes(a.toLowerCase()));
                 }};
+                const foundTexts = [];
                 for (const s of cfg.model_menu_items || []) {{
                     try {{
                         const items = Array.from(document.querySelectorAll(s));
                         for (const item of items) {{
-                            const text = (item.innerText || item.textContent || '').trim();
+                            const text = (item.innerText || item.textContent || '').replace(/\s+/g, ' ').trim();
+                            if (text) foundTexts.push(text);
                             if (matchesAlias(text)) {{
                                 item.click();
                                 return {{ status: 'selected', text }};
@@ -817,32 +817,113 @@ impl GeminiWebManager {
                         }}
                     }} catch (_) {{}}
                 }}
+                if (foundTexts.length === 0) {{
+                    return {{ status: 'menu_pending' }};
+                }}
                 document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', bubbles: true }}));
-                return {{ status: 'option_not_found' }};
+                return {{ status: 'option_not_found', available: foundTexts }};
             }})()"#,
             cfg = selectors_json,
             target = target_key
         );
 
-        match conn.evaluate_json(&pick_expr).await {
-            Ok(res) => {
-                let st = res.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                if st != "selected" {
+        let mut selected = false;
+        let mut last_status = "menu_pending".to_string();
+        let mut last_available: Vec<String> = Vec::new();
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            match conn.evaluate_json(&pick_expr).await {
+                Ok(res) => {
+                    let st = res.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    last_status = st.to_string();
+                    if st == "selected" {
+                        selected = true;
+                        break;
+                    }
+                    if st == "option_not_found" {
+                        last_available = res
+                            .get("available")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        break;
+                    }
+                }
+                Err(e) => {
                     eprintln!(
-                        "[gemini-web-acp] warning: could not select model '{}' (status={}), continuing with current model",
-                        target_key, st
+                        "[gemini-web-acp] warning: error selecting model '{}': {}",
+                        target_key, e
                     );
-                } else {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    return;
                 }
             }
-            Err(e) => {
-                eprintln!(
-                    "[gemini-web-acp] warning: error selecting model '{}': {}",
-                    target_key, e
-                );
+        }
+
+        if !selected {
+            let _ = conn
+                .evaluate_json(
+                    "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))",
+                )
+                .await;
+            eprintln!(
+                "[gemini-web-acp] warning: could not select model '{}' (status={}, available={:?}), continuing with current model",
+                target_key, last_status, last_available
+            );
+            return;
+        }
+
+        // Confirm the picker button label actually reflects the newly selected model (up to ~800ms)
+        let verify_expr = format!(
+            r#"(() => {{
+                const cfg = {cfg};
+                const aliases = (cfg.model_aliases && cfg.model_aliases[{target:?}]) || [{target:?}];
+                const matchesAlias = (text) => {{
+                    const lower = (text || '').toLowerCase();
+                    return aliases.some(a => lower.includes(a.toLowerCase()));
+                }};
+                for (const s of cfg.model_picker_button || []) {{
+                    try {{
+                        const btn = document.querySelector(s);
+                        if (btn && btn.offsetParent !== null) {{
+                            const aria = (btn.getAttribute('aria-label') || '').trim();
+                            const text = (btn.innerText || btn.textContent || '').replace(/keyboard_arrow_down/gi, '').replace(/\s+/g, ' ').trim();
+                            const combined = (aria + ' ' + text).trim();
+                            return {{ matched: matchesAlias(combined), current: combined }};
+                        }}
+                    }} catch (_) {{}}
+                }}
+                return {{ matched: false, current: '' }};
+            }})()"#,
+            cfg = selectors_json,
+            target = target_key
+        );
+
+        let mut confirmed_label = String::new();
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Ok(v) = conn.evaluate_json(&verify_expr).await {
+                confirmed_label = v
+                    .get("current")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if v.get("matched").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    eprintln!(
+                        "[gemini-web-acp] switched Gemini Web model to '{}' (picker='{}')",
+                        target_key, confirmed_label
+                    );
+                    return;
+                }
             }
         }
+        eprintln!(
+            "[gemini-web-acp] model '{}' clicked (picker='{}')",
+            target_key, confirmed_label
+        );
     }
 
     async fn read_turn_baseline(&self, conn: &mut CdpConnection) -> Result<TurnBaseline, String> {
@@ -1244,7 +1325,18 @@ impl GeminiWebManager {
                     const isLeafBlock = (node) => {{
                         if (!node || node.nodeType !== 1) return false;
                         const tag = node.tagName.toLowerCase();
-                        if (leafTags.has(tag) || node.classList.contains('code-block')) return true;
+                        const testId = (node.getAttribute('data-testid') || '').toLowerCase();
+                        const streamBlock = node.getAttribute('data-stream-block') || '';
+                        if (
+                            leafTags.has(tag)
+                            || node.classList.contains('code-block')
+                            || testId === 'code-block'
+                            || streamBlock.endsWith('_Code')
+                            || streamBlock.endsWith('_LatexBlock')
+                            || (tag === 'div' && (node.hasAttribute('data-math') || node.classList.contains('math-block')))
+                        ) {{
+                            return true;
+                        }}
                         if (tag === 'div' && node.querySelector('table') && !hasProseOutsideTable(node)) {{
                             return true;
                         }}
@@ -1264,7 +1356,7 @@ impl GeminiWebManager {
                     for (const child of Array.from(container.children)) {{
                         const html = (child.outerHTML || '').trim();
                         const text = (child.innerText || child.textContent || '').trim();
-                        if (html && (text.length > 0 || child.querySelector('hr, img'))) {{
+                        if (html && (text.length > 0 || child.querySelector('hr, img, [data-math], math'))) {{
                             blocks.push(html);
                         }}
                     }}
@@ -1528,11 +1620,21 @@ pub async fn run_doctor(args: &DoctorArgs) -> Result<(), String> {
     println!("CDP URL  : {}", args.cdp_url);
     println!("Data dir : {}", args.data_dir.display());
     if let Some(cfg) = load_persisted_config(&args.data_dir) {
+        let mut details = Vec::new();
         if let Some(saved) = cfg.cdp_url {
+            details.push(format!("cdp_url={}", saved));
+        }
+        if let Some(m) = cfg.default_model {
+            details.push(format!("default_model={}", m.as_str()));
+        }
+        if let Some(tabs) = cfg.max_open_tabs {
+            details.push(format!("max_open_tabs={}", tabs));
+        }
+        if !details.is_empty() {
             println!(
-                "Config   : {} (cdp_url={})",
+                "Config   : {} ({})",
                 args.data_dir.join("config.json").display(),
-                saved
+                details.join(", ")
             );
         }
     }

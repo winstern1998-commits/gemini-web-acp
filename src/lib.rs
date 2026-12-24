@@ -10,3 +10,4 @@ pub mod session;
 pub mod state_machine;
 pub mod tab_pool;
 pub mod window_ctrl;
+pub mod workspace_context;
