@@ -79,7 +79,10 @@ fn version_satisfies_orca_minimum_0_68_0() {
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
     let trimmed = stdout.trim();
-    assert_eq!(trimmed, "0.68.0 (gemini-web-acp 0.1.0)");
+    assert_eq!(
+        trimmed,
+        format!("0.68.0 (gemini-web-acp {})", env!("CARGO_PKG_VERSION"))
+    );
 
     // Parse leading semver and confirm >= 0.68.0
     let ver_part = trimmed.split_whitespace().next().unwrap();
@@ -109,6 +112,10 @@ fn acp_v1_end_to_end_lifecycle_and_session_load_replay() {
     assert_eq!(init_resp["result"]["agentCapabilities"]["loadSession"], true);
     assert_eq!(
         init_resp["result"]["agentCapabilities"]["promptCapabilities"]["embeddedContext"],
+        true
+    );
+    assert_eq!(
+        init_resp["result"]["agentCapabilities"]["promptCapabilities"]["image"],
         true
     );
     assert_eq!(init_resp["result"]["agentInfo"]["name"], "gemini-web-acp");
@@ -348,6 +355,7 @@ fn cdp_unreachable_returns_non_401_transport_error_code() {
     cmd.arg("--acp")
         .arg("--approval-mode")
         .arg("default")
+        .arg("--no-auto-launch")
         .arg("--cdp-url")
         .arg(format!("http://127.0.0.1:{}", closed_port))
         .arg("--data-dir")

@@ -4,6 +4,31 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SELECTORS_JSON: &str = include_str!("../selectors.json");
 
+fn default_file_input() -> Vec<String> {
+    vec![
+        "[data-chat-composer-dock] input[type='file'][multiple]".to_string(),
+        "input[type='file'][multiple]".to_string(),
+        "[data-chat-composer-dock] input[type='file']".to_string(),
+        "input[type='file']".to_string(),
+    ]
+}
+
+fn default_upload_menu_button() -> Vec<String> {
+    vec![
+        "button[aria-label*='input menu' i]".to_string(),
+        "button[aria-label*='upload' i]".to_string(),
+        "button[aria-label*='上传']".to_string(),
+    ]
+}
+
+fn default_attachment_preview() -> Vec<String> {
+    vec![
+        "[data-testid='attachment-tile']".to_string(),
+        "[data-chat-composer-dock] img[src^='blob:']".to_string(),
+        "[data-chat-composer-dock] button[aria-label^='Remove ']".to_string(),
+    ]
+}
+
 fn default_completion_indicators() -> Vec<String> {
     vec![
         "[data-testid='chat-response-action-bar']".to_string(),
@@ -62,6 +87,12 @@ pub struct SelectorsConfig {
     pub streaming_indicators: Vec<String>,
     #[serde(default = "default_completion_indicators")]
     pub completion_indicators: Vec<String>,
+    #[serde(default = "default_file_input")]
+    pub file_input: Vec<String>,
+    #[serde(default = "default_upload_menu_button")]
+    pub upload_menu_button: Vec<String>,
+    #[serde(default = "default_attachment_preview")]
+    pub attachment_preview: Vec<String>,
     #[serde(default)]
     pub auth_url_patterns: Vec<String>,
     #[serde(default)]

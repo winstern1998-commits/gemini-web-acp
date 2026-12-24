@@ -291,6 +291,42 @@ impl CdpConnection {
         .await?;
         Ok(())
     }
+
+    pub async fn set_file_input_files(
+        &mut self,
+        selector: &str,
+        files: &[String],
+    ) -> Result<bool, String> {
+        let _ = self.call("DOM.enable", json!({})).await;
+        let doc = self.call("DOM.getDocument", json!({ "depth": 1 })).await?;
+        let root_id = doc
+            .get("root")
+            .and_then(|r| r.get("nodeId"))
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "DOM.getDocument did not return root nodeId".to_string())?;
+        let queried = self
+            .call(
+                "DOM.querySelector",
+                json!({
+                    "nodeId": root_id,
+                    "selector": selector
+                }),
+            )
+            .await?;
+        let node_id = queried.get("nodeId").and_then(|v| v.as_i64()).unwrap_or(0);
+        if node_id <= 0 {
+            return Ok(false);
+        }
+        self.call(
+            "DOM.setFileInputFiles",
+            json!({
+                "nodeId": node_id,
+                "files": files
+            }),
+        )
+        .await?;
+        Ok(true)
+    }
 }
 
 pub fn parse_http_host_port(base_url: &str) -> Result<(String, u16), String> {

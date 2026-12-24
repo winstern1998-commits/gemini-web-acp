@@ -19,10 +19,12 @@ gemini-web-acp.exe (Rust)
 
 ### 核心特性
 
-- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.1.0)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.2.0)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **零手动启动（v0.2）**：若开启会话时 Chrome CDP 未运行，默认自动通过跨进程锁 (`chrome-launch.lock`) 在后台无任务栏拉起专属 Chrome（端口冲突自动从 `9223` 起递增并写入 `config.json`）；如遇 `401` 需登录自动唤出窗口。可通过 `--no-auto-launch` 或 `GEMINI_WEB_ACP_AUTO_LAUNCH=0` 关闭。
+- **图片附件透传（v0.2）**：声明 `promptCapabilities.image = true`，自动将 Orca 粘贴的 `image`（base64）或本地图片文件通过 CDP `DOM.setFileInputFiles` 上传到 Gemini Web 输入框并等待预览就绪后提交。
 - **模型选择器集成**：通过 `configOptions` 暴露 `helium`（`Helium - Everyday help`）、`neon`（`Neon - Deeper analysis`，默认）、`carbon`（`Carbon - Code and complex work`），并在发送前尽力切换网页端模型。
-- **并发会话隔离**：每个 `sessionId` 绑定独立的 Chrome 标签页，互不串线；自动记录重定向后的 `/app/<chat_id>` 会话链接。
-- **安全鉴权处理**：若检测到跳转至 Google 登录页或人机验证（CAPTCHA / Verify it's you），**绝不绕过**，而是直接返回 JSON-RPC 错误码 `401`（Orca 识别为 `authenticationRequired`），提示用户在 Chrome 窗口中手动完成登录或验证。
+- **并发安全与标签页 LRU 回收（v0.2）**：使用跨进程文件锁维护 `sessions.json` 与 `managed-tabs.json`，支持并发 Orca 会话隔离与安全合并；超过 `max_open_tabs`（默认 `6`）时仅回收最久未用的空闲受管标签页，绝不关闭忙碌中或用户手动打开的标签页，后续会话自动按保存的 `/app/<chat_id>` 无缝恢复。
+- **安全鉴权处理**：若检测到跳转至 Google 登录页或人机验证（CAPTCHA / Verify it's you），**绝不绕过**，而是自动唤出专属 Chrome 并返回 JSON-RPC 错误码 `401`（CDP 不可达则返回 `-32002`）。
 - **内置 `--mock` 自测模式**：无需启动 Chrome 即可端到端验证两阶段输出、流式增量、`session/cancel` 与 `session/load` 历史回放。
 
 ## 编译构建
@@ -93,7 +95,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\launch-chrome.ps1
 | `--delivery-mode <stream\|final>` | `GEMINI_WEB_ACP_DELIVERY_MODE` | `stream` | `stream` 实时增量流式输出；`final` 等待生成稳定后一次性输出 |
 | `--default-model <helium\|neon\|carbon>` | `GEMINI_WEB_ACP_DEFAULT_MODEL` | `neon` | 新建会话默认模型 |
 | `--selectors <PATH>` | — | 优先读取 `%LOCALAPPDATA%\gemini-web-acp\selectors.json` | 自定义 DOM 选择器配置 |
-| `--data-dir <PATH>` | — | `%LOCALAPPDATA%\gemini-web-acp` | 会话与浏览器 profile 存储目录 |
+| `--data-dir <PATH>` | — | `%LOCALAPPDATA%\gemini-web-acp` | 会话（`sessions.json`）、受管标签（`managed-tabs.json`）、配置与浏览器 profile 目录 |
+| `--no-auto-launch` | `GEMINI_WEB_ACP_AUTO_LAUNCH=0` | 默认启用自动拉起 | 关闭 CDP 不可达时的后台自动拉起 Chrome |
+| `--turn-timeout-secs <N>` | `GEMINI_WEB_ACP_TURN_TIMEOUT_SECS` | `900`（15 分钟） | 单轮最长等待时间，适配长时间多步思考 / MCP 工作流 |
+| `--max-open-tabs <N>` | `GEMINI_WEB_ACP_MAX_OPEN_TABS` | `6`（也可在 `config.json` 设置 `max_open_tabs`） | 受管标签页 LRU 上限，超出时仅关闭最旧空闲受管标签 |
 | `--mock` | — | 关闭 | 无需 Chrome 的本地模拟自测模式 |
 
 ## 冒烟测试与连通性检查

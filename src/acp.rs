@@ -5,10 +5,89 @@ use crate::session::{now_secs, SessionStore, TurnRecord};
 use crate::state_machine::CaptureEvent;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch, Mutex};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageAttachment {
+    Base64 { data: String, mime_type: String },
+    LocalPath { path: PathBuf, mime_type: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PromptPayload {
+    pub text: String,
+    pub images: Vec<ImageAttachment>,
+}
+
+/// Holds file paths ready for CDP `DOM.setFileInputFiles` and cleans up any
+/// temporary files materialized from base64 on `Drop`.
+#[derive(Debug)]
+pub struct MaterializedImages {
+    pub file_paths: Vec<String>,
+    temp_files: Vec<PathBuf>,
+}
+
+impl Drop for MaterializedImages {
+    fn drop(&mut self) {
+        for p in &self.temp_files {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+pub fn materialize_images(images: &[ImageAttachment]) -> Result<MaterializedImages, String> {
+    let mut file_paths = Vec::with_capacity(images.len());
+    let mut temp_files = Vec::new();
+    let temp_root = std::env::temp_dir().join("gemini-web-acp-uploads");
+
+    for img in images {
+        match img {
+            ImageAttachment::LocalPath { path, .. } => {
+                if !path.exists() {
+                    return Err(format!(
+                        "Attached image file not found: '{}'",
+                        path.display()
+                    ));
+                }
+                file_paths.push(path.to_string_lossy().into_owned());
+            }
+            ImageAttachment::Base64 { data, mime_type } => {
+                std::fs::create_dir_all(&temp_root).map_err(|e| {
+                    format!(
+                        "Failed to create temp upload dir '{}': {}",
+                        temp_root.display(),
+                        e
+                    )
+                })?;
+                let bytes = decode_base64(data)?;
+                if bytes.is_empty() {
+                    return Err("Attached base64 image decoded to 0 bytes".to_string());
+                }
+                let ext = extension_for_mime(mime_type);
+                let out_path = temp_root.join(format!("upload-{}.{}", Uuid::new_v4(), ext));
+                std::fs::write(&out_path, &bytes).map_err(|e| {
+                    format!(
+                        "Failed to write temp image '{}': {}",
+                        out_path.display(),
+                        e
+                    )
+                })?;
+                file_paths.push(out_path.to_string_lossy().into_owned());
+                temp_files.push(out_path);
+            }
+        }
+    }
+
+    Ok(MaterializedImages {
+        file_paths,
+        temp_files,
+    })
+}
 
 pub struct AcpServer {
     config: AppConfig,
@@ -31,8 +110,11 @@ pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
     } else {
         let loaded = SelectorsConfig::load(config.selectors_path.as_deref(), &config.data_dir)?;
         eprintln!(
-            "[gemini-web-acp] starting ACP v1 stdio server (cdp={}, delivery={}, default_model={}, selectors={}, data_dir={})",
+            "[gemini-web-acp] starting ACP v1 stdio server (cdp={}, auto_launch={}, max_open_tabs={}, turn_timeout={}s, delivery={}, default_model={}, selectors={}, data_dir={})",
             config.cdp_url,
+            config.auto_launch,
+            config.max_open_tabs,
+            config.turn_timeout_secs,
             config.delivery_mode.as_str(),
             config.default_model.as_str(),
             loaded.source,
@@ -40,8 +122,12 @@ pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
         );
         Some(Arc::new(GeminiWebManager::new(
             config.cdp_url.clone(),
+            config.data_dir.clone(),
             loaded.config,
             config.delivery_mode,
+            config.auto_launch,
+            config.turn_timeout_secs,
+            config.max_open_tabs,
         )))
     };
 
@@ -133,7 +219,8 @@ impl AcpServer {
                     "agentCapabilities": {
                         "loadSession": true,
                         "promptCapabilities": {
-                            "embeddedContext": true
+                            "embeddedContext": true,
+                            "image": true
                         }
                     },
                     "agentInfo": {
@@ -146,9 +233,7 @@ impl AcpServer {
                     self.send_result(req_id, res);
                 }
             }
-            "initialized" | "notifications/initialized" => {
-                // Standard client notification; no response needed.
-            }
+            "initialized" | "notifications/initialized" => {}
             "session/new" => {
                 let cwd = params
                     .get("cwd")
@@ -159,6 +244,21 @@ impl AcpServer {
                             .map(|p| p.display().to_string())
                             .unwrap_or_else(|_| ".".to_string())
                     });
+
+                // Warm up / auto-launch dedicated Chrome in background when enabled (non-fatal if unreachable here)
+                if let Some(web) = &self.web {
+                    if self.config.auto_launch {
+                        let web_bg = Arc::clone(web);
+                        tokio::spawn(async move {
+                            if let Err(e) = web_bg.ensure_cdp_ready().await {
+                                eprintln!(
+                                    "[gemini-web-acp] background auto-launch during session/new: {}",
+                                    e
+                                );
+                            }
+                        });
+                    }
+                }
 
                 let created = {
                     let store = self.store.lock().await;
@@ -209,7 +309,10 @@ impl AcpServer {
                         self.send_error(
                             req_id,
                             -32602,
-                            format!("Unsupported configId '{}': only 'model' is supported", config_id),
+                            format!(
+                                "Unsupported configId '{}': only 'model' is supported",
+                                config_id
+                            ),
                             None,
                         );
                     }
@@ -228,12 +331,8 @@ impl AcpServer {
 
                 let updated = {
                     let store = self.store.lock().await;
-                    match store.load(&session_id) {
-                        Ok(Some(mut rec)) => {
-                            rec.model = model;
-                            rec.updated_at_secs = now_secs();
-                            store.save(&rec).map(|_| rec)
-                        }
+                    match store.update(&session_id, |rec| rec.model = model) {
+                        Ok(Some(rec)) => Ok(rec),
                         Ok(None) => Err(format!("Session '{}' not found", session_id)),
                         Err(e) => Err(e),
                     }
@@ -280,7 +379,6 @@ impl AcpServer {
 
                 match loaded {
                     Ok(Some(rec)) => {
-                        // Replay saved history as session/update notifications BEFORE returning session/load result
                         for turn in &rec.history {
                             if !turn.user.is_empty() {
                                 self.send_session_update(
@@ -360,20 +458,15 @@ impl AcpServer {
                         return;
                     }
                 };
-                let prompt_text = extract_prompt_text(params.get("prompt"));
-                if prompt_text.trim().is_empty() {
-                    self.send_error(
-                        req_id,
-                        -32602,
-                        "Empty prompt content".to_string(),
-                        None,
-                    );
+                let payload = extract_prompt_payload(params.get("prompt"));
+                if payload.text.trim().is_empty() && payload.images.is_empty() {
+                    self.send_error(req_id, -32602, "Empty prompt content".to_string(), None);
                     return;
                 }
 
                 let server = Arc::clone(self);
                 tokio::spawn(async move {
-                    server.handle_prompt(req_id, session_id, prompt_text).await;
+                    server.handle_prompt(req_id, session_id, payload).await;
                 });
             }
             other => {
@@ -394,14 +487,14 @@ impl AcpServer {
         self: &Arc<Self>,
         req_id: Value,
         session_id: String,
-        prompt_text: String,
+        payload: PromptPayload,
     ) {
         let session = {
             let store = self.store.lock().await;
             store.load(&session_id)
         };
 
-        let mut rec = match session {
+        let rec = match session {
             Ok(Some(r)) => r,
             Ok(None) => {
                 self.send_error(
@@ -427,81 +520,108 @@ impl AcpServer {
         }
 
         let outcome = if self.config.mock {
-            self.run_mock_prompt(&rec.session_id, &prompt_text, rec.model, cancel_rx)
+            self.run_mock_prompt(&rec.session_id, &payload, rec.model, cancel_rx)
                 .await
         } else if let Some(web) = &self.web {
+            let materialized = if payload.images.is_empty() {
+                None
+            } else {
+                match materialize_images(&payload.images) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        let mut cancels = self.active_cancels.lock().await;
+                        cancels.remove(&session_id);
+                        self.send_error(req_id, -32602, e, None);
+                        return;
+                    }
+                }
+            };
+            let image_paths: Vec<String> = materialized
+                .as_ref()
+                .map(|m| m.file_paths.clone())
+                .unwrap_or_default();
+
             let server_for_events = Arc::clone(self);
             let sid_for_events = rec.session_id.clone();
             let store_for_url = Arc::clone(&self.store);
             let sid_for_url = rec.session_id.clone();
 
-            web.run_prompt(
-                &rec.session_id,
-                &prompt_text,
-                rec.model,
-                rec.conversation_url.as_deref(),
-                cancel_rx,
-                move |ev| match ev {
-                    CaptureEvent::ThoughtChunk(text) => {
-                        server_for_events.send_session_update(
-                            &sid_for_events,
-                            "agent_thought_chunk",
-                            &text,
-                        );
-                    }
-                    CaptureEvent::MessageChunk(text) => {
-                        server_for_events.send_session_update(
-                            &sid_for_events,
-                            "agent_message_chunk",
-                            &text,
-                        );
-                    }
-                },
-                move |new_url| {
-                    let store = Arc::clone(&store_for_url);
-                    let sid = sid_for_url.clone();
-                    tokio::spawn(async move {
-                        let s = store.lock().await;
-                        if let Ok(Some(mut r)) = s.load(&sid) {
-                            r.conversation_url = Some(new_url);
-                            r.updated_at_secs = now_secs();
-                            let _ = s.save(&r);
+            let res = web
+                .run_prompt(
+                    &rec.session_id,
+                    &payload.text,
+                    &image_paths,
+                    rec.model,
+                    rec.conversation_url.as_deref(),
+                    cancel_rx,
+                    move |ev| match ev {
+                        CaptureEvent::ThoughtChunk(text) => {
+                            server_for_events.send_session_update(
+                                &sid_for_events,
+                                "agent_thought_chunk",
+                                &text,
+                            );
                         }
-                    });
-                },
-            )
-            .await
+                        CaptureEvent::MessageChunk(text) => {
+                            server_for_events.send_session_update(
+                                &sid_for_events,
+                                "agent_message_chunk",
+                                &text,
+                            );
+                        }
+                    },
+                    move |new_url| {
+                        let store = Arc::clone(&store_for_url);
+                        let sid = sid_for_url.clone();
+                        tokio::spawn(async move {
+                            let s = store.lock().await;
+                            let _ = s.update(&sid, |r| {
+                                r.conversation_url = Some(new_url);
+                            });
+                        });
+                    },
+                )
+                .await;
+            drop(materialized);
+            res
         } else {
             Err(GeminiError::Internal(
                 "GeminiWebManager not initialized".to_string(),
             ))
         };
 
-        // Remove active cancel entry
         {
             let mut cancels = self.active_cancels.lock().await;
             cancels.remove(&session_id);
         }
 
+        let history_user = if payload.images.is_empty() {
+            payload.text.clone()
+        } else if payload.text.trim().is_empty() {
+            format!("[Attached {} image(s)]", payload.images.len())
+        } else {
+            format!(
+                "{}\n\n[Attached {} image(s)]",
+                payload.text,
+                payload.images.len()
+            )
+        };
+
         match outcome {
             Ok(result) => {
-                // Persist completed turn into local session store
                 {
                     let store = self.store.lock().await;
-                    if let Ok(Some(latest)) = store.load(&session_id) {
-                        rec = latest;
-                    }
-                    if let Some(url) = result.conversation_url {
-                        rec.conversation_url = Some(url);
-                    }
-                    rec.history.push(TurnRecord {
-                        user: prompt_text,
-                        thoughts: result.thoughts,
-                        assistant: result.full_markdown,
-                        timestamp_secs: now_secs(),
-                    });
-                    rec.updated_at_secs = now_secs();
-                    if let Err(e) = store.save(&rec) {
+                    if let Err(e) = store.update(&session_id, |r| {
+                        if let Some(url) = result.conversation_url.clone() {
+                            r.conversation_url = Some(url);
+                        }
+                        r.history.push(TurnRecord {
+                            user: history_user,
+                            thoughts: result.thoughts,
+                            assistant: result.full_markdown,
+                            timestamp_secs: now_secs(),
+                        });
+                    }) {
                         eprintln!("[gemini-web-acp] failed to save session history: {}", e);
                     }
                 }
@@ -516,11 +636,12 @@ impl AcpServer {
                 url,
                 reason,
             }) => {
-                // Best-effort auto-reveal of dedicated Chrome window so user can sign in immediately
-                match crate::window_ctrl::show_chrome_windows(
-                    &self.config.cdp_url,
-                    &self.config.data_dir,
-                ) {
+                let active_cdp = if let Some(web) = &self.web {
+                    web.current_cdp_url().await
+                } else {
+                    self.config.cdp_url.clone()
+                };
+                match crate::window_ctrl::show_chrome_windows(&active_cdp, &self.config.data_dir) {
                     Ok(summary) => {
                         eprintln!(
                             "[gemini-web-acp] auth required (401): auto-revealed {} dedicated Chrome window(s)",
@@ -542,11 +663,16 @@ impl AcpServer {
                 );
             }
             Err(GeminiError::Transport(msg)) => {
+                let active_cdp = if let Some(web) = &self.web {
+                    web.current_cdp_url().await
+                } else {
+                    self.config.cdp_url.clone()
+                };
                 self.send_error(
                     req_id,
                     -32002,
                     msg,
-                    Some(json!({ "kind": "cdp_unreachable", "cdpUrl": self.config.cdp_url })),
+                    Some(json!({ "kind": "cdp_unreachable", "cdpUrl": active_cdp })),
                 );
             }
             Err(GeminiError::Internal(msg)) => {
@@ -558,7 +684,7 @@ impl AcpServer {
     async fn run_mock_prompt(
         &self,
         session_id: &str,
-        prompt_text: &str,
+        payload: &PromptPayload,
         model: ModelChoice,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<crate::gemini_web::PromptRunResult, GeminiError> {
@@ -583,7 +709,8 @@ impl AcpServer {
             }
         }
 
-        let summary_line: String = prompt_text
+        let summary_line: String = payload
+            .text
             .lines()
             .next()
             .unwrap_or("")
@@ -591,9 +718,19 @@ impl AcpServer {
             .take(120)
             .collect();
 
+        let image_note = if payload.images.is_empty() {
+            String::new()
+        } else {
+            format!("Attached images: {}\n\n", payload.images.len())
+        };
+
         let chunks = vec![
             format!("### Gemini Web Mock Response ({})\n\n", model.display_name()),
-            format!("Received prompt: `{}`\n\n", summary_line.replace('`', "'")),
+            format!(
+                "{}Received prompt: `{}`\n\n",
+                image_note,
+                summary_line.replace('`', "'")
+            ),
             "```rust\nfn status() -> &'static str {\n    \"gemini-web-acp mock ok\"\n}\n```"
                 .to_string(),
         ];
@@ -691,20 +828,29 @@ async fn sleep_or_cancel(delay_ms: u64, cancel_rx: &mut watch::Receiver<bool>) -
     }
 }
 
-/// Extract clean user prompt text from ACP v1 `prompt` content blocks.
-/// Supports `text`, `resource_link`, embedded `resource`, and other block types.
+/// Extract clean user prompt text (backward-compatible helper).
 pub fn extract_prompt_text(prompt_val: Option<&Value>) -> String {
+    extract_prompt_payload(prompt_val).text
+}
+
+/// Extract BOTH text and image attachments from ACP v1 `prompt` content blocks.
+pub fn extract_prompt_payload(prompt_val: Option<&Value>) -> PromptPayload {
     let Some(val) = prompt_val else {
-        return String::new();
+        return PromptPayload::default();
     };
     if let Some(s) = val.as_str() {
-        return s.to_string();
+        return PromptPayload {
+            text: s.to_string(),
+            images: Vec::new(),
+        };
     }
     let Some(blocks) = val.as_array() else {
-        return String::new();
+        return PromptPayload::default();
     };
 
     let mut parts: Vec<String> = Vec::new();
+    let mut images: Vec<ImageAttachment> = Vec::new();
+
     for block in blocks {
         let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match btype {
@@ -715,9 +861,48 @@ pub fn extract_prompt_text(prompt_val: Option<&Value>) -> String {
                     }
                 }
             }
+            "image" => {
+                let raw_mime = block
+                    .get("mimeType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("image/png");
+                if let Some(raw_data) = block.get("data").and_then(|v| v.as_str()) {
+                    let (mime_type, clean_b64) = strip_data_uri(raw_data, raw_mime);
+                    if !clean_b64.trim().is_empty() {
+                        images.push(ImageAttachment::Base64 {
+                            data: clean_b64.to_string(),
+                            mime_type,
+                        });
+                    }
+                } else if let Some(uri) = block.get("uri").and_then(|v| v.as_str()) {
+                    if let Some(path) = file_uri_to_local_path(uri) {
+                        images.push(ImageAttachment::LocalPath {
+                            path,
+                            mime_type: raw_mime.to_string(),
+                        });
+                    } else {
+                        parts.push(format!("[Attached image: {}]", uri));
+                    }
+                }
+            }
             "resource_link" => {
                 let uri = block.get("uri").and_then(|v| v.as_str()).unwrap_or("");
                 let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let mime = block.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+                if is_image_resource(mime, uri, name) {
+                    if let Some(path) = file_uri_to_local_path(uri) {
+                        let resolved_mime = if mime.starts_with("image/") {
+                            mime.to_string()
+                        } else {
+                            guess_image_mime(&path).to_string()
+                        };
+                        images.push(ImageAttachment::LocalPath {
+                            path,
+                            mime_type: resolved_mime,
+                        });
+                        continue;
+                    }
+                }
                 if !name.is_empty() && !uri.is_empty() {
                     parts.push(format!("[File: {}]({})", name, uri));
                 } else if !uri.is_empty() {
@@ -730,6 +915,35 @@ pub fn extract_prompt_text(prompt_val: Option<&Value>) -> String {
                 if let Some(res) = block.get("resource") {
                     let uri = res.get("uri").and_then(|v| v.as_str()).unwrap_or("resource");
                     let mime = res.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(blob) = res.get("blob").and_then(|v| v.as_str()) {
+                        if is_image_resource(mime, uri, "") {
+                            let (resolved_mime, clean_b64) = strip_data_uri(
+                                blob,
+                                if mime.is_empty() { "image/png" } else { mime },
+                            );
+                            if !clean_b64.trim().is_empty() {
+                                images.push(ImageAttachment::Base64 {
+                                    data: clean_b64.to_string(),
+                                    mime_type: resolved_mime,
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    if is_image_resource(mime, uri, "") {
+                        if let Some(path) = file_uri_to_local_path(uri) {
+                            let resolved_mime = if mime.starts_with("image/") {
+                                mime.to_string()
+                            } else {
+                                guess_image_mime(&path).to_string()
+                            };
+                            images.push(ImageAttachment::LocalPath {
+                                path,
+                                mime_type: resolved_mime,
+                            });
+                            continue;
+                        }
+                    }
                     if let Some(text) = res.get("text").and_then(|v| v.as_str()) {
                         let lang = mime_to_fence_lang(mime, uri);
                         parts.push(format!(
@@ -741,13 +955,6 @@ pub fn extract_prompt_text(prompt_val: Option<&Value>) -> String {
                     }
                 }
             }
-            "image" => {
-                let mime = block
-                    .get("mimeType")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("image");
-                parts.push(format!("[Attached image: {}]", mime));
-            }
             _ => {
                 if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
                     if !text.is_empty() {
@@ -758,7 +965,170 @@ pub fn extract_prompt_text(prompt_val: Option<&Value>) -> String {
         }
     }
 
-    parts.join("\n\n")
+    PromptPayload {
+        text: parts.join("\n\n"),
+        images,
+    }
+}
+
+fn strip_data_uri<'a>(raw: &'a str, fallback_mime: &str) -> (String, &'a str) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        if let Some((meta, b64)) = rest.split_once(',') {
+            let mime = meta
+                .split(';')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_mime);
+            return (mime.to_string(), b64.trim());
+        }
+    }
+    (fallback_mime.to_string(), trimmed)
+}
+
+fn is_image_resource(mime: &str, uri: &str, name: &str) -> bool {
+    if mime.to_ascii_lowercase().starts_with("image/") {
+        return true;
+    }
+    let check_ext = |s: &str| {
+        let lower = s.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+        lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".gif")
+            || lower.ends_with(".bmp")
+    };
+    check_ext(uri) || check_ext(name)
+}
+
+fn guess_image_mime(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        _ => "image/png",
+    }
+}
+
+fn extension_for_mime(mime: &str) -> &'static str {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        _ => "png",
+    }
+}
+
+pub fn file_uri_to_local_path(uri: &str) -> Option<PathBuf> {
+    let trimmed = uri.trim();
+    if let Some(rest) = trimmed.strip_prefix("file:///") {
+        let decoded = percent_decode(rest);
+        // Windows drive letter path: file:///D:/foo/bar.png -> D:/foo/bar.png
+        if decoded.len() >= 2 && decoded.as_bytes()[1] == b':' {
+            return Some(PathBuf::from(decoded));
+        }
+        return Some(PathBuf::from(format!("/{}", decoded)));
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://localhost/") {
+        let decoded = percent_decode(rest);
+        if decoded.len() >= 2 && decoded.as_bytes()[1] == b':' {
+            return Some(PathBuf::from(decoded));
+        }
+        return Some(PathBuf::from(format!("/{}", decoded)));
+    }
+    // Also accept raw Windows drive path if passed directly
+    if trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/')
+    {
+        return Some(PathBuf::from(trimmed));
+    }
+    None
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Pure-Rust standard/URL-safe base64 decoder (ignores ASCII whitespace).
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = [0u8; 4];
+    let mut count = 0usize;
+    let mut pad = 0usize;
+
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            buf[count] = 0;
+            count += 1;
+            pad += 1;
+        } else {
+            let v = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' | b'-' => 62,
+                b'/' | b'_' => 63,
+                other => return Err(format!("Invalid base64 byte: 0x{:02x}", other)),
+            };
+            if pad > 0 {
+                return Err("Unexpected base64 character after padding".to_string());
+            }
+            buf[count] = v;
+            count += 1;
+        }
+
+        if count == 4 {
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            if pad < 2 {
+                out.push((buf[1] << 4) | (buf[2] >> 2));
+            }
+            if pad == 0 {
+                out.push((buf[2] << 6) | buf[3]);
+            }
+            count = 0;
+            pad = 0;
+        }
+    }
+
+    if count == 2 {
+        out.push((buf[0] << 2) | (buf[1] >> 4));
+    } else if count == 3 {
+        out.push((buf[0] << 2) | (buf[1] >> 4));
+        out.push((buf[1] << 4) | (buf[2] >> 2));
+    } else if count == 1 {
+        return Err("Invalid truncated base64 input".to_string());
+    }
+
+    Ok(out)
 }
 
 fn mime_to_fence_lang(mime: &str, uri: &str) -> &'static str {

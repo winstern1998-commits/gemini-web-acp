@@ -5,12 +5,16 @@ use std::path::{Path, PathBuf};
 pub const COMPAT_VERSION: &str = "0.68.0";
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_CDP_URL: &str = "http://127.0.0.1:9222";
+pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 900;
+pub const DEFAULT_MAX_OPEN_TABS: usize = 6;
 pub const GEMINI_APP_URL: &str = "https://gemini.google.com/app";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PersistedConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cdp_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_open_tabs: Option<usize>,
 }
 
 pub fn load_persisted_config(data_dir: &Path) -> Option<PersistedConfig> {
@@ -64,6 +68,48 @@ pub fn resolve_cdp_url(
         }
     }
     DEFAULT_CDP_URL.to_string()
+}
+
+/// Resolve `max_open_tabs` with priority:
+/// 1. explicit `--max-open-tabs` CLI flag
+/// 2. `GEMINI_WEB_ACP_MAX_OPEN_TABS` environment variable
+/// 3. `<data_dir>/config.json` (`max_open_tabs`)
+/// 4. default `6`
+pub fn resolve_max_open_tabs(
+    cli_val: Option<usize>,
+    env_val: Option<usize>,
+    data_dir: &Path,
+) -> usize {
+    if let Some(n) = cli_val.filter(|&v| v > 0) {
+        return n;
+    }
+    if let Some(n) = env_val.filter(|&v| v > 0) {
+        return n;
+    }
+    if let Some(cfg) = load_persisted_config(data_dir) {
+        if let Some(n) = cfg.max_open_tabs.filter(|&v| v > 0) {
+            return n;
+        }
+    }
+    DEFAULT_MAX_OPEN_TABS
+}
+
+/// Pick an available local TCP port for Chrome CDP.
+/// Checks `preferred_port` first; if occupied, scans starting at 9223 up to 9322.
+pub fn pick_available_cdp_port(preferred_port: u16) -> u16 {
+    if is_local_port_free(preferred_port) {
+        return preferred_port;
+    }
+    for port in 9223u16..=9322u16 {
+        if port != preferred_port && is_local_port_free(port) {
+            return port;
+        }
+    }
+    preferred_port
+}
+
+pub fn is_local_port_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +185,9 @@ pub struct AppConfig {
     pub selectors_path: Option<PathBuf>,
     pub data_dir: PathBuf,
     pub mock: bool,
+    pub auto_launch: bool,
+    pub turn_timeout_secs: u64,
+    pub max_open_tabs: usize,
 }
 
 pub fn default_data_dir() -> PathBuf {

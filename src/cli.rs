@@ -1,5 +1,6 @@
 use crate::config::{
-    default_data_dir, resolve_cdp_url, AppConfig, DeliveryMode, ModelChoice,
+    default_data_dir, resolve_cdp_url, resolve_max_open_tabs, AppConfig, DeliveryMode, ModelChoice,
+    DEFAULT_TURN_TIMEOUT_SECS,
 };
 use std::path::PathBuf;
 
@@ -23,6 +24,9 @@ pub struct AcpArgs {
     pub selectors_path: Option<PathBuf>,
     pub data_dir: PathBuf,
     pub mock: bool,
+    pub auto_launch: bool,
+    pub turn_timeout_secs: u64,
+    pub max_open_tabs: usize,
 }
 
 impl From<AcpArgs> for AppConfig {
@@ -34,6 +38,9 @@ impl From<AcpArgs> for AppConfig {
             selectors_path: a.selectors_path,
             data_dir: a.data_dir,
             mock: a.mock,
+            auto_launch: a.auto_launch,
+            turn_timeout_secs: a.turn_timeout_secs,
+            max_open_tabs: a.max_open_tabs,
         }
     }
 }
@@ -82,12 +89,34 @@ where
         _ => ModelChoice::Neon,
     };
 
+    let env_auto_launch = match std::env::var("GEMINI_WEB_ACP_AUTO_LAUNCH") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => true,
+    };
+
+    let env_turn_timeout = std::env::var("GEMINI_WEB_ACP_TURN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_TURN_TIMEOUT_SECS);
+
+    let env_max_tabs = std::env::var("GEMINI_WEB_ACP_MAX_OPEN_TABS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0);
+
     let mut cli_cdp_url: Option<String> = None;
     let mut delivery_mode = env_delivery;
     let mut default_model = env_model;
     let mut selectors_path: Option<PathBuf> = None;
     let mut data_dir = default_data_dir();
     let mut mock = false;
+    let mut auto_launch = env_auto_launch;
+    let mut turn_timeout_secs = env_turn_timeout;
+    let mut cli_max_tabs: Option<usize> = None;
     let mut acp_flag = false;
     let mut approval_mode: Option<String> = None;
     let mut chrome_path: Option<PathBuf> = None;
@@ -106,6 +135,26 @@ where
             }
             "--mock" => {
                 mock = true;
+            }
+            "--no-auto-launch" => {
+                auto_launch = false;
+            }
+            "--turn-timeout-secs" => {
+                let val = next_val(tokens, &mut i, "--turn-timeout-secs")?;
+                turn_timeout_secs = val
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("Invalid --turn-timeout-secs value '{}'", val))?;
+            }
+            "--max-open-tabs" => {
+                let val = next_val(tokens, &mut i, "--max-open-tabs")?;
+                cli_max_tabs = Some(
+                    val.parse::<usize>()
+                        .ok()
+                        .filter(|&v| v > 0)
+                        .ok_or_else(|| format!("Invalid --max-open-tabs value '{}'", val))?,
+                );
             }
             "--approval-mode" => {
                 let val = next_val(tokens, &mut i, "--approval-mode")?;
@@ -163,6 +212,25 @@ where
                         "--data-dir" => data_dir = PathBuf::from(val),
                         "--chrome-path" => chrome_path = Some(PathBuf::from(val)),
                         "--url" => launch_url = val.to_string(),
+                        "--turn-timeout-secs" => {
+                            turn_timeout_secs = val
+                                .parse::<u64>()
+                                .ok()
+                                .filter(|&v| v > 0)
+                                .ok_or_else(|| {
+                                    format!("Invalid --turn-timeout-secs value '{}'", val)
+                                })?;
+                        }
+                        "--max-open-tabs" => {
+                            cli_max_tabs = Some(
+                                val.parse::<usize>()
+                                    .ok()
+                                    .filter(|&v| v > 0)
+                                    .ok_or_else(|| {
+                                        format!("Invalid --max-open-tabs value '{}'", val)
+                                    })?,
+                            );
+                        }
                         _ => {
                             eprintln!(
                                 "[gemini-web-acp] ignoring unknown passthrough flag: {}",
@@ -197,6 +265,7 @@ where
     }
 
     let cdp_url = resolve_cdp_url(cli_cdp_url.as_deref(), env_cdp.as_deref(), &data_dir);
+    let max_open_tabs = resolve_max_open_tabs(cli_max_tabs, env_max_tabs, &data_dir);
 
     match subcommand.as_deref() {
         Some("launch-chrome") => Ok(Command::LaunchChrome(LaunchChromeArgs {
@@ -229,6 +298,9 @@ where
                     selectors_path,
                     data_dir,
                     mock,
+                    auto_launch: auto_launch && !mock,
+                    turn_timeout_secs,
+                    max_open_tabs,
                 }))
             } else {
                 Ok(Command::Acp(AcpArgs {
@@ -239,6 +311,9 @@ where
                     selectors_path,
                     data_dir,
                     mock,
+                    auto_launch: auto_launch && !mock,
+                    turn_timeout_secs,
+                    max_open_tabs,
                 }))
             }
         }
@@ -275,6 +350,9 @@ OPTIONS:
       --selectors <PATH>            Override DOM selectors JSON file
       --data-dir <PATH>             Persistent data directory (default: %LOCALAPPDATA%\gemini-web-acp)
       --background                  (launch-chrome) Hide dedicated Chrome off-taskbar once CDP is ready
+      --no-auto-launch              Disable automatic background Chrome launch (env: GEMINI_WEB_ACP_AUTO_LAUNCH=0)
+      --turn-timeout-secs <SECS>    Max seconds per turn (default: 900, env: GEMINI_WEB_ACP_TURN_TIMEOUT_SECS)
+      --max-open-tabs <N>           Max managed Gemini tabs before LRU recycling (default: 6, env: GEMINI_WEB_ACP_MAX_OPEN_TABS)
       --mock                        Run built-in mock backend without Chrome
 
 SUBCOMMANDS:

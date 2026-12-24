@@ -1,17 +1,20 @@
 use crate::cdp::{parse_http_host_port, CdpClient, CdpConnection};
 use crate::cli::{DoctorArgs, LaunchChromeArgs};
 use crate::config::{
-    load_persisted_config, save_persisted_cdp_url, DeliveryMode, ModelChoice, GEMINI_APP_URL,
+    load_persisted_config, pick_available_cdp_port, save_persisted_cdp_url, DeliveryMode,
+    ModelChoice, GEMINI_APP_URL,
 };
+use crate::lock::FileLock;
 use crate::selectors::SelectorsConfig;
 use crate::state_machine::{CaptureEvent, DomSnapshot, ResponseCaptureMachine, StepOutcome};
+use crate::tab_pool::ManagedTabStore;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, RwLock};
 
 #[derive(Debug)]
 pub enum GeminiError {
@@ -50,27 +53,161 @@ struct TurnBaseline {
     last_turn_id: Option<String>,
 }
 
+struct BusyTabGuard {
+    tab_store: ManagedTabStore,
+    target_id: String,
+    final_url: Option<String>,
+}
+
+impl BusyTabGuard {
+    fn set_url(&mut self, url: String) {
+        self.final_url = Some(url);
+    }
+}
+
+impl Drop for BusyTabGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .tab_store
+            .set_busy(&self.target_id, false, self.final_url.as_deref());
+    }
+}
+
 pub struct GeminiWebManager {
-    cdp: CdpClient,
+    cdp_url: Arc<RwLock<String>>,
+    data_dir: PathBuf,
     selectors: SelectorsConfig,
     delivery_mode: DeliveryMode,
+    auto_launch: bool,
+    turn_timeout_secs: u64,
+    max_open_tabs: usize,
+    tab_store: ManagedTabStore,
     session_tabs: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl GeminiWebManager {
-    pub fn new(cdp_url: String, selectors: SelectorsConfig, delivery_mode: DeliveryMode) -> Self {
+    pub fn new(
+        cdp_url: String,
+        data_dir: PathBuf,
+        selectors: SelectorsConfig,
+        delivery_mode: DeliveryMode,
+        auto_launch: bool,
+        turn_timeout_secs: u64,
+        max_open_tabs: usize,
+    ) -> Self {
+        let tab_store = ManagedTabStore::new(&data_dir);
         Self {
-            cdp: CdpClient::new(cdp_url),
+            cdp_url: Arc::new(RwLock::new(cdp_url)),
+            data_dir,
             selectors,
             delivery_mode,
+            auto_launch,
+            turn_timeout_secs: turn_timeout_secs.max(30),
+            max_open_tabs: max_open_tabs.max(1),
+            tab_store,
             session_tabs: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub async fn current_cdp_url(&self) -> String {
+        self.cdp_url.read().await.clone()
+    }
+
+    /// Ensure dedicated Chrome CDP is reachable. If unreachable and `auto_launch` is enabled,
+    /// acquires a cross-process lock, re-checks CDP, picks a free port if needed, spawns Chrome
+    /// in background off-taskbar mode with anti-throttling flags, and persists the port to config.json.
+    pub async fn ensure_cdp_ready(&self) -> Result<CdpClient, GeminiError> {
+        let cur_url = self.current_cdp_url().await;
+        let client = CdpClient::new(cur_url.clone());
+        if client.version().await.is_ok() {
+            return Ok(client);
+        }
+
+        if !self.auto_launch {
+            return Err(GeminiError::Transport(format!(
+                "Cannot connect to Chrome CDP at {} (auto-launch disabled). Start Chrome via 'gemini-web-acp launch-chrome' or scripts/launch-chrome.ps1.",
+                cur_url
+            )));
+        }
+
+        // Cross-process lock so concurrent Orca chats never race to spawn duplicate Chrome instances
+        let lock_path = self.data_dir.join("chrome-launch.lock");
+        let _lock = tokio::task::spawn_blocking(move || {
+            FileLock::acquire(lock_path, Duration::from_secs(25), Duration::from_secs(60))
+        })
+        .await
+        .map_err(|e| GeminiError::Internal(format!("Lock task join error: {}", e)))?
+        .map_err(GeminiError::Transport)?;
+
+        // Re-check current URL AND persisted config.json (another process may have just launched Chrome)
+        if let Some(cfg) = load_persisted_config(&self.data_dir) {
+            if let Some(saved_url) = cfg.cdp_url {
+                let saved_client = CdpClient::new(saved_url.clone());
+                if saved_client.version().await.is_ok() {
+                    *self.cdp_url.write().await = saved_url;
+                    return Ok(saved_client);
+                }
+            }
+        }
+        if client.version().await.is_ok() {
+            return Ok(client);
+        }
+
+        // Pick an available port (fallback starting at 9223 if default 9222 is occupied by non-Chrome like svchost)
+        let (host, preferred_port) =
+            parse_http_host_port(&cur_url).unwrap_or_else(|_| ("127.0.0.1".to_string(), 9222));
+        let chosen_port = pick_available_cdp_port(preferred_port);
+        let chosen_url = format!("http://{}:{}", host, chosen_port);
+
+        eprintln!(
+            "[gemini-web-acp] CDP unreachable at {}; auto-launching dedicated Chrome in background on {}",
+            cur_url, chosen_url
+        );
+
+        let launch_args = LaunchChromeArgs {
+            cdp_url: chosen_url.clone(),
+            data_dir: self.data_dir.clone(),
+            chrome_path: None,
+            url: GEMINI_APP_URL.to_string(),
+            background: true,
+        };
+        spawn_dedicated_chrome(&launch_args).map_err(GeminiError::Transport)?;
+
+        let new_client = CdpClient::new(chosen_url.clone());
+        let mut ready = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if new_client.version().await.is_ok() {
+                ready = true;
+                break;
+            }
+        }
+
+        if !ready {
+            return Err(GeminiError::Transport(format!(
+                "Auto-launched Chrome did not expose CDP at {} within 15s.",
+                chosen_url
+            )));
+        }
+
+        // Brief settle then hide dedicated Chrome off-taskbar
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if let Err(e) = crate::window_ctrl::hide_chrome_windows(&chosen_url, &self.data_dir) {
+            eprintln!(
+                "[gemini-web-acp] warning: auto-launched Chrome could not be hidden off-taskbar: {}",
+                e
+            );
+        }
+
+        *self.cdp_url.write().await = chosen_url;
+        Ok(new_client)
     }
 
     pub async fn run_prompt<F, U>(
         &self,
         session_id: &str,
         prompt_text: &str,
+        image_paths: &[String],
         model: ModelChoice,
         existing_conversation_url: Option<&str>,
         mut cancel_rx: watch::Receiver<bool>,
@@ -85,10 +222,33 @@ impl GeminiWebManager {
             return Err(GeminiError::Cancelled);
         }
 
+        let cdp = self.ensure_cdp_ready().await?;
         let target_url = existing_conversation_url.unwrap_or(GEMINI_APP_URL);
-        let (_target_id, mut conn, is_fresh_tab) = self
-            .ensure_session_tab(session_id, target_url, &mut cancel_rx)
+
+        // Short cross-process coordination lock around critical setup steps
+        // (tab creation/LRU recycling, hydration check, model switch, image upload, prompt submit)
+        // Released BEFORE entering the long polling loop so concurrent chats stream in parallel!
+        let setup_lock_path = self.data_dir.join("cdp-setup.lock");
+        let setup_lock = tokio::task::spawn_blocking(move || {
+            FileLock::acquire(
+                setup_lock_path,
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+            )
+        })
+        .await
+        .map_err(|e| GeminiError::Internal(format!("Setup lock join error: {}", e)))?
+        .map_err(GeminiError::Transport)?;
+
+        let (target_id, mut conn, is_fresh_tab) = self
+            .ensure_session_tab(&cdp, session_id, target_url, &mut cancel_rx)
             .await?;
+
+        let mut busy_guard = BusyTabGuard {
+            tab_store: self.tab_store.clone(),
+            target_id: target_id.clone(),
+            final_url: existing_conversation_url.map(|s| s.to_string()),
+        };
 
         self.wait_for_ready_or_auth(&mut conn, &mut cancel_rx, is_fresh_tab)
             .await?;
@@ -102,24 +262,37 @@ impl GeminiWebManager {
             .await
             .map_err(GeminiError::Transport)?;
 
+        // Upload image attachments if present
+        if !image_paths.is_empty() {
+            self.upload_images(&mut conn, image_paths, &mut cancel_rx)
+                .await?;
+        }
+
         // Submit prompt cleanly via Lexical-compatible standard input
-        self.submit_prompt(&mut conn, prompt_text).await?;
+        self.submit_prompt(&mut conn, prompt_text, !image_paths.is_empty())
+            .await?;
+
+        // Release cross-process setup lock now that the turn is actively streaming!
+        drop(setup_lock);
 
         // Poll two-phase DOM state machine
         let mut machine = ResponseCaptureMachine::new(self.delivery_mode);
         let mut captured_url = existing_conversation_url.map(|s| s.to_string());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15 * 60);
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(self.turn_timeout_secs);
 
         loop {
             if *cancel_rx.borrow() {
                 let _ = self.click_stop_button(&mut conn).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 return Err(GeminiError::Cancelled);
             }
 
             if tokio::time::Instant::now() >= deadline {
-                return Err(GeminiError::Internal(
-                    "Timed out waiting for Gemini Web response".to_string(),
-                ));
+                return Err(GeminiError::Internal(format!(
+                    "Timed out after {}s waiting for Gemini Web response",
+                    self.turn_timeout_secs
+                )));
             }
 
             let snapshot = self
@@ -131,6 +304,7 @@ impl GeminiWebManager {
             if is_conversation_url(&snapshot.url) && captured_url.as_deref() != Some(&snapshot.url)
             {
                 captured_url = Some(snapshot.url.clone());
+                busy_guard.set_url(snapshot.url.clone());
                 on_conversation_url(snapshot.url.clone());
             }
 
@@ -164,6 +338,7 @@ impl GeminiWebManager {
                 res = cancel_rx.changed() => {
                     if res.is_ok() && *cancel_rx.borrow() {
                         let _ = self.click_stop_button(&mut conn).await;
+                        tokio::time::sleep(Duration::from_millis(250)).await;
                         return Err(GeminiError::Cancelled);
                     }
                 }
@@ -173,25 +348,32 @@ impl GeminiWebManager {
 
     async fn ensure_session_tab(
         &self,
+        cdp: &CdpClient,
         session_id: &str,
         target_url: &str,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<(String, CdpConnection, bool), GeminiError> {
-        let targets = self
-            .cdp
-            .list_targets()
-            .await
-            .map_err(GeminiError::Transport)?;
+        let targets = cdp.list_targets().await.map_err(GeminiError::Transport)?;
+        let live_page_ids: HashSet<String> = targets
+            .iter()
+            .filter(|t| t.target_type == "page")
+            .map(|t| t.id.clone())
+            .collect();
 
+        // Check in-memory mapping first, then cross-process managed-tabs.json
         let existing_id = {
             let map = self.session_tabs.lock().await;
             map.get(session_id).cloned()
-        };
+        }
+        .or_else(|| {
+            self.tab_store
+                .find_live_tab_for_session(session_id, &live_page_ids)
+                .map(|t| t.target_id)
+        });
 
         if let Some(tid) = existing_id {
             if let Some(target) = targets.iter().find(|t| t.id == tid && t.target_type == "page") {
-                let mut conn = self
-                    .cdp
+                let mut conn = cdp
                     .connect_to_target(&tid)
                     .await
                     .map_err(GeminiError::Transport)?;
@@ -207,6 +389,17 @@ impl GeminiWebManager {
                         .map_err(GeminiError::Transport)?;
                     navigated = true;
                 }
+                {
+                    let mut map = self.session_tabs.lock().await;
+                    map.insert(session_id.to_string(), tid.clone());
+                }
+                let _ = self.tab_store.upsert(
+                    &tid,
+                    session_id,
+                    if navigated { target_url } else { &target.url },
+                    true,
+                    Some(&live_page_ids),
+                );
                 return Ok((tid, conn, navigated));
             }
         }
@@ -215,8 +408,25 @@ impl GeminiWebManager {
             return Err(GeminiError::Cancelled);
         }
 
-        let tid = self
-            .cdp
+        // Enforce managed tab LRU cap before creating a new tab (NEVER closes busy or unmanaged user tabs!)
+        if let Ok(to_evict) = self
+            .tab_store
+            .plan_evictions(&live_page_ids, self.max_open_tabs)
+        {
+            if !to_evict.is_empty() {
+                eprintln!(
+                    "[gemini-web-acp] recycling {} oldest idle managed tab(s) (max_open_tabs={})",
+                    to_evict.len(),
+                    self.max_open_tabs
+                );
+                for old_tid in &to_evict {
+                    let _ = cdp.close_tab(old_tid).await;
+                }
+                let _ = self.tab_store.remove_targets(&to_evict);
+            }
+        }
+
+        let tid = cdp
             .create_tab(target_url)
             .await
             .map_err(GeminiError::Transport)?;
@@ -224,12 +434,167 @@ impl GeminiWebManager {
             let mut map = self.session_tabs.lock().await;
             map.insert(session_id.to_string(), tid.clone());
         }
-        let conn = self
-            .cdp
+        let _ = self
+            .tab_store
+            .upsert(&tid, session_id, target_url, true, Some(&live_page_ids));
+
+        let conn = cdp
             .connect_to_target(&tid)
             .await
             .map_err(GeminiError::Transport)?;
         Ok((tid, conn, true))
+    }
+
+    async fn upload_images(
+        &self,
+        conn: &mut CdpConnection,
+        image_paths: &[String],
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<(), GeminiError> {
+        let selectors_json = serde_json::to_string(&self.selectors)
+            .map_err(|e| GeminiError::Internal(e.to_string()))?;
+
+        // Snapshot pre-existing preview count
+        let count_previews_expr = format!(
+            r#"(() => {{
+                const cfg = {cfg};
+                let maxCount = 0;
+                for (const s of cfg.attachment_preview || []) {{
+                    try {{
+                        const n = document.querySelectorAll(s).length;
+                        if (n > maxCount) maxCount = n;
+                    }} catch (_) {{}}
+                }}
+                return maxCount;
+            }})()"#,
+            cfg = selectors_json
+        );
+        let initial_previews = conn
+            .evaluate_json(&count_previews_expr)
+            .await
+            .ok()
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+
+        // Try setting files directly on any already-mounted file input
+        let mut uploaded = false;
+        for sel in &self.selectors.file_input {
+            match conn.set_file_input_files(sel, image_paths).await {
+                Ok(true) => {
+                    uploaded = true;
+                    break;
+                }
+                Ok(false) => continue,
+                Err(e) => {
+                    eprintln!(
+                        "[gemini-web-acp] setFileInputFiles failed on '{}': {}",
+                        sel, e
+                    );
+                }
+            }
+        }
+
+        // If file input mounts lazily, open the '+' upload menu and retry
+        if !uploaded {
+            let open_menu_expr = format!(
+                r#"(() => {{
+                    const cfg = {cfg};
+                    for (const s of cfg.upload_menu_button || []) {{
+                        try {{
+                            const b = document.querySelector(s);
+                            if (b && b.offsetParent !== null) {{
+                                b.click();
+                                return true;
+                            }}
+                        }} catch (_) {{}}
+                    }}
+                    return false;
+                }})()"#,
+                cfg = selectors_json
+            );
+            let _ = conn.evaluate_json(&open_menu_expr).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+
+            for sel in &self.selectors.file_input {
+                if let Ok(true) = conn.set_file_input_files(sel, image_paths).await {
+                    uploaded = true;
+                    break;
+                }
+            }
+            // Close menu cleanly if still open
+            let _ = conn
+                .evaluate_json(
+                    "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))",
+                )
+                .await;
+        }
+
+        if !uploaded {
+            return Err(GeminiError::Transport(
+                "Could not locate Gemini Web file upload input (<input type='file'>) for attached image(s)."
+                    .to_string(),
+            ));
+        }
+
+        // Wait up to 12s for attachment preview tile(s) and send button readiness
+        let target_previews = initial_previews + image_paths.len();
+        let ready_expr = format!(
+            r#"(() => {{
+                const cfg = {cfg};
+                let maxCount = 0;
+                for (const s of cfg.attachment_preview || []) {{
+                    try {{
+                        const n = document.querySelectorAll(s).length;
+                        if (n > maxCount) maxCount = n;
+                    }} catch (_) {{}}
+                }}
+                let sendEnabled = false;
+                for (const s of cfg.send_button || []) {{
+                    try {{
+                        const el = document.querySelector(s);
+                        if (el && el.offsetParent !== null && !el.disabled && el.getAttribute('aria-disabled') !== 'true') {{
+                            sendEnabled = true;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                return {{ previews: maxCount, sendEnabled }};
+            }})()"#,
+            cfg = selectors_json
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        while tokio::time::Instant::now() < deadline {
+            if *cancel_rx.borrow() {
+                return Err(GeminiError::Cancelled);
+            }
+            if let Ok(val) = conn.evaluate_json(&ready_expr).await {
+                let previews = val.get("previews").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let send_enabled = val
+                    .get("sendEnabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if previews >= target_previews && send_enabled {
+                    // Brief settle so Gemini finishes thumbnail upload handoff
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    return Ok(());
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                res = cancel_rx.changed() => {
+                    if res.is_ok() && *cancel_rx.borrow() {
+                        return Err(GeminiError::Cancelled);
+                    }
+                }
+            }
+        }
+
+        eprintln!(
+            "[gemini-web-acp] warning: timed out waiting for attachment preview count {} (continuing to submit)",
+            target_previews
+        );
+        Ok(())
     }
 
     async fn wait_for_ready_or_auth(
@@ -324,10 +689,8 @@ impl GeminiWebManager {
                 if has_prompt && is_gemini_host && ready == "complete" {
                     let seen_since =
                         *first_prompt_seen_at.get_or_insert_with(tokio::time::Instant::now);
-                    // Wait until composer island is hydrated (model picker rendered) or 3s fallback
                     if has_model_picker || seen_since.elapsed() >= Duration::from_secs(3) {
                         if is_fresh_tab {
-                            // Allow Lexical editor & Gemini session bootstrap to finish settling
                             tokio::select! {
                                 _ = tokio::time::sleep(Duration::from_millis(900)) => {}
                                 res = cancel_rx.changed() => {
@@ -366,7 +729,6 @@ impl GeminiWebManager {
         };
         let target_key = model.as_str();
 
-        // Step 1: check current picker button (aria-label + text) and open menu only if different
         let open_expr = format!(
             r#"(() => {{
                 const cfg = {cfg};
@@ -522,57 +884,59 @@ impl GeminiWebManager {
         &self,
         conn: &mut CdpConnection,
         prompt_text: &str,
+        has_images: bool,
     ) -> Result<(), GeminiError> {
         let selectors_json = serde_json::to_string(&self.selectors)
             .map_err(|e| GeminiError::Internal(e.to_string()))?;
 
-        // Step 1: Click & focus prompt input, check if draft text exists (never mutate Lexical DOM directly!)
-        let focus_expr = format!(
-            r#"(() => {{
-                const cfg = {cfg};
-                for (const s of cfg.prompt_input || []) {{
-                    try {{
-                        const el = document.querySelector(s);
-                        if (el) {{
-                            el.scrollIntoView({{ block: 'nearest' }});
-                            el.click();
-                            el.focus();
-                            const existing = (el.tagName === 'TEXTAREA' ? el.value : (el.innerText || el.textContent || '')).trim();
-                            return {{ ok: true, selector: s, hasExisting: existing.length > 0, isTextarea: el.tagName === 'TEXTAREA' }};
-                        }}
-                    }} catch (_) {{}}
-                }}
-                return {{ ok: false }};
-            }})()"#,
-            cfg = selectors_json
-        );
+        if !prompt_text.trim().is_empty() || !has_images {
+            let focus_expr = format!(
+                r#"(() => {{
+                    const cfg = {cfg};
+                    for (const s of cfg.prompt_input || []) {{
+                        try {{
+                            const el = document.querySelector(s);
+                            if (el) {{
+                                el.scrollIntoView({{ block: 'nearest' }});
+                                el.click();
+                                el.focus();
+                                const existing = (el.tagName === 'TEXTAREA' ? el.value : (el.innerText || el.textContent || '')).trim();
+                                return {{ ok: true, selector: s, hasExisting: existing.length > 0 }};
+                            }}
+                        }} catch (_) {{}}
+                    }}
+                    return {{ ok: false }};
+                }})()"#,
+                cfg = selectors_json
+            );
 
-        let focused = conn
-            .evaluate_json(&focus_expr)
-            .await
-            .map_err(GeminiError::Transport)?;
-        if !focused.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-            return Err(GeminiError::Transport(
-                "Could not locate Gemini Web prompt input box".to_string(),
-            ));
+            let focused = conn
+                .evaluate_json(&focus_expr)
+                .await
+                .map_err(GeminiError::Transport)?;
+            if !focused.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return Err(GeminiError::Transport(
+                    "Could not locate Gemini Web prompt input box".to_string(),
+                ));
+            }
+
+            if focused
+                .get("hasExisting")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                let _ = conn.select_all_and_delete().await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+
+            if !prompt_text.trim().is_empty() {
+                conn.insert_text(prompt_text)
+                    .await
+                    .map_err(GeminiError::Transport)?;
+            }
         }
 
-        // Only clear existing draft text via standard keyboard shortcuts (Ctrl+A + Backspace)
-        if focused
-            .get("hasExisting")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            let _ = conn.select_all_and_delete().await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
-        }
-
-        // Step 2: Insert text via CDP Input.insertText (cleanest standard input for Lexical & Quill)
-        conn.insert_text(prompt_text)
-            .await
-            .map_err(GeminiError::Transport)?;
-
-        // Step 3: Wait up to 2.5s for Send button to appear & enable (confirms Lexical ingested input!)
+        // Wait up to 3s for Send button to appear & enable
         let click_send_expr = format!(
             r#"(() => {{
                 const cfg = {cfg};
@@ -597,7 +961,7 @@ impl GeminiWebManager {
             cfg = selectors_json
         );
 
-        let send_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        let send_deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
         let mut clicked = false;
         while tokio::time::Instant::now() < send_deadline {
             tokio::time::sleep(Duration::from_millis(120)).await;
@@ -627,10 +991,17 @@ impl GeminiWebManager {
         let expr = format!(
             r#"(() => {{
                 const cfg = {cfg};
+                const isVisible = (el) => {{
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }};
                 for (const s of cfg.stop_button || []) {{
                     try {{
                         const el = document.querySelector(s);
-                        if (el && el.offsetParent !== null) {{
+                        if (el && isVisible(el)) {{
                             el.click();
                             return true;
                         }}
@@ -731,9 +1102,7 @@ impl GeminiWebManager {
                     }} catch (_) {{}}
                 }}
 
-                // 3. Generating & positive completion status:
-                // stop button, streaming indicators, unsettled new turn, or newTurn without body yet.
-                // Positive completion: response action bar / copy button visible (and data-turn-status==='settled' when present).
+                // 3. Generating & positive completion status
                 const stopBtn = findFirstVisible(cfg.stop_button);
                 const streamInd = findFirstVisible(cfg.streaming_indicators);
                 const newTurnStatus = newTurn ? (newTurn.getAttribute('data-turn-status') || '') : '';
@@ -780,7 +1149,6 @@ impl GeminiWebManager {
                             }} catch (_) {{}}
                         }}
 
-                        // Collect tool connector badges (e.g. Http Only Sandbox Bridge)
                         for (const s of cfg.thinking_tool_badges || []) {{
                             try {{
                                 const badges = thoughtRoot.querySelectorAll(s);
@@ -791,7 +1159,6 @@ impl GeminiWebManager {
                             }} catch (_) {{}}
                         }}
 
-                        // Collect timeline steps
                         for (const s of cfg.thinking_steps || []) {{
                             try {{
                                 const steps = thoughtRoot.querySelectorAll(s);
@@ -811,7 +1178,6 @@ impl GeminiWebManager {
                             }}
                         }}
                     }} else if (!bodyEl) {{
-                        // Pre-body loading state (e.g., "Thinking…"): emit as thought, NEVER as answer body!
                         const pendingText = cleanText(newTurn);
                         if (pendingText && pendingText.length <= 120) {{
                             thoughtHeading = pendingText;
@@ -820,7 +1186,6 @@ impl GeminiWebManager {
                 }}
 
                 // 5. Phase 2: Latest model response HTML & ordered top-level block HTMLs
-                // (strictly scoped to real response body, NEVER raw section wrapper)
                 const stripExcluded = (el) => {{
                     const clone = el.cloneNode(true);
                     for (const ex of cfg.response_exclude_selectors || []) {{
@@ -1007,7 +1372,7 @@ pub fn auth_required_error(url: &str, reason: &str) -> GeminiError {
     }
 }
 
-pub async fn run_launch_chrome(args: &LaunchChromeArgs) -> Result<(), String> {
+fn spawn_dedicated_chrome(args: &LaunchChromeArgs) -> Result<(PathBuf, PathBuf, PathBuf, u16), String> {
     let (_, port) = parse_http_host_port(&args.cdp_url)?;
     let profile_dir = args.data_dir.join("chrome-profile");
     std::fs::create_dir_all(&profile_dir).map_err(|e| {
@@ -1035,15 +1400,6 @@ pub async fn run_launch_chrome(args: &LaunchChromeArgs) -> Result<(), String> {
         ));
     }
 
-    println!("Launching Chrome: {}", chrome_exe.display());
-    println!("  Profile dir : {}", profile_dir.display());
-    println!("  CDP URL     : {}", args.cdp_url);
-    println!("  Config      : {}", persisted_path.display());
-    println!("  Start URL   : {}", args.url);
-    if args.background {
-        println!("  Mode        : background (off-taskbar once CDP is ready)");
-    }
-
     StdCommand::new(&chrome_exe)
         .arg(format!("--remote-debugging-port={}", port))
         .arg(format!("--user-data-dir={}", profile_dir.display()))
@@ -1057,6 +1413,21 @@ pub async fn run_launch_chrome(args: &LaunchChromeArgs) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Failed to spawn Chrome: {}", e))?;
 
+    Ok((chrome_exe, profile_dir, persisted_path, port))
+}
+
+pub async fn run_launch_chrome(args: &LaunchChromeArgs) -> Result<(), String> {
+    let (chrome_exe, profile_dir, persisted_path, port) = spawn_dedicated_chrome(args)?;
+
+    println!("Launching Chrome: {}", chrome_exe.display());
+    println!("  Profile dir : {}", profile_dir.display());
+    println!("  CDP URL     : {}", args.cdp_url);
+    println!("  Config      : {}", persisted_path.display());
+    println!("  Start URL   : {}", args.url);
+    if args.background {
+        println!("  Mode        : background (off-taskbar once CDP is ready)");
+    }
+
     if args.background {
         let cdp = CdpClient::new(args.cdp_url.clone());
         let mut ready = false;
@@ -1068,7 +1439,6 @@ pub async fn run_launch_chrome(args: &LaunchChromeArgs) -> Result<(), String> {
             }
         }
         if ready {
-            // Brief settle for top-level Chrome_WidgetWin_1 creation
             tokio::time::sleep(Duration::from_millis(500)).await;
             match crate::window_ctrl::hide_chrome_windows(&args.cdp_url, &args.data_dir) {
                 Ok(summary) => {
@@ -1127,7 +1497,11 @@ pub async fn run_doctor(args: &DoctorArgs) -> Result<(), String> {
     println!("Data dir : {}", args.data_dir.display());
     if let Some(cfg) = load_persisted_config(&args.data_dir) {
         if let Some(saved) = cfg.cdp_url {
-            println!("Config   : {} (cdp_url={})", args.data_dir.join("config.json").display(), saved);
+            println!(
+                "Config   : {} (cdp_url={})",
+                args.data_dir.join("config.json").display(),
+                saved
+            );
         }
     }
 

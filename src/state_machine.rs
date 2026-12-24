@@ -221,7 +221,13 @@ impl ResponseCaptureMachine {
         }
 
         let required_polls = if !has_markdown {
-            self.empty_grace_polls
+            if snapshot.completion_confirmed == Some(false) {
+                // Multi-step thinking / MCP tool pause before completion bar appears:
+                // NEVER prematurely settle empty; wait for answer or turn timeout.
+                usize::MAX
+            } else {
+                self.empty_grace_polls
+            }
         } else if snapshot.completion_confirmed == Some(false) {
             self.unconfirmed_settle_polls
         } else {

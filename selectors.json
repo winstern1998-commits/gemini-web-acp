@@ -153,6 +153,22 @@
     "button[aria-label='Copy response']",
     "message-actions"
   ],
+  "file_input": [
+    "[data-chat-composer-dock] input[type='file'][multiple]",
+    "input[type='file'][multiple]",
+    "[data-chat-composer-dock] input[type='file']",
+    "input[type='file']"
+  ],
+  "upload_menu_button": [
+    "button[aria-label*='input menu' i]",
+    "button[aria-label*='upload' i]",
+    "button[aria-label*='上传']"
+  ],
+  "attachment_preview": [
+    "[data-testid='attachment-tile']",
+    "[data-chat-composer-dock] img[src^='blob:']",
+    "[data-chat-composer-dock] button[aria-label^='Remove ']"
+  ],
   "auth_url_patterns": [
     "accounts.google.com",
     "/ServiceLogin",
