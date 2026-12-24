@@ -4,6 +4,20 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SELECTORS_JSON: &str = include_str!("../selectors.json");
 
+fn default_response_exclude_selectors() -> Vec<String> {
+    vec![
+        "[data-hide-from-message-actions]".to_string(),
+        "[data-testid='elicitation']".to_string(),
+        "[data-stream-block*='FollowUp']".to_string(),
+        "[data-testid='chat-response-action-bar']".to_string(),
+        "[data-testid='spark-thinking-steps']".to_string(),
+        "[data-test-id='spark-thinking-steps']".to_string(),
+        "[aria-hidden='true']".to_string(),
+        "model-thoughts".to_string(),
+        "button".to_string(),
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelectorsConfig {
     #[serde(default)]
@@ -32,6 +46,8 @@ pub struct SelectorsConfig {
     pub thinking_complete_markers: Vec<String>,
     #[serde(default)]
     pub response_containers: Vec<String>,
+    #[serde(default = "default_response_exclude_selectors")]
+    pub response_exclude_selectors: Vec<String>,
     #[serde(default)]
     pub streaming_indicators: Vec<String>,
     #[serde(default)]

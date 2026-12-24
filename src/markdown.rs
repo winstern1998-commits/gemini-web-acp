@@ -85,10 +85,10 @@ fn render_node(node: &Node, ctx: &mut RenderCtx) {
 fn render_element(el: &Element, ctx: &mut RenderCtx) {
     let tag = el.tag.as_str();
 
-    // Skip non-content elements and Gemini UI chrome buttons (copy buttons, icons, etc.)
+    // Skip non-content elements and Gemini UI chrome buttons (copy buttons, icons, follow-up chips, action bars)
     if matches!(
         tag,
-        "script" | "style" | "noscript" | "svg" | "mat-icon" | "button"
+        "script" | "style" | "noscript" | "svg" | "mat-icon" | "button" | "model-thoughts"
     ) {
         return;
     }
@@ -96,6 +96,20 @@ fn render_element(el: &Element, ctx: &mut RenderCtx) {
         || has_class(el, "buttons")
         || has_class(el, "copy-button")
         || has_class(el, "table-footer")
+        || el.attrs.contains_key("data-hide-from-message-actions")
+        || el.attrs
+            .get("data-testid")
+            .map(|v| {
+                matches!(
+                    v.as_str(),
+                    "elicitation" | "chat-response-action-bar" | "spark-thinking-steps"
+                )
+            })
+            .unwrap_or(false)
+        || el.attrs
+            .get("data-stream-block")
+            .map(|v| v.contains("FollowUp"))
+            .unwrap_or(false)
         || el.attrs.get("aria-hidden").map(|v| v == "true").unwrap_or(false)
     {
         // Note: code-block-decoration is inspected by render_code_block_wrapper directly

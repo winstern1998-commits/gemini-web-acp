@@ -28,6 +28,28 @@ if (-not (Test-Path $ChromePath)) {
 
 New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null
 
+# Persist active CDP URL to %LOCALAPPDATA%\gemini-web-acp\config.json so Orca picks it up automatically
+$dataDir = Split-Path -Parent $ProfileDir
+if ([string]::IsNullOrWhiteSpace($dataDir)) {
+    $dataDir = Join-Path $env:LOCALAPPDATA "gemini-web-acp"
+}
+New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+$configPath = Join-Path $dataDir "config.json"
+$cdpUrl = "http://127.0.0.1:$Port"
+$cfgObj = @{}
+if (Test-Path $configPath) {
+    try {
+        $existing = Get-Content -Raw $configPath | ConvertFrom-Json
+        foreach ($p in $existing.PSObject.Properties) {
+            $cfgObj[$p.Name] = $p.Value
+        }
+    } catch {
+        $cfgObj = @{}
+    }
+}
+$cfgObj["cdp_url"] = $cdpUrl
+$cfgObj | ConvertTo-Json -Depth 5 | Set-Content -Path $configPath -Encoding UTF8
+
 $quotedProfile = if ($ProfileDir -match '\s') { "`"$ProfileDir`"" } else { $ProfileDir }
 $chromeArgs = @(
     "--remote-debugging-port=$Port",
@@ -40,7 +62,8 @@ $chromeArgs = @(
 Write-Host "Launching Chrome for gemini-web-acp..." -ForegroundColor Cyan
 Write-Host "  Executable : $ChromePath"
 Write-Host "  ProfileDir : $ProfileDir"
-Write-Host "  CDP URL    : http://127.0.0.1:$Port"
+Write-Host "  CDP URL    : $cdpUrl"
+Write-Host "  Config     : $configPath"
 Write-Host "  Start URL  : $Url"
 
 Start-Process -FilePath $ChromePath -ArgumentList $chromeArgs | Out-Null

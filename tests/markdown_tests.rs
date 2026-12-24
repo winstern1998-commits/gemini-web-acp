@@ -105,3 +105,37 @@ fn converts_gfm_tables() {
     let expected = "| Model | Role |\n| --- | --- |\n| Helium | Everyday help |\n| Neon | Deeper analysis |\n| Carbon | Code & complex work |";
     assert_eq!(md, expected);
 }
+
+#[test]
+fn strips_2026_gemini_web_followup_chips_action_bar_and_thinking_blocks() {
+    let html = r#"
+        <div data-testid="spark-thinking-steps">
+          <button data-testid="spark-thinking-steps-header">
+            <span>Gemini greeted the user and requested further instructions.</span>
+            <span aria-hidden="true">keyboard_arrow_down</span>
+          </button>
+        </div>
+        <div data-model-response-turn-id="r_8e6eb89fad780c08">
+          <div>
+            <p dir="ltr"><span>你好！有什么我可以帮你的？</span></p>
+          </div>
+          <div data-stream-block="assistant_boq_bard_application_ast_FollowUp">
+            <div data-hide-from-message-actions="">
+              <div data-testid="elicitation" data-variant="single">
+                <h3>想继续聊聊你的 NAS 组装或者其他项目吗？</h3>
+                <button type="button">
+                  <span aria-hidden="true">prompt_suggestion</span>
+                  <span>Yes</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div aria-label="Response actions" data-testid="chat-response-action-bar" role="toolbar">
+          <button aria-label="Good response"><span aria-hidden="true">thumb_up</span></button>
+          <button aria-label="Copy response"><span aria-hidden="true">content_copy</span></button>
+        </div>
+    "#;
+    let md = html_to_markdown(html);
+    assert_eq!(md, "你好！有什么我可以帮你的？");
+}

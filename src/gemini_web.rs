@@ -1,6 +1,8 @@
 use crate::cdp::{parse_http_host_port, CdpClient, CdpConnection};
 use crate::cli::{DoctorArgs, LaunchChromeArgs};
-use crate::config::{DeliveryMode, ModelChoice, GEMINI_APP_URL};
+use crate::config::{
+    load_persisted_config, save_persisted_cdp_url, DeliveryMode, ModelChoice, GEMINI_APP_URL,
+};
 use crate::selectors::SelectorsConfig;
 use crate::state_machine::{CaptureEvent, DomSnapshot, ResponseCaptureMachine, StepOutcome};
 use serde_json::Value;
@@ -41,6 +43,13 @@ pub struct PromptRunResult {
     pub conversation_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct TurnBaseline {
+    turn_count: usize,
+    response_count: usize,
+    last_turn_id: Option<String>,
+}
+
 pub struct GeminiWebManager {
     cdp: CdpClient,
     selectors: SelectorsConfig,
@@ -77,23 +86,23 @@ impl GeminiWebManager {
         }
 
         let target_url = existing_conversation_url.unwrap_or(GEMINI_APP_URL);
-        let (_target_id, mut conn) = self
+        let (_target_id, mut conn, is_fresh_tab) = self
             .ensure_session_tab(session_id, target_url, &mut cancel_rx)
             .await?;
 
-        self.wait_for_ready_or_auth(&mut conn, &mut cancel_rx)
+        self.wait_for_ready_or_auth(&mut conn, &mut cancel_rx, is_fresh_tab)
             .await?;
 
         // Best-effort model selection
         self.best_effort_select_model(&mut conn, model).await;
 
-        // Snapshot baseline turn/response counts so we strictly track only the newly submitted turn
+        // Snapshot baseline turns/responses so we strictly track ONLY the newly submitted turn
         let baseline = self
-            .read_baseline_counts(&mut conn)
+            .read_turn_baseline(&mut conn)
             .await
             .map_err(GeminiError::Transport)?;
 
-        // Submit prompt
+        // Submit prompt cleanly via Lexical-compatible standard input
         self.submit_prompt(&mut conn, prompt_text).await?;
 
         // Poll two-phase DOM state machine
@@ -114,7 +123,7 @@ impl GeminiWebManager {
             }
 
             let snapshot = self
-                .capture_dom_snapshot(&mut conn, baseline)
+                .capture_dom_snapshot(&mut conn, &baseline)
                 .await
                 .map_err(GeminiError::Transport)?;
 
@@ -167,7 +176,7 @@ impl GeminiWebManager {
         session_id: &str,
         target_url: &str,
         cancel_rx: &mut watch::Receiver<bool>,
-    ) -> Result<(String, CdpConnection), GeminiError> {
+    ) -> Result<(String, CdpConnection, bool), GeminiError> {
         let targets = self
             .cdp
             .list_targets()
@@ -186,17 +195,19 @@ impl GeminiWebManager {
                     .connect_to_target(&tid)
                     .await
                     .map_err(GeminiError::Transport)?;
-                // Navigate if caller explicitly wants a different saved conversation URL
+                let mut navigated = false;
                 if is_conversation_url(target_url) && !target.url.starts_with(target_url) {
                     conn.navigate(target_url)
                         .await
                         .map_err(GeminiError::Transport)?;
+                    navigated = true;
                 } else if !target.url.contains("gemini.google.com") {
                     conn.navigate(target_url)
                         .await
                         .map_err(GeminiError::Transport)?;
+                    navigated = true;
                 }
-                return Ok((tid, conn));
+                return Ok((tid, conn, navigated));
             }
         }
 
@@ -218,17 +229,19 @@ impl GeminiWebManager {
             .connect_to_target(&tid)
             .await
             .map_err(GeminiError::Transport)?;
-        Ok((tid, conn))
+        Ok((tid, conn, true))
     }
 
     async fn wait_for_ready_or_auth(
         &self,
         conn: &mut CdpConnection,
         cancel_rx: &mut watch::Receiver<bool>,
+        is_fresh_tab: bool,
     ) -> Result<(), GeminiError> {
         let selectors_json = serde_json::to_string(&self.selectors)
             .map_err(|e| GeminiError::Internal(e.to_string()))?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        let mut first_prompt_seen_at: Option<tokio::time::Instant> = None;
 
         loop {
             if *cancel_rx.borrow() {
@@ -240,16 +253,28 @@ impl GeminiWebManager {
                     const cfg = {cfg};
                     const url = window.location.href || '';
                     const ready = document.readyState || 'loading';
-                    const findFirst = (list) => {{
+                    const isVisible = (el) => {{
+                        if (!el) return false;
+                        const style = window.getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                        const rect = el.getBoundingClientRect();
+                        return rect.width > 0 && rect.height > 0;
+                    }};
+                    const findFirstVisible = (list) => {{
                         for (const s of list || []) {{
                             try {{
-                                const el = document.querySelector(s);
-                                if (el) return el;
+                                const els = document.querySelectorAll(s);
+                                for (const el of els) {{
+                                    if (isVisible(el)) return el;
+                                }}
                             }} catch (_) {{}}
                         }}
                         return null;
                     }};
-                    const hasPrompt = !!findFirst(cfg.prompt_input);
+                    const promptEl = findFirstVisible(cfg.prompt_input);
+                    const hasPrompt = !!promptEl;
+                    const hasModelPicker = !!findFirstVisible(cfg.model_picker_button);
+                    const isGeminiHost = url.includes('gemini.google.com');
                     let authReason = null;
                     for (const pat of cfg.auth_url_patterns || []) {{
                         if (url.toLowerCase().includes(pat.toLowerCase())) {{
@@ -257,8 +282,8 @@ impl GeminiWebManager {
                             break;
                         }}
                     }}
-                    if (!authReason && !hasPrompt) {{
-                        const authEl = findFirst(cfg.auth_dom_selectors);
+                    if (!authReason && !hasPrompt && ready === 'complete') {{
+                        const authEl = findFirstVisible(cfg.auth_dom_selectors);
                         if (authEl) {{
                             authReason = 'Sign-in or verification element detected';
                         }} else {{
@@ -271,22 +296,49 @@ impl GeminiWebManager {
                             }}
                         }}
                     }}
-                    return {{ url, ready, hasPrompt, authReason }};
+                    return {{ url, ready, hasPrompt, hasModelPicker, isGeminiHost, authReason }};
                 }})()"#,
                 cfg = selectors_json
             );
 
             if let Ok(val) = conn.evaluate_json(&expr).await {
                 let url = val.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                let ready = val.get("ready").and_then(|v| v.as_str()).unwrap_or("");
                 let has_prompt = val
                     .get("hasPrompt")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let has_model_picker = val
+                    .get("hasModelPicker")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let is_gemini_host = val
+                    .get("isGeminiHost")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
                 if let Some(reason) = val.get("authReason").and_then(|v| v.as_str()) {
                     return Err(auth_required_error(url, reason));
                 }
-                if has_prompt {
-                    return Ok(());
+
+                if has_prompt && is_gemini_host && ready == "complete" {
+                    let seen_since =
+                        *first_prompt_seen_at.get_or_insert_with(tokio::time::Instant::now);
+                    // Wait until composer island is hydrated (model picker rendered) or 3s fallback
+                    if has_model_picker || seen_since.elapsed() >= Duration::from_secs(3) {
+                        if is_fresh_tab {
+                            // Allow Lexical editor & Gemini session bootstrap to finish settling
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(900)) => {}
+                                res = cancel_rx.changed() => {
+                                    if res.is_ok() && *cancel_rx.borrow() {
+                                        return Err(GeminiError::Cancelled);
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
                 }
             }
 
@@ -314,7 +366,7 @@ impl GeminiWebManager {
         };
         let target_key = model.as_str();
 
-        // Step 1: check current picker button and open menu if it doesn't match target model
+        // Step 1: check current picker button (aria-label + text) and open menu only if different
         let open_expr = format!(
             r#"(() => {{
                 const cfg = {cfg};
@@ -331,12 +383,14 @@ impl GeminiWebManager {
                     }} catch (_) {{}}
                 }}
                 if (!btn) return {{ status: 'no_picker' }};
-                const current = (btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '').trim();
-                if (matchesAlias(current)) {{
-                    return {{ status: 'already_selected', current }};
+                const aria = (btn.getAttribute('aria-label') || '').trim();
+                const text = (btn.innerText || btn.textContent || '').replace(/keyboard_arrow_down/gi, '').trim();
+                const combined = (aria + ' ' + text).trim();
+                if (matchesAlias(combined)) {{
+                    return {{ status: 'already_selected', current: combined }};
                 }}
                 btn.click();
-                return {{ status: 'opened', current }};
+                return {{ status: 'opened', current: combined }};
             }})()"#,
             cfg = selectors_json,
             target = target_key
@@ -387,7 +441,6 @@ impl GeminiWebManager {
                         }}
                     }} catch (_) {{}}
                 }}
-                // Dismiss menu gracefully if option was not found
                 document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', bubbles: true }}));
                 return {{ status: 'option_not_found' }};
             }})()"#,
@@ -404,7 +457,7 @@ impl GeminiWebManager {
                         target_key, st
                     );
                 } else {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
                 }
             }
             Err(e) => {
@@ -416,24 +469,53 @@ impl GeminiWebManager {
         }
     }
 
-    async fn read_baseline_counts(&self, conn: &mut CdpConnection) -> Result<usize, String> {
+    async fn read_turn_baseline(&self, conn: &mut CdpConnection) -> Result<TurnBaseline, String> {
         let selectors_json = serde_json::to_string(&self.selectors).map_err(|e| e.to_string())?;
         let expr = format!(
             r#"(() => {{
                 const cfg = {cfg};
-                let maxResponses = 0;
-                for (const s of cfg.response_containers || []) {{
+                let turnCount = 0;
+                let lastTurnId = null;
+                for (const s of cfg.turn_containers || []) {{
                     try {{
-                        const n = document.querySelectorAll(s).length;
-                        if (n > maxResponses) maxResponses = n;
+                        const els = document.querySelectorAll(s);
+                        if (els.length > 0) {{
+                            turnCount = els.length;
+                            const last = els[els.length - 1];
+                            const idHolder = last.querySelector('[data-model-response-turn-id]') || last;
+                            lastTurnId = idHolder.getAttribute('data-model-response-turn-id')
+                                || last.getAttribute('data-ve-uid')
+                                || null;
+                            break;
+                        }}
                     }} catch (_) {{}}
                 }}
-                return maxResponses;
+                let responseCount = 0;
+                for (const s of cfg.response_containers || []) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        if (els.length > 0) {{
+                            responseCount = els.length;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                return {{ turnCount, responseCount, lastTurnId }};
             }})()"#,
             cfg = selectors_json
         );
         let val = conn.evaluate_json(&expr).await?;
-        Ok(val.as_u64().unwrap_or(0) as usize)
+        Ok(TurnBaseline {
+            turn_count: val.get("turnCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            response_count: val
+                .get("responseCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
+            last_turn_id: val
+                .get("lastTurnId")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+        })
     }
 
     async fn submit_prompt(
@@ -444,7 +526,7 @@ impl GeminiWebManager {
         let selectors_json = serde_json::to_string(&self.selectors)
             .map_err(|e| GeminiError::Internal(e.to_string()))?;
 
-        // Focus and clear prompt input
+        // Step 1: Click & focus prompt input, check if draft text exists (never mutate Lexical DOM directly!)
         let focus_expr = format!(
             r#"(() => {{
                 const cfg = {cfg};
@@ -452,18 +534,11 @@ impl GeminiWebManager {
                     try {{
                         const el = document.querySelector(s);
                         if (el) {{
+                            el.scrollIntoView({{ block: 'nearest' }});
+                            el.click();
                             el.focus();
-                            if ('value' in el && el.tagName === 'TEXTAREA') {{
-                                el.value = '';
-                            }} else {{
-                                const sel = window.getSelection();
-                                const range = document.createRange();
-                                range.selectNodeContents(el);
-                                sel.removeAllRanges();
-                                sel.addRange(range);
-                                document.execCommand('delete', false);
-                            }}
-                            return {{ ok: true, selector: s }};
+                            const existing = (el.tagName === 'TEXTAREA' ? el.value : (el.innerText || el.textContent || '')).trim();
+                            return {{ ok: true, selector: s, hasExisting: existing.length > 0, isTextarea: el.tagName === 'TEXTAREA' }};
                         }}
                     }} catch (_) {{}}
                 }}
@@ -482,53 +557,38 @@ impl GeminiWebManager {
             ));
         }
 
-        // Insert text via CDP Input.insertText (cleanest for Angular/Quill/ProseMirror editors)
+        // Only clear existing draft text via standard keyboard shortcuts (Ctrl+A + Backspace)
+        if focused
+            .get("hasExisting")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            let _ = conn.select_all_and_delete().await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+
+        // Step 2: Insert text via CDP Input.insertText (cleanest standard input for Lexical & Quill)
         conn.insert_text(prompt_text)
             .await
             .map_err(GeminiError::Transport)?;
 
-        // Verify input is populated; fallback to JS text injection if empty
-        let verify_expr = format!(
+        // Step 3: Wait up to 2.5s for Send button to appear & enable (confirms Lexical ingested input!)
+        let click_send_expr = format!(
             r#"(() => {{
                 const cfg = {cfg};
-                const text = {prompt_json};
-                for (const s of cfg.prompt_input || []) {{
-                    try {{
-                        const el = document.querySelector(s);
-                        if (el) {{
-                            const cur = (el.tagName === 'TEXTAREA' ? el.value : (el.innerText || el.textContent || '')).trim();
-                            if (cur.length > 0) return {{ ok: true }};
-                            el.focus();
-                            if (el.tagName === 'TEXTAREA') {{
-                                el.value = text;
-                            }} else {{
-                                el.textContent = text;
-                            }}
-                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                            return {{ ok: true, fallback: true }};
-                        }}
-                    }} catch (_) {{}}
-                }}
-                return {{ ok: false }};
-            }})()"#,
-            cfg = selectors_json,
-            prompt_json = serde_json::to_string(prompt_text)
-                .map_err(|e| GeminiError::Internal(e.to_string()))?
-        );
-        let _ = conn.evaluate_json(&verify_expr).await;
-
-        tokio::time::sleep(Duration::from_millis(120)).await;
-
-        // Click send button, fallback to pressing Enter
-        let send_expr = format!(
-            r#"(() => {{
-                const cfg = {cfg};
+                const isVisible = (el) => {{
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }};
                 for (const s of cfg.send_button || []) {{
                     try {{
                         const el = document.querySelector(s);
-                        if (el && !el.disabled && el.getAttribute('aria-disabled') !== 'true') {{
+                        if (el && isVisible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true') {{
                             el.click();
-                            return {{ clicked: true }};
+                            return {{ clicked: true, selector: s }};
                         }}
                     }} catch (_) {{}}
                 }}
@@ -537,15 +597,25 @@ impl GeminiWebManager {
             cfg = selectors_json
         );
 
-        let sent = conn
-            .evaluate_json(&send_expr)
-            .await
-            .map_err(GeminiError::Transport)?;
-        if !sent
-            .get("clicked")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
+        let send_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        let mut clicked = false;
+        while tokio::time::Instant::now() < send_deadline {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let res = conn
+                .evaluate_json(&click_send_expr)
+                .await
+                .map_err(GeminiError::Transport)?;
+            if res
+                .get("clicked")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                clicked = true;
+                break;
+            }
+        }
+
+        if !clicked {
             conn.press_enter().await.map_err(GeminiError::Transport)?;
         }
 
@@ -577,14 +647,20 @@ impl GeminiWebManager {
     async fn capture_dom_snapshot(
         &self,
         conn: &mut CdpConnection,
-        baseline_responses: usize,
+        baseline: &TurnBaseline,
     ) -> Result<DomSnapshot, String> {
         let selectors_json = serde_json::to_string(&self.selectors).map_err(|e| e.to_string())?;
+        let last_turn_id_json =
+            serde_json::to_string(&baseline.last_turn_id).map_err(|e| e.to_string())?;
+
         let expr = format!(
             r#"(() => {{
                 const cfg = {cfg};
-                const baseline = {baseline};
+                const baseTurns = {base_turns};
+                const baseResponses = {base_responses};
+                const baseLastTurnId = {base_last_id};
                 const url = window.location.href || '';
+
                 const isVisible = (el) => {{
                     if (!el) return false;
                     const style = window.getComputedStyle(el);
@@ -602,6 +678,12 @@ impl GeminiWebManager {
                         }} catch (_) {{}}
                     }}
                     return null;
+                }};
+                const cleanText = (el) => {{
+                    if (!el) return '';
+                    const clone = el.cloneNode(true);
+                    clone.querySelectorAll("[aria-hidden='true'], mat-icon, svg").forEach(n => n.remove());
+                    return (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
                 }};
 
                 // 1. Auth / verification detection
@@ -630,93 +712,130 @@ impl GeminiWebManager {
                     }}
                 }}
 
-                // 2. Generating status
-                const stopBtn = findFirstVisible(cfg.stop_button);
-                const streamInd = findFirstVisible(cfg.streaming_indicators);
-                const isGenerating = !!(stopBtn || streamInd);
-
-                // 3. Locate newest turn container
-                let activeTurn = null;
+                // 2. Locate NEWEST turn container (strictly newer than baseline!)
+                let newTurn = null;
                 for (const s of cfg.turn_containers || []) {{
                     try {{
                         const turns = document.querySelectorAll(s);
                         if (turns.length > 0) {{
-                            activeTurn = turns[turns.length - 1];
+                            const candidate = turns[turns.length - 1];
+                            const idHolder = candidate.querySelector('[data-model-response-turn-id]') || candidate;
+                            const candId = idHolder.getAttribute('data-model-response-turn-id')
+                                || candidate.getAttribute('data-ve-uid')
+                                || null;
+                            if (turns.length > baseTurns || (candId && candId !== baseLastTurnId)) {{
+                                newTurn = candidate;
+                            }}
                             break;
                         }}
                     }} catch (_) {{}}
                 }}
-                const scope = activeTurn || document;
 
-                // 4. Phase 1: Thinking / hidden tool timeline
+                // 3. Generating status: stop button, streaming indicators, unsettled new turn, or newTurn without body yet
+                const stopBtn = findFirstVisible(cfg.stop_button);
+                const streamInd = findFirstVisible(cfg.streaming_indicators);
+                const newTurnStatus = newTurn ? (newTurn.getAttribute('data-turn-status') || '') : '';
+                const turnNotSettled = !!(newTurn && newTurnStatus && newTurnStatus.toLowerCase() !== 'settled');
+                const bodyEl = newTurn
+                    ? (newTurn.querySelector('[data-model-response-turn-id]')
+                        || newTurn.querySelector('message-content .markdown')
+                        || newTurn.querySelector('.markdown-main-panel')
+                        || newTurn.querySelector('.markdown'))
+                    : null;
+                const awaitingBody = !!(newTurn && !bodyEl && newTurnStatus.toLowerCase() !== 'settled');
+                const isGenerating = !!(stopBtn || streamInd || turnNotSettled || awaitingBody);
+
+                // 4. Phase 1: Thinking / hidden tool timeline (strictly scoped to newTurn!)
                 let thoughtHeading = null;
                 const thoughtItems = [];
                 let thoughtComplete = false;
-                let thoughtRoot = null;
-                for (const s of cfg.thinking_container || []) {{
-                    try {{
-                        const els = scope.querySelectorAll(s);
-                        if (els.length > 0) {{
-                            thoughtRoot = els[els.length - 1];
-                            break;
+                if (newTurn) {{
+                    let thoughtRoot = null;
+                    for (const s of cfg.thinking_container || []) {{
+                        try {{
+                            const els = newTurn.querySelectorAll(s);
+                            if (els.length > 0) {{
+                                thoughtRoot = els[els.length - 1];
+                                break;
+                            }}
+                        }} catch (_) {{}}
+                    }}
+
+                    if (thoughtRoot) {{
+                        for (const s of cfg.thinking_heading || []) {{
+                            try {{
+                                const h = thoughtRoot.querySelector(s);
+                                if (h) {{
+                                    const t = cleanText(h);
+                                    if (t) {{ thoughtHeading = t; break; }}
+                                }}
+                            }} catch (_) {{}}
                         }}
-                    }} catch (_) {{}}
+
+                        // Collect tool connector badges (e.g. Http Only Sandbox Bridge)
+                        for (const s of cfg.thinking_tool_badges || []) {{
+                            try {{
+                                const badges = thoughtRoot.querySelectorAll(s);
+                                for (const b of badges) {{
+                                    const t = cleanText(b);
+                                    if (t) thoughtItems.push('[Tool] ' + t);
+                                }}
+                            }} catch (_) {{}}
+                        }}
+
+                        // Collect timeline steps
+                        for (const s of cfg.thinking_steps || []) {{
+                            try {{
+                                const steps = thoughtRoot.querySelectorAll(s);
+                                for (const st of steps) {{
+                                    const t = cleanText(st);
+                                    if (t) thoughtItems.push(t);
+                                }}
+                                if (steps.length > 0) break;
+                            }} catch (_) {{}}
+                        }}
+
+                        const fullThoughtText = cleanText(thoughtRoot);
+                        for (const marker of cfg.thinking_complete_markers || []) {{
+                            if (fullThoughtText.includes(marker)) {{
+                                thoughtComplete = true;
+                                break;
+                            }}
+                        }}
+                    }} else if (!bodyEl) {{
+                        // Pre-body loading state (e.g., "Thinking…"): emit as thought, NEVER as answer body!
+                        const pendingText = cleanText(newTurn);
+                        if (pendingText && pendingText.length <= 120) {{
+                            thoughtHeading = pendingText;
+                        }}
+                    }}
                 }}
 
-                if (thoughtRoot) {{
-                    for (const s of cfg.thinking_heading || []) {{
+                // 5. Phase 2: Latest model response HTML (strictly scoped to real response body, NEVER raw section wrapper)
+                const extractCleanHtml = (el) => {{
+                    if (!el) return '';
+                    const clone = el.cloneNode(true);
+                    for (const ex of cfg.response_exclude_selectors || []) {{
                         try {{
-                            const h = thoughtRoot.querySelector(s);
-                            if (h) {{
-                                const t = (h.innerText || h.textContent || '').trim();
-                                if (t) {{ thoughtHeading = t; break; }}
-                            }}
+                            clone.querySelectorAll(ex).forEach(n => n.remove());
                         }} catch (_) {{}}
                     }}
+                    return clone.innerHTML || '';
+                }};
 
-                    // Collect tool connector badges (e.g. Http Only Sandbox Bridge)
-                    for (const s of cfg.thinking_tool_badges || []) {{
-                        try {{
-                            const badges = thoughtRoot.querySelectorAll(s);
-                            for (const b of badges) {{
-                                const t = (b.innerText || b.textContent || '').trim();
-                                if (t) thoughtItems.push('[Tool] ' + t);
-                            }}
-                        }} catch (_) {{}}
-                    }}
-
-                    // Collect timeline steps
-                    for (const s of cfg.thinking_steps || []) {{
-                        try {{
-                            const steps = thoughtRoot.querySelectorAll(s);
-                            for (const st of steps) {{
-                                const t = (st.innerText || st.textContent || '').trim();
-                                if (t) thoughtItems.push(t);
-                            }}
-                            if (steps.length > 0) break;
-                        }} catch (_) {{}}
-                    }}
-
-                    const fullThoughtText = (thoughtRoot.innerText || thoughtRoot.textContent || '');
-                    for (const marker of cfg.thinking_complete_markers || []) {{
-                        if (fullThoughtText.includes(marker)) {{
-                            thoughtComplete = true;
-                            break;
-                        }}
-                    }}
-                }}
-
-                // 5. Phase 2: Latest model response HTML (only if count > baseline)
                 let responseHtml = '';
-                for (const s of cfg.response_containers || []) {{
-                    try {{
-                        const els = document.querySelectorAll(s);
-                        if (els.length > baseline) {{
-                            const newest = els[els.length - 1];
-                            responseHtml = newest.innerHTML || '';
-                            break;
-                        }}
-                    }} catch (_) {{}}
+                if (bodyEl) {{
+                    responseHtml = extractCleanHtml(bodyEl);
+                }} else if (!newTurn) {{
+                    for (const s of cfg.response_containers || []) {{
+                        try {{
+                            const els = document.querySelectorAll(s);
+                            if (els.length > baseResponses) {{
+                                responseHtml = extractCleanHtml(els[els.length - 1]);
+                                break;
+                            }}
+                        }} catch (_) {{}}
+                    }}
                 }}
 
                 return {{
@@ -730,7 +849,9 @@ impl GeminiWebManager {
                 }};
             }})()"#,
             cfg = selectors_json,
-            baseline = baseline_responses
+            base_turns = baseline.turn_count,
+            base_responses = baseline.response_count,
+            base_last_id = last_turn_id_json,
         );
 
         let val = conn.evaluate_json(&expr).await?;
@@ -821,6 +942,8 @@ pub fn run_launch_chrome(args: &LaunchChromeArgs) -> Result<(), String> {
         )
     })?;
 
+    let persisted_path = save_persisted_cdp_url(&args.data_dir, &args.cdp_url)?;
+
     let chrome_exe = match &args.chrome_path {
         Some(p) => p.clone(),
         None => detect_chrome_executable().ok_or_else(|| {
@@ -838,7 +961,8 @@ pub fn run_launch_chrome(args: &LaunchChromeArgs) -> Result<(), String> {
 
     println!("Launching Chrome: {}", chrome_exe.display());
     println!("  Profile dir : {}", profile_dir.display());
-    println!("  CDP port    : {}", port);
+    println!("  CDP URL     : {}", args.cdp_url);
+    println!("  Config      : {}", persisted_path.display());
     println!("  Start URL   : {}", args.url);
 
     StdCommand::new(&chrome_exe)
@@ -885,6 +1009,11 @@ pub async fn run_doctor(args: &DoctorArgs) -> Result<(), String> {
     println!("=====================");
     println!("CDP URL  : {}", args.cdp_url);
     println!("Data dir : {}", args.data_dir.display());
+    if let Some(cfg) = load_persisted_config(&args.data_dir) {
+        if let Some(saved) = cfg.cdp_url {
+            println!("Config   : {} (cdp_url={})", args.data_dir.join("config.json").display(), saved);
+        }
+    }
 
     let loaded = SelectorsConfig::load(args.selectors_path.as_deref(), &args.data_dir)?;
     println!("Selectors: {}", loaded.source);
@@ -950,7 +1079,14 @@ pub async fn run_doctor(args: &DoctorArgs) -> Result<(), String> {
                             }}
                         }} catch (_) {{}}
                     }}
-                    return {{ hasPrompt, authUrl, authDom, modelText }};
+                    let responseCount = 0;
+                    for (const s of cfg.turn_containers || []) {{
+                        try {{
+                            const n = document.querySelectorAll(s).length;
+                            if (n > 0) {{ responseCount = n; break; }}
+                        }} catch (_) {{}}
+                    }}
+                    return {{ hasPrompt, authUrl, authDom, modelText, responseCount }};
                 }})()"#,
                 cfg = selectors_json
             );
@@ -965,13 +1101,18 @@ pub async fn run_doctor(args: &DoctorArgs) -> Result<(), String> {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let model_text = res.get("modelText").and_then(|v| v.as_str());
+                let response_count = res
+                    .get("responseCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
 
                 if auth_url.is_some() || auth_dom {
                     println!("      Auth  : SIGN-IN / VERIFICATION REQUIRED (please complete manually in Chrome)");
                 } else if has_prompt {
                     println!(
-                        "      Auth  : READY (prompt input detected; model picker: {})",
-                        model_text.unwrap_or("unknown")
+                        "      Auth  : READY (prompt input detected; model picker: {}; turns: {})",
+                        model_text.unwrap_or("unknown"),
+                        response_count
                     );
                 } else {
                     println!("      Auth  : UNKNOWN (page still loading or DOM selectors need update)");

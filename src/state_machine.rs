@@ -3,6 +3,7 @@ use crate::markdown::html_to_markdown;
 use std::collections::HashSet;
 
 pub const DEFAULT_STABLE_POLLS: usize = 3;
+pub const DEFAULT_EMPTY_GRACE_POLLS: usize = 25;
 
 #[derive(Debug, Clone, Default)]
 pub struct DomSnapshot {
@@ -38,6 +39,7 @@ pub enum StepOutcome {
 pub struct ResponseCaptureMachine {
     delivery_mode: DeliveryMode,
     stable_polls_required: usize,
+    empty_grace_polls: usize,
     seen_thoughts: HashSet<String>,
     emitted_thoughts: Vec<String>,
     emitted_heading: Option<String>,
@@ -58,6 +60,7 @@ impl ResponseCaptureMachine {
         Self {
             delivery_mode,
             stable_polls_required: stable_polls_required.max(1),
+            empty_grace_polls: DEFAULT_EMPTY_GRACE_POLLS,
             seen_thoughts: HashSet::new(),
             emitted_thoughts: Vec::new(),
             emitted_heading: None,
@@ -159,9 +162,12 @@ impl ResponseCaptureMachine {
             return StepOutcome::Continue(events);
         }
 
-        // Not actively generating: track stabilization across consecutive polls
+        // Not actively generating: track stabilization across consecutive polls.
+        // Guard against premature empty completion during brief Phase 1 -> Phase 2 DOM transitions:
+        // require `empty_grace_polls` when no markdown text has arrived yet.
         let current_sig = (snapshot.thought_items.clone(), self.latest_markdown.clone());
-        let has_meaningful_output = !self.latest_markdown.is_empty() || self.seen_activity;
+        let has_markdown = !self.latest_markdown.is_empty();
+        let has_meaningful_output = has_markdown || self.seen_activity;
 
         if has_meaningful_output {
             if self.last_observed_signature.as_ref() == Some(&current_sig) {
@@ -172,7 +178,13 @@ impl ResponseCaptureMachine {
             }
         }
 
-        if has_meaningful_output && self.stable_poll_count >= self.stable_polls_required {
+        let required_polls = if has_markdown {
+            self.stable_polls_required
+        } else {
+            self.empty_grace_polls
+        };
+
+        if has_meaningful_output && self.stable_poll_count >= required_polls {
             match self.delivery_mode {
                 DeliveryMode::Final => {
                     if !self.latest_markdown.is_empty() {

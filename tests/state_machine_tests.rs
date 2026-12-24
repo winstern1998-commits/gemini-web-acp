@@ -189,3 +189,51 @@ fn detects_auth_or_verification_required_immediately() {
         )
     );
 }
+
+#[test]
+fn does_not_prematurely_finish_empty_during_thinking_to_answer_transition() {
+    let mut sm = ResponseCaptureMachine::with_stable_polls(DeliveryMode::Stream, 2);
+
+    // Phase 1: thinking heading appears, generating
+    let s1 = DomSnapshot {
+        is_generating: true,
+        thought_heading: Some("Gemini greeted the user and requested further instructions.".to_string()),
+        thought_complete: true,
+        response_html: String::new(),
+        ..Default::default()
+    };
+    let out1 = sm.step(&s1);
+    assert!(matches!(out1, StepOutcome::Continue(_)));
+
+    // Brief 3-poll gap where is_generating flickers false BEFORE answer DOM renders
+    let gap = DomSnapshot {
+        is_generating: false,
+        thought_heading: Some("Gemini greeted the user and requested further instructions.".to_string()),
+        thought_complete: true,
+        response_html: String::new(),
+        ..Default::default()
+    };
+    for _ in 0..5 {
+        assert!(
+            matches!(sm.step(&gap), StepOutcome::Continue(_)),
+            "must NOT prematurely complete with empty response during short transition gap"
+        );
+    }
+
+    // Phase 2: answer arrives and settles
+    let answer = DomSnapshot {
+        is_generating: false,
+        thought_heading: Some("Gemini greeted the user and requested further instructions.".to_string()),
+        thought_complete: true,
+        response_html: "<p>测试通过</p>".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        sm.step(&answer),
+        StepOutcome::Continue(vec![CaptureEvent::MessageChunk("测试通过".to_string())])
+    );
+    match sm.step(&answer) {
+        StepOutcome::Done { full_markdown, .. } => assert_eq!(full_markdown, "测试通过"),
+        other => panic!("expected Done with 测试通过, got {:?}", other),
+    }
+}

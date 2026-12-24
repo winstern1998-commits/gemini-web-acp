@@ -1,42 +1,48 @@
 {
   "prompt_input": [
+    "div[data-test-id='prompt-input'][contenteditable='true']",
+    "[data-lexical-editor='true'][contenteditable='true']",
+    "[role='textbox'][contenteditable='true']",
     "rich-textarea .ql-editor[contenteditable='true']",
     "div.ql-editor[contenteditable='true']",
     "rich-textarea [contenteditable='true']",
-    "[role='textbox'][contenteditable='true']",
     "textarea[aria-label]"
   ],
   "send_button": [
-    "button.send-button",
     "button[data-test-id='send-button']",
-    "button[aria-label*='Send']",
-    "button[aria-label*='Submit']",
+    "button[data-testid='send-button']",
+    "button[aria-label='Send message']",
+    "button[aria-label*='Send' i]",
+    "button[aria-label*='Submit' i]",
     "button[aria-label*='发送']",
+    "button.send-button",
     ".send-button-container button"
   ],
   "stop_button": [
-    "button.stop-button",
     "button[data-test-id='stop-button']",
-    "button[aria-label*='Stop']",
+    "button[data-testid='stop-button']",
+    "button[aria-label*='Stop' i]",
     "button[aria-label*='停止']",
+    "button.stop-button",
     "button:has(.stop-icon)",
     "button:has(mat-icon[fonticon='stop'])",
     "button:has(mat-icon[data-mat-icon-name='stop'])"
   ],
   "model_picker_button": [
-    "bard-mode-switcher button",
     "button[data-test-id='bard-mode-menu-button']",
+    "button[aria-haspopup='menu'][aria-label*='model' i]",
+    "button[aria-haspopup='menu'][aria-label*='mode' i]",
+    "bard-mode-switcher button",
     "[data-test-id='model-selector'] button",
     ".input-area-switch button",
-    "button.logo-pill-btn",
-    "button[aria-haspopup='menu'][aria-label*='model' i]",
-    "button[aria-haspopup='menu'][aria-label*='mode' i]"
+    "button.logo-pill-btn"
   ],
   "model_menu_items": [
-    "button[role='menuitem']",
-    "button[role='menuitemradio']",
-    ".mat-mdc-menu-item",
+    "[role='menuitemradio'][data-test-id^='bard-mode-option']",
+    "[role='menuitemradio']",
+    "[role='menuitem']",
     "[data-test-id*='mode-option']",
+    ".mat-mdc-menu-item",
     "mat-option"
   ],
   "model_aliases": {
@@ -57,11 +63,15 @@
     ]
   },
   "turn_containers": [
+    "section[data-test-id='model-response']",
+    "section[data-testid='model-response']",
     ".conversation-container",
     "conversation-container",
     "model-response"
   ],
   "thinking_container": [
+    "[data-testid='spark-thinking-steps']",
+    "[data-test-id='spark-thinking-steps']",
     "model-thoughts",
     ".thoughts-container",
     "[data-test-id='thoughts-container']",
@@ -70,25 +80,28 @@
     "thoughts-container"
   ],
   "thinking_heading": [
+    "[data-testid='spark-thinking-steps-header']",
+    "[data-test-id='spark-thinking-steps-header']",
     ".thoughts-header-button",
     "[data-test-id='thoughts-header']",
     ".thought-summary-heading",
-    "summary",
-    "h3",
-    "h4"
+    "summary"
   ],
   "thinking_steps": [
+    "[data-testid='spark-thinking-steps'] [id$='-content'] p",
+    "[data-testid='spark-thinking-steps'] [id$='-content'] li",
+    "[data-testid='spark-thinking-steps'] [role='listitem']",
     "[data-test-id='thought-step']",
     ".thought-step",
     ".timeline-step",
     ".thoughts-content p",
-    ".thoughts-content li",
-    ".markdown p",
-    ".markdown li"
+    ".thoughts-content li"
   ],
   "thinking_tool_badges": [
     "[data-test-id*='tool-badge']",
+    "[data-testid*='tool-badge']",
     "[data-test-id*='extension-chip']",
+    "[data-testid*='extension-chip']",
     ".tool-badge",
     ".tool-connector-badge",
     ".extension-chip",
@@ -102,6 +115,8 @@
     "完成"
   ],
   "response_containers": [
+    "section[data-test-id='model-response'] [data-model-response-turn-id]",
+    "section[data-testid='model-response'] [data-model-response-turn-id]",
     "model-response message-content .markdown",
     "model-response .markdown-main-panel",
     "message-content .markdown",
@@ -109,7 +124,22 @@
     ".response-content .markdown",
     "structured-content-container .markdown"
   ],
+  "response_exclude_selectors": [
+    "[data-hide-from-message-actions]",
+    "[data-testid='elicitation']",
+    "[data-stream-block*='FollowUp']",
+    "[data-testid='chat-response-action-bar']",
+    "[data-testid='spark-thinking-steps']",
+    "[data-test-id='spark-thinking-steps']",
+    "[aria-hidden='true']",
+    "model-thoughts",
+    "button"
+  ],
   "streaming_indicators": [
+    "section[data-test-id='model-response']:not([data-turn-status='settled'])",
+    "[data-turn-status='streaming']",
+    "[data-turn-status='pending']",
+    "[data-turn-status='generating']",
     ".response-streaming",
     "[data-is-streaming='true']",
     ".avatar_spinner_animation",

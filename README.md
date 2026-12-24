@@ -70,7 +70,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\launch-chrome.ps1
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `--cdp-url <URL>` | `GEMINI_WEB_ACP_CDP_URL` | `http://127.0.0.1:9222` | Chrome CDP 监听地址 |
+| `--cdp-url <URL>` | `GEMINI_WEB_ACP_CDP_URL` | 优先级：`--cdp-url` > 环境变量 > `%LOCALAPPDATA%\gemini-web-acp\config.json` > `http://127.0.0.1:9222` | Chrome CDP 监听地址（`launch-chrome` 会自动写入 `config.json`） |
 | `--delivery-mode <stream\|final>` | `GEMINI_WEB_ACP_DELIVERY_MODE` | `stream` | `stream` 实时增量流式输出；`final` 等待生成稳定后一次性输出 |
 | `--default-model <helium\|neon\|carbon>` | `GEMINI_WEB_ACP_DEFAULT_MODEL` | `neon` | 新建会话默认模型 |
 | `--selectors <PATH>` | — | 优先读取 `%LOCALAPPDATA%\gemini-web-acp\selectors.json` | 自定义 DOM 选择器配置 |

@@ -207,6 +207,57 @@ impl CdpConnection {
         Ok(())
     }
 
+    pub async fn select_all_and_delete(&mut self) -> Result<(), String> {
+        // Ctrl+A (modifiers: 2 = Ctrl) then Backspace
+        self.call(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "rawKeyDown",
+                "modifiers": 2,
+                "key": "a",
+                "code": "KeyA",
+                "windowsVirtualKeyCode": 65,
+                "nativeVirtualKeyCode": 65
+            }),
+        )
+        .await?;
+        self.call(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyUp",
+                "modifiers": 2,
+                "key": "a",
+                "code": "KeyA",
+                "windowsVirtualKeyCode": 65,
+                "nativeVirtualKeyCode": 65
+            }),
+        )
+        .await?;
+        self.call(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "rawKeyDown",
+                "key": "Backspace",
+                "code": "Backspace",
+                "windowsVirtualKeyCode": 8,
+                "nativeVirtualKeyCode": 8
+            }),
+        )
+        .await?;
+        self.call(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyUp",
+                "key": "Backspace",
+                "code": "Backspace",
+                "windowsVirtualKeyCode": 8,
+                "nativeVirtualKeyCode": 8
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn press_enter(&mut self) -> Result<(), String> {
         self.call(
             "Input.dispatchKeyEvent",

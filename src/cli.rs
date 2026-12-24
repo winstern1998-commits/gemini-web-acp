@@ -1,4 +1,6 @@
-use crate::config::{default_data_dir, AppConfig, DeliveryMode, ModelChoice, DEFAULT_CDP_URL};
+use crate::config::{
+    default_data_dir, resolve_cdp_url, AppConfig, DeliveryMode, ModelChoice,
+};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,8 +61,7 @@ where
 
     let env_cdp = std::env::var("GEMINI_WEB_ACP_CDP_URL")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_CDP_URL.to_string());
+        .filter(|s| !s.trim().is_empty());
 
     let env_delivery = match std::env::var("GEMINI_WEB_ACP_DELIVERY_MODE") {
         Ok(v) if !v.trim().is_empty() => DeliveryMode::parse(&v)?,
@@ -72,7 +73,7 @@ where
         _ => ModelChoice::Neon,
     };
 
-    let mut cdp_url = env_cdp;
+    let mut cli_cdp_url: Option<String> = None;
     let mut delivery_mode = env_delivery;
     let mut default_model = env_model;
     let mut selectors_path: Option<PathBuf> = None;
@@ -101,7 +102,7 @@ where
                 approval_mode = Some(val);
             }
             "--cdp-url" => {
-                cdp_url = next_val(tokens, &mut i, "--cdp-url")?;
+                cli_cdp_url = Some(next_val(tokens, &mut i, "--cdp-url")?);
             }
             "--delivery-mode" => {
                 let val = next_val(tokens, &mut i, "--delivery-mode")?;
@@ -136,7 +137,7 @@ where
                 if let Some((flag, val)) = other.split_once('=') {
                     match flag {
                         "--approval-mode" => approval_mode = Some(val.to_string()),
-                        "--cdp-url" => cdp_url = val.to_string(),
+                        "--cdp-url" => cli_cdp_url = Some(val.to_string()),
                         "--delivery-mode" => delivery_mode = DeliveryMode::parse(val)?,
                         "--default-model" => default_model = ModelChoice::parse(val)?,
                         "--selectors" => selectors_path = Some(PathBuf::from(val)),
@@ -173,6 +174,8 @@ where
         }
         i += 1;
     }
+
+    let cdp_url = resolve_cdp_url(cli_cdp_url.as_deref(), env_cdp.as_deref(), &data_dir);
 
     match subcommand.as_deref() {
         Some("launch-chrome") => Ok(Command::LaunchChrome(LaunchChromeArgs {

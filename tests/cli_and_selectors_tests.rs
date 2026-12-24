@@ -1,6 +1,8 @@
 use gemini_web_acp::acp::extract_prompt_text;
 use gemini_web_acp::cli::{parse_args, Command};
-use gemini_web_acp::config::{DeliveryMode, ModelChoice};
+use gemini_web_acp::config::{
+    resolve_cdp_url, save_persisted_cdp_url, DeliveryMode, ModelChoice, DEFAULT_CDP_URL,
+};
 use gemini_web_acp::gemini_web::is_conversation_url;
 use gemini_web_acp::selectors::SelectorsConfig;
 use serde_json::json;
@@ -111,4 +113,35 @@ fn detects_gemini_conversation_urls() {
     assert!(is_conversation_url(
         "https://gemini.google.com/u/1/app/9876543210abcdef?hl=en"
     ));
+}
+
+#[test]
+fn cdp_url_resolution_follows_priority_cli_env_config_default() {
+    let tmp = TempDir::new().unwrap();
+
+    // 4. Default when nothing set
+    assert_eq!(resolve_cdp_url(None, None, tmp.path()), DEFAULT_CDP_URL);
+
+    // 3. Persisted config.json beats default
+    save_persisted_cdp_url(tmp.path(), "http://127.0.0.1:9223").unwrap();
+    assert_eq!(
+        resolve_cdp_url(None, None, tmp.path()),
+        "http://127.0.0.1:9223"
+    );
+
+    // 2. Env var beats config.json
+    assert_eq!(
+        resolve_cdp_url(None, Some("http://127.0.0.1:9224"), tmp.path()),
+        "http://127.0.0.1:9224"
+    );
+
+    // 1. CLI flag beats env var and config.json
+    assert_eq!(
+        resolve_cdp_url(
+            Some("http://127.0.0.1:9225"),
+            Some("http://127.0.0.1:9224"),
+            tmp.path()
+        ),
+        "http://127.0.0.1:9225"
+    );
 }

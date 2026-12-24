@@ -335,3 +335,76 @@ fn acp_v1_final_delivery_mode_emits_single_message_chunk() {
 
     client.shutdown();
 }
+
+#[test]
+fn cdp_unreachable_returns_non_401_transport_error_code() {
+    let tmp = TempDir::new().unwrap();
+    // Pick a closed local port by binding & dropping a TcpListener
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--acp")
+        .arg("--approval-mode")
+        .arg("default")
+        .arg("--cdp-url")
+        .arg(format!("http://127.0.0.1:{}", closed_port))
+        .arg("--data-dir")
+        .arg(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().expect("spawn live-mode binary");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let send = |stdin: &mut ChildStdin, val: &Value| {
+        writeln!(stdin, "{}", serde_json::to_string(val).unwrap()).unwrap();
+        stdin.flush().unwrap();
+    };
+    let read_id = |stdout: &mut BufReader<ChildStdout>, id: u64| -> Value {
+        loop {
+            let mut line = String::new();
+            let n = stdout.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF");
+            let v: Value = serde_json::from_str(line.trim()).unwrap();
+            if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
+                return v;
+            }
+        }
+    };
+
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new", "params": { "cwd": "." } }),
+    );
+    let new_resp = read_id(&mut stdout, 1);
+    let sid = new_resp["result"]["sessionId"].as_str().unwrap().to_string();
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "hello" }]
+            }
+        }),
+    );
+    let err_resp = read_id(&mut stdout, 2);
+    let code = err_resp["error"]["code"].as_i64().expect("error code");
+    assert_eq!(
+        code, -32002,
+        "CDP unreachable must return -32002 (NOT 401 auth error): {:?}",
+        err_resp
+    );
+    assert_eq!(err_resp["error"]["data"]["kind"], "cdp_unreachable");
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}

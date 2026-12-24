@@ -520,10 +520,18 @@ impl AcpServer {
                     req_id,
                     401,
                     message,
-                    Some(json!({ "url": url, "reason": reason })),
+                    Some(json!({ "kind": "auth_required", "url": url, "reason": reason })),
                 );
             }
-            Err(GeminiError::Transport(msg)) | Err(GeminiError::Internal(msg)) => {
+            Err(GeminiError::Transport(msg)) => {
+                self.send_error(
+                    req_id,
+                    -32002,
+                    msg,
+                    Some(json!({ "kind": "cdp_unreachable", "cdpUrl": self.config.cdp_url })),
+                );
+            }
+            Err(GeminiError::Internal(msg)) => {
                 self.send_error(req_id, -32000, msg, None);
             }
         }

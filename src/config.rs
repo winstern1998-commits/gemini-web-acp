@@ -1,11 +1,70 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const COMPAT_VERSION: &str = "0.68.0";
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_CDP_URL: &str = "http://127.0.0.1:9222";
 pub const GEMINI_APP_URL: &str = "https://gemini.google.com/app";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdp_url: Option<String>,
+}
+
+pub fn load_persisted_config(data_dir: &Path) -> Option<PersistedConfig> {
+    let path = data_dir.join("config.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_persisted_cdp_url(data_dir: &Path, cdp_url: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| {
+        format!(
+            "Failed to create data directory '{}': {}",
+            data_dir.display(),
+            e
+        )
+    })?;
+    let path = data_dir.join("config.json");
+    let mut cfg = load_persisted_config(data_dir).unwrap_or_default();
+    cfg.cdp_url = Some(cdp_url.trim().to_string());
+    let json = serde_json::to_string_pretty(&cfg)
+        .map_err(|e| format!("Failed to serialize config.json: {}", e))?;
+    std::fs::write(&path, json).map_err(|e| {
+        format!(
+            "Failed to write config file '{}': {}",
+            path.display(),
+            e
+        )
+    })?;
+    Ok(path)
+}
+
+/// Resolve CDP URL with priority:
+/// 1. explicit `--cdp-url` CLI flag
+/// 2. `GEMINI_WEB_ACP_CDP_URL` environment variable
+/// 3. `<data_dir>/config.json` (`cdp_url`)
+/// 4. default `http://127.0.0.1:9222`
+pub fn resolve_cdp_url(
+    cli_cdp_url: Option<&str>,
+    env_cdp_url: Option<&str>,
+    data_dir: &Path,
+) -> String {
+    if let Some(u) = cli_cdp_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return u.to_string();
+    }
+    if let Some(u) = env_cdp_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return u.to_string();
+    }
+    if let Some(cfg) = load_persisted_config(data_dir) {
+        if let Some(u) = cfg.cdp_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return u.to_string();
+        }
+    }
+    DEFAULT_CDP_URL.to_string()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
