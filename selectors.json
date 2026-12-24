@@ -106,6 +106,8 @@
     "summary"
   ],
   "thinking_steps": [
+    "[data-testid='spark-thinking-step']",
+    "[data-test-id='spark-thinking-step']",
     "[data-testid='spark-thinking-steps'] [id$='-content'] p",
     "[data-testid='spark-thinking-steps'] [id$='-content'] li",
     "[data-testid='spark-thinking-steps'] [role='listitem']",

@@ -796,3 +796,157 @@ fn selectors_config_loads_confirmation_defaults_and_legacy_overrides() {
     assert!(!legacy.confirmation_confirm_labels.is_empty());
     assert!(!legacy.confirmation_cancel_labels.is_empty());
 }
+
+
+#[test]
+fn post_confirm_in_place_card_replacement_with_simultaneous_block_growth() {
+    let mut machine = ResponseCaptureMachine::with_stable_polls(DeliveryMode::Stream, 1);
+
+    let card = ConfirmationCard {
+        fingerprint: "fp-replace-grow".to_string(),
+        title: "Write file".to_string(),
+        summary: "Write notes.md".to_string(),
+        confirm_label: "Confirm".to_string(),
+        cancel_label: "Cancel".to_string(),
+        confirm_test_id: Some("confirm-btn".to_string()),
+        cancel_test_id: Some("cancel-btn".to_string()),
+    };
+
+    // Poll 1: intro + confirmation card placeholder appear and trigger ConfirmationRequired
+    let snap1 = DomSnapshot {
+        url: "https://gemini.google.com/app/test".to_string(),
+        turn_id: Some("turn-1".to_string()),
+        response_blocks_html: vec![
+            "<p>Preparing action.</p>".to_string(),
+            "<p>Write file: notes.md</p>".to_string(),
+        ],
+        is_generating: false,
+        active_confirmation_card: Some(card.clone()),
+        ..Default::default()
+    };
+    let out1 = machine.step(&snap1);
+    match out1 {
+        StepOutcome::ConfirmationRequired { .. } => {}
+        other => panic!("expected ConfirmationRequired, got {:?}", other),
+    }
+
+    // User clicks Confirm
+    machine.begin_post_confirmation_wait();
+
+    // Poll 2: in the SAME poll, Gemini Web replaces block[1] in-place AND appends block[2]
+    let snap2 = DomSnapshot {
+        url: "https://gemini.google.com/app/test".to_string(),
+        turn_id: Some("turn-1".to_string()),
+        response_blocks_html: vec![
+            "<p>Preparing action.</p>".to_string(),
+            "<p>File written successfully.</p>".to_string(),
+            "<p>All done!</p>".to_string(),
+        ],
+        is_generating: false,
+        active_confirmation_card: None,
+        ..Default::default()
+    };
+    let mut emitted_chunks: Vec<String> = Vec::new();
+    let out2 = machine.step(&snap2);
+    match out2 {
+        StepOutcome::Continue(evs) => {
+            for ev in evs {
+                if let CaptureEvent::MessageChunk(c) = ev {
+                    emitted_chunks.push(c);
+                }
+            }
+        }
+        StepOutcome::Done { events, .. } => {
+            for ev in events {
+                if let CaptureEvent::MessageChunk(c) = ev {
+                    emitted_chunks.push(c);
+                }
+            }
+        }
+        other => panic!("unexpected outcome on snap2: {:?}", other),
+    }
+
+    // Poll 3: stable settle -> Done
+    let out3 = machine.step(&snap2);
+    let final_md = match out3 {
+        StepOutcome::Done {
+            events,
+            full_markdown,
+            ..
+        } => {
+            for ev in events {
+                if let CaptureEvent::MessageChunk(c) = ev {
+                    emitted_chunks.push(c);
+                }
+            }
+            full_markdown
+        }
+        other => panic!("expected Done on snap3, got {:?}", other),
+    };
+
+    let joined_emitted = emitted_chunks.concat();
+    assert!(
+        joined_emitted.contains("File written successfully."),
+        "in-place replaced block[1] must be emitted even when block count grew simultaneously; got: {:?}",
+        joined_emitted
+    );
+    assert!(
+        joined_emitted.contains("All done!"),
+        "newly appended block[2] must also be emitted; got: {:?}",
+        joined_emitted
+    );
+    assert!(final_md.contains("File written successfully."));
+    assert!(final_md.contains("All done!"));
+}
+
+#[test]
+fn prepend_extra_markdown_notes_preserves_forward_order_and_dedups() {
+    use gemini_web_acp::gemini_web::prepend_extra_markdown_notes;
+
+    let notes = vec![
+        "**Card 1**
+First confirmation".to_string(),
+        "**Card 2**
+Second confirmation".to_string(),
+    ];
+
+    let combined = prepend_extra_markdown_notes(&notes, "Final response".to_string());
+    assert_eq!(
+        combined,
+        "**Card 1**
+First confirmation
+
+**Card 2**
+Second confirmation
+
+Final response"
+    );
+
+    let empty_body = prepend_extra_markdown_notes(&notes, String::new());
+    assert_eq!(
+        empty_body,
+        "**Card 1**
+First confirmation
+
+**Card 2**
+Second confirmation"
+    );
+
+    let partial_dup = prepend_extra_markdown_notes(
+        &notes,
+        "**Card 1**
+First confirmation
+
+Final response".to_string(),
+    );
+    assert_eq!(
+        partial_dup,
+        "**Card 2**
+Second confirmation
+
+**Card 1**
+First confirmation
+
+Final response"
+    );
+}

@@ -18,6 +18,8 @@ use uuid::Uuid;
 pub const PERM_OPTION_CONFIRM: &str = "confirm";
 pub const PERM_OPTION_CANCEL: &str = "cancel";
 pub const PERM_OPTION_SHOW_CHROME: &str = "show_chrome";
+/// Safety timeout (10 minutes) when awaiting a client response to `session/request_permission`.
+pub const DEFAULT_PERMISSION_TIMEOUT_SECS: u64 = 600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageAttachment {
@@ -421,7 +423,7 @@ pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
     let mut lines = BufReader::new(stdin).lines();
 
     while let Ok(Some(line)) = lines.next_line().await {
-        let trimmed = line.trim();
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -1368,6 +1370,24 @@ impl AcpServer {
         card: &ConfirmationCard,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> PermissionDecision {
+        self.send_request_permission_with_timeout(
+            session_id,
+            tool_call_id,
+            card,
+            cancel_rx,
+            Duration::from_secs(DEFAULT_PERMISSION_TIMEOUT_SECS),
+        )
+        .await
+    }
+
+    pub async fn send_request_permission_with_timeout(
+        &self,
+        session_id: &str,
+        tool_call_id: &str,
+        card: &ConfirmationCard,
+        cancel_rx: &mut watch::Receiver<bool>,
+        timeout: Duration,
+    ) -> PermissionDecision {
         if *cancel_rx.borrow() {
             return PermissionDecision::Cancelled;
         }
@@ -1400,6 +1420,17 @@ impl AcpServer {
             return PermissionDecision::Cancelled;
         }
 
+        let wait_cancelled = async {
+            loop {
+                if *cancel_rx.borrow() {
+                    break;
+                }
+                if cancel_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+
         let decision = tokio::select! {
             resp = rx => {
                 match resp {
@@ -1414,12 +1445,23 @@ impl AcpServer {
                     Err(_) => PermissionDecision::Cancelled,
                 }
             }
-            changed = cancel_rx.changed() => {
+            _ = wait_cancelled => {
                 let mut pending = self.pending_responses.lock().await;
                 pending.remove(&req_id);
                 drop(pending);
                 self.send_cancel_request(&req_id);
-                let _ = changed;
+                PermissionDecision::Cancelled
+            }
+            _ = tokio::time::sleep(timeout) => {
+                eprintln!(
+                    "[gemini-web-acp] session/request_permission timed out after {}s for card '{}'",
+                    timeout.as_secs(),
+                    card.title
+                );
+                let mut pending = self.pending_responses.lock().await;
+                pending.remove(&req_id);
+                drop(pending);
+                self.send_cancel_request(&req_id);
                 PermissionDecision::Cancelled
             }
         };
@@ -1991,5 +2033,133 @@ fn mime_to_fence_lang(mime: &str, uri: &str) -> &'static str {
         "markdown"
     } else {
         ""
+    }
+}
+
+
+#[cfg(test)]
+mod v081_permission_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn test_server(tmp: &TempDir) -> (AcpServer, mpsc::UnboundedReceiver<String>) {
+        let config = AppConfig {
+            cdp_url: "http://127.0.0.1:9223".to_string(),
+            delivery_mode: DeliveryMode::Stream,
+            default_model: ModelChoice::Neon,
+            default_session_mode: SessionMode::Task,
+            selectors_path: None,
+            workspace_contexts_path: None,
+            workspace_context_enabled: false,
+            env_bridge_node: None,
+            env_per_turn_prefix: None,
+            data_dir: tmp.path().to_path_buf(),
+            mock: true,
+            auto_launch: false,
+            turn_timeout_secs: 60,
+            max_open_tabs: 6,
+        };
+        let store = SessionStore::new(&config.data_dir).expect("temp session store");
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let srv = AcpServer {
+            config,
+            workspace_contexts: None,
+            orca_host_env: OrcaHostEnv::default(),
+            store: Arc::new(Mutex::new(store)),
+            web: None,
+            active_cancels: Arc::new(Mutex::new(ActiveCancelRegistry::default())),
+            pending_responses: Arc::new(Mutex::new(PendingResponseRegistry::default())),
+            next_outbound_id: AtomicU64::new(1),
+            out_tx,
+        };
+        (srv, out_rx)
+    }
+
+    fn sample_card() -> ConfirmationCard {
+        ConfirmationCard {
+            fingerprint: "fp-timeout-test".to_string(),
+            title: "Run command".to_string(),
+            summary: "echo hello".to_string(),
+            confirm_label: "Confirm".to_string(),
+            cancel_label: "Cancel".to_string(),
+            confirm_test_id: Some("confirm-btn".to_string()),
+            cancel_test_id: Some("cancel-btn".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_request_permission_times_out_and_cancels() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (srv, mut out_rx) = test_server(&tmp);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+
+        let decision = srv
+            .send_request_permission_with_timeout(
+                "sess-1",
+                "tc-1",
+                &sample_card(),
+                &mut cancel_rx,
+                Duration::from_millis(40),
+            )
+            .await;
+
+        assert_eq!(decision, PermissionDecision::Cancelled);
+
+        let req_line = out_rx.recv().await.expect("permission request sent");
+        let req_json: Value = serde_json::from_str(&req_line).expect("valid json");
+        assert_eq!(req_json["method"], "session/request_permission");
+        let req_id = req_json["id"].clone();
+
+        let cancel_line = out_rx.recv().await.expect("cancel request sent on timeout");
+        let cancel_json: Value = serde_json::from_str(&cancel_line).expect("valid json");
+        assert_eq!(cancel_json["method"], "$/cancel_request");
+        assert_eq!(cancel_json["params"]["requestId"], req_id);
+    }
+
+    #[tokio::test]
+    async fn send_request_permission_ignores_false_cancel_change_and_accepts_confirm() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (srv, mut out_rx) = test_server(&tmp);
+        let srv = Arc::new(srv);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+
+        let srv_clone = Arc::clone(&srv);
+        let handle = tokio::spawn(async move {
+            srv_clone
+                .send_request_permission_with_timeout(
+                    "sess-2",
+                    "tc-2",
+                    &sample_card(),
+                    &mut cancel_rx,
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+
+        let req_line = out_rx.recv().await.expect("permission request sent");
+        let req_json: Value = serde_json::from_str(&req_line).expect("valid json");
+        let req_id = req_json["id"].clone();
+
+        // Send a spurious `false` update on cancel_rx — must NOT cancel!
+        cancel_tx.send(false).expect("send false");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Now deliver a real Confirm response from the client
+        {
+            let mut pending = srv.pending_responses.lock().await;
+            let resolved = pending.resolve(
+                &req_id,
+                Ok(json!({
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": PERM_OPTION_CONFIRM
+                    }
+                })),
+            );
+            assert!(resolved, "pending permission request should still be active");
+        }
+
+        let decision = handle.await.expect("task join");
+        assert_eq!(decision, PermissionDecision::Confirm);
     }
 }

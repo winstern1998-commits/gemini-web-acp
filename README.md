@@ -19,7 +19,8 @@ gemini-web-acp.exe (Rust)
 
 ### 核心特性
 
-- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.8.0)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.8.1)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **Task 模式实时思考与工具步骤流式输出（v0.8.1）**：针对 Gemini Web Task 模式（`[data-testid="spark-thinking-step"]` / `data-step-type`），在回复生成完成前实时增量流式推送中间推理与工具调用 `agent_thought_chunk`，并同步完善 v0.8.0 审批桥接细节（确认按钮标签优先匹配、确认后同行块替换与新增同时发生时的基线对齐、审批等待 10 分钟安全超时与防误取消、以及多张确认卡片附加说明的正序拼接）。
 - **交互式确认卡片 ↔ Orca 原生审批桥接（v0.8）**：当 Gemini Web（尤其是 `Task` 模式）弹出操作确认卡片（`[ Cancel ] [ Confirm ]`，如写入文件、发送消息、运行工具等）时，自动拦截并通过标准 ACP 反向 RPC `session/request_permission` 推送到 Orca 原生审批卡片，支持 **Confirm（自动点击网页确认并继续流式输出）**、**Cancel（自动点击取消）** 或 **Show Chrome（立即唤出专属 Chrome 窗口供人工审阅）**，带卡片指纹防重复、超时安全保护与 `session/cancel` 实时中断。
 - **默认开启 Gemini Web `Task` 模式（v0.7）**：新建会话默认在 `https://gemini.google.com/app` 自动切换到 **`Task`** 模式（支持在 `Chat | Task` 切换器无焦点点击校验），同时可通过 `--session-mode <task|chat>`、`GEMINI_WEB_ACP_SESSION_MODE`、`config.json`（`default_session_mode`）或 ACP `configOptions`（`session_mode`）随时切换回 `Chat` 模式；历史 `/app/<id>` 会话无缝续聊且保持向后兼容。
 - **Gemini Web 用量监控与 Orca 状态栏插件（v0.6）**：内置 `gemini-web-acp usage [--json] [--cached]` 子命令，通过后台临时标签抓取 `https://gemini.google.com/usage`（支持 5 小时当前用量、每周限额、重置时间与 `Extra usage`，自动原子缓存到 `%LOCALAPPDATA%\gemini-web-acp\usage.json` 且永不自动拉起 Chrome 或残留临时标签）；附带官方 Orca Manifest v2 插件 [orca-plugin/](orca-plugin/)，在 Orca 左下角状态栏与内置用量并排显示实时百分比，悬停查看详情、点击展开侧栏面板并触发刷新。

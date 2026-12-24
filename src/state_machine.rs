@@ -642,7 +642,8 @@ pub struct ResponseCaptureMachine {
     empty_grace_polls: usize,
     max_confirmation_prompts: usize,
     post_confirm_grace_polls: usize,
-    seen_thoughts: HashSet<String>,
+    seen_headings: HashSet<String>,
+    emitted_timeline_keys: Vec<String>,
     emitted_thoughts: Vec<String>,
     emitted_heading: Option<String>,
     emitted_complete: bool,
@@ -687,7 +688,8 @@ impl ResponseCaptureMachine {
             empty_grace_polls: DEFAULT_EMPTY_GRACE_POLLS,
             max_confirmation_prompts: DEFAULT_MAX_CONFIRMATION_PROMPTS,
             post_confirm_grace_polls: DEFAULT_POST_CONFIRM_GRACE_POLLS,
-            seen_thoughts: HashSet::new(),
+            seen_headings: HashSet::new(),
+            emitted_timeline_keys: Vec::new(),
             emitted_thoughts: Vec::new(),
             emitted_heading: None,
             emitted_complete: false,
@@ -788,7 +790,7 @@ impl ResponseCaptureMachine {
             if !trimmed.is_empty() && self.emitted_heading.as_deref() != Some(trimmed) {
                 self.emitted_heading = Some(trimmed.to_string());
                 let key = normalize_thought_key(trimmed);
-                if self.seen_thoughts.insert(key) {
+                if self.seen_headings.insert(key) {
                     let line = format!("{}\n", trimmed);
                     self.emitted_thoughts.push(trimmed.to_string());
                     events.push(CaptureEvent::ThoughtChunk(line));
@@ -797,28 +799,42 @@ impl ResponseCaptureMachine {
             }
         }
 
-        for item in &snapshot.thought_items {
-            let trimmed = item.trim();
-            if trimmed.is_empty() {
+        let incoming_items: Vec<(&str, String)> = snapshot
+            .thought_items
+            .iter()
+            .filter_map(|item| {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some((trimmed, normalize_thought_key(trimmed)))
+                }
+            })
+            .collect();
+
+        for (trimmed, key) in diff_new_timeline_items(&self.emitted_timeline_keys, &incoming_items)
+        {
+            if key == "complete" {
+                if !self.emitted_complete {
+                    self.emitted_complete = true;
+                    self.emitted_timeline_keys.push(key.clone());
+                    self.emitted_thoughts.push("Complete".to_string());
+                    events.push(CaptureEvent::ThoughtChunk("Complete\n".to_string()));
+                    self.seen_activity = true;
+                }
                 continue;
             }
-            let key = normalize_thought_key(trimmed);
-            if self.seen_thoughts.insert(key) {
-                let line = format!("{}\n", trimmed);
-                self.emitted_thoughts.push(trimmed.to_string());
-                events.push(CaptureEvent::ThoughtChunk(line));
-                self.seen_activity = true;
-            }
+            self.emitted_timeline_keys.push(key.clone());
+            self.emitted_thoughts.push((*trimmed).to_string());
+            events.push(CaptureEvent::ThoughtChunk(format!("{}\n", trimmed)));
+            self.seen_activity = true;
         }
 
         if snapshot.thought_complete && !self.emitted_complete {
             self.emitted_complete = true;
-            let key = normalize_thought_key("Complete");
-            if self.seen_thoughts.insert(key) {
-                self.emitted_thoughts.push("Complete".to_string());
-                events.push(CaptureEvent::ThoughtChunk("Complete\n".to_string()));
-                self.seen_activity = true;
-            }
+            self.emitted_thoughts.push("Complete".to_string());
+            events.push(CaptureEvent::ThoughtChunk("Complete\n".to_string()));
+            self.seen_activity = true;
         }
 
         // Phase 2: Answer generation
@@ -834,11 +850,8 @@ impl ResponseCaptureMachine {
             if !blocks_md.is_empty() {
                 self.seen_activity = true;
 
-                // Handle post-confirmation in-place card block replacement (same turn, no new block count)
-                if self.post_confirm_active
-                    && !self.emitted_blocks_snapshot.is_empty()
-                    && blocks_md.len() <= self.emitted_block_count
-                {
+                // Handle post-confirmation in-place card block replacement (even if block count also grew)
+                if self.post_confirm_active && !self.emitted_blocks_snapshot.is_empty() {
                     let common = self
                         .emitted_blocks_snapshot
                         .iter()
@@ -1031,6 +1044,8 @@ impl ResponseCaptureMachine {
         self.latest_blocks_md.clear();
         self.emitted_markdown.clear();
         self.latest_markdown.clear();
+        self.seen_headings.clear();
+        self.emitted_timeline_keys.clear();
         self.emitted_heading = None;
         self.emitted_complete = false;
         self.stable_poll_count = 0;
@@ -1101,6 +1116,65 @@ impl ResponseCaptureMachine {
             self.emitted_block_count += 1;
         }
     }
+}
+
+/// Computes the newly arrived tail of an ordered thinking timeline.
+/// Supports:
+/// - Standard append-only growth (`[A, B]` -> `[A, B, C, B]`, allowing repeated tool calls)
+/// - Capped rolling ticker windows (`[A, B, C]` -> `[B, C, D]`)
+/// - In-place update of a growing step without re-emitting its unchanged prefix
+/// - Flicker/collapse deduplication (no spam when an already-emitted slice repeats or empties)
+fn diff_new_timeline_items<'a>(
+    emitted_keys: &[String],
+    incoming: &'a [(&'a str, String)],
+) -> &'a [(&'a str, String)] {
+    if incoming.is_empty() {
+        return &[];
+    }
+    if emitted_keys.is_empty() {
+        return incoming;
+    }
+
+    if incoming.len() >= 2 {
+        if emitted_keys
+            .windows(incoming.len())
+            .any(|w| w.iter().zip(incoming.iter()).all(|(a, (_, b))| a == b))
+        {
+            return &[];
+        }
+    } else if emitted_keys
+        .last()
+        .map(|k| k == &incoming[0].1)
+        .unwrap_or(false)
+    {
+        return &[];
+    }
+
+    // Longest suffix of `emitted_keys` matching a prefix of `incoming`
+    let max_k = emitted_keys.len().min(incoming.len());
+    let mut overlap = 0usize;
+    for k in (1..=max_k).rev() {
+        let suffix = &emitted_keys[emitted_keys.len() - k..];
+        if suffix
+            .iter()
+            .zip(incoming[..k].iter())
+            .all(|(a, (_, b))| a == b)
+        {
+            overlap = k;
+            break;
+        }
+    }
+
+    // Fallback for uncapped lists where the last step mutated in place
+    if overlap == 0 {
+        overlap = emitted_keys
+            .iter()
+            .zip(incoming.iter())
+            .take_while(|(a, (_, b))| *a == b)
+            .count();
+    }
+
+    &incoming[overlap..]
 }
 
 fn normalize_thought_key(s: &str) -> String {

@@ -52,6 +52,21 @@ fn default_attachment_preview() -> Vec<String> {
     ]
 }
 
+fn default_thinking_steps() -> Vec<String> {
+    vec![
+        "[data-testid='spark-thinking-step']".to_string(),
+        "[data-test-id='spark-thinking-step']".to_string(),
+        "[data-testid='spark-thinking-steps'] [id$='-content'] p".to_string(),
+        "[data-testid='spark-thinking-steps'] [id$='-content'] li".to_string(),
+        "[data-testid='spark-thinking-steps'] [role='listitem']".to_string(),
+        "[data-test-id='thought-step']".to_string(),
+        ".thought-step".to_string(),
+        ".timeline-step".to_string(),
+        ".thoughts-content p".to_string(),
+        ".thoughts-content li".to_string(),
+    ]
+}
+
 fn default_completion_indicators() -> Vec<String> {
     vec![
         "[data-testid='chat-response-action-bar']".to_string(),
@@ -181,7 +196,7 @@ pub struct SelectorsConfig {
     pub thinking_container: Vec<String>,
     #[serde(default)]
     pub thinking_heading: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_thinking_steps")]
     pub thinking_steps: Vec<String>,
     #[serde(default)]
     pub thinking_tool_badges: Vec<String>,

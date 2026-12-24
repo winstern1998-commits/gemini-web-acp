@@ -421,3 +421,234 @@ fn mid_table_streaming_pause_without_completion_bar_does_not_truncate() {
         other => panic!("expected Done with full 7-row table, got {:?}", other),
     }
 }
+
+
+#[test]
+fn task_mode_streams_intermediate_steps_tools_heading_and_complete_live() {
+    let mut sm = ResponseCaptureMachine::with_stable_polls(DeliveryMode::Stream, 2);
+
+    // Poll 1: Task mode starts with collapsed/pending "Thinking it through…" header
+    let p1 = DomSnapshot {
+        url: "https://gemini.google.com/app/task999".to_string(),
+        is_generating: true,
+        completion_confirmed: Some(false),
+        thought_heading: Some("Thinking it through…".to_string()),
+        thought_items: vec![],
+        thought_complete: false,
+        ..Default::default()
+    };
+    assert_eq!(
+        sm.step(&p1),
+        StepOutcome::Continue(vec![CaptureEvent::ThoughtChunk(
+            "Thinking it through…\n".to_string()
+        )])
+    );
+
+    // Poll 2: First intermediate reasoning step appears live while is_generating == true
+    let p2 = DomSnapshot {
+        thought_items: vec!["Checking Cargo.toml version on DESKTOP-ULIO8G8-win".to_string()],
+        ..p1.clone()
+    };
+    assert_eq!(
+        sm.step(&p2),
+        StepOutcome::Continue(vec![CaptureEvent::ThoughtChunk(
+            "Checking Cargo.toml version on DESKTOP-ULIO8G8-win\n".to_string()
+        )])
+    );
+
+    // Poll 3: First tool-call step arrives live
+    let p3 = DomSnapshot {
+        thought_items: vec![
+            "Checking Cargo.toml version on DESKTOP-ULIO8G8-win".to_string(),
+            "[Tool] Http Only Sandbox Bridge".to_string(),
+        ],
+        ..p2.clone()
+    };
+    assert_eq!(
+        sm.step(&p3),
+        StepOutcome::Continue(vec![CaptureEvent::ThoughtChunk(
+            "[Tool] Http Only Sandbox Bridge\n".to_string()
+        )])
+    );
+
+    // Poll 4: Second reasoning step + SECOND call to the same tool arrives live
+    let p4 = DomSnapshot {
+        thought_items: vec![
+            "Checking Cargo.toml version on DESKTOP-ULIO8G8-win".to_string(),
+            "[Tool] Http Only Sandbox Bridge".to_string(),
+            "Listing source files under src/".to_string(),
+            "[Tool] Http Only Sandbox Bridge".to_string(),
+        ],
+        ..p3.clone()
+    };
+    assert_eq!(
+        sm.step(&p4),
+        StepOutcome::Continue(vec![
+            CaptureEvent::ThoughtChunk("Listing source files under src/\n".to_string()),
+            CaptureEvent::ThoughtChunk("[Tool] Http Only Sandbox Bridge\n".to_string()),
+        ])
+    );
+
+    // Poll 5: Final reasoning step + summary heading update + Complete + Phase 2 Markdown starts
+    let p5 = DomSnapshot {
+        thought_heading: Some("Checked Cargo.toml version and listed src/ files.".to_string()),
+        thought_items: vec![
+            "Checking Cargo.toml version on DESKTOP-ULIO8G8-win".to_string(),
+            "[Tool] Http Only Sandbox Bridge".to_string(),
+            "Listing source files under src/".to_string(),
+            "[Tool] Http Only Sandbox Bridge".to_string(),
+            "Formatting final version summary".to_string(),
+        ],
+        thought_complete: true,
+        response_blocks_html: vec![
+            "<p>Current version is <code>0.8.0</code>.</p>".to_string(),
+            "<p>Found 12 source files.</p>".to_string(),
+        ],
+        ..p4.clone()
+    };
+    assert_eq!(
+        sm.step(&p5),
+        StepOutcome::Continue(vec![
+            CaptureEvent::ThoughtChunk(
+                "Checked Cargo.toml version and listed src/ files.\n".to_string()
+            ),
+            CaptureEvent::ThoughtChunk("Formatting final version summary\n".to_string()),
+            CaptureEvent::ThoughtChunk("Complete\n".to_string()),
+            CaptureEvent::MessageChunk("Current version is `0.8.0`.".to_string()),
+        ])
+    );
+
+    // Poll 6 & 7: Gemini Web collapses the accordion (thought_items becomes empty) and settles
+    let settled = DomSnapshot {
+        is_generating: false,
+        completion_confirmed: Some(true),
+        thought_items: vec![],
+        ..p5.clone()
+    };
+    assert_eq!(sm.step(&settled), StepOutcome::Continue(vec![]));
+    match sm.step(&settled) {
+        StepOutcome::Done {
+            events,
+            full_markdown,
+            thoughts,
+        } => {
+            assert_eq!(
+                events,
+                vec![CaptureEvent::MessageChunk(
+                    "\n\nFound 12 source files.".to_string()
+                )]
+            );
+            assert_eq!(
+                full_markdown,
+                "Current version is `0.8.0`.\n\nFound 12 source files."
+            );
+            assert!(
+                !full_markdown.contains("Thinking it through")
+                    && !full_markdown.contains("Http Only Sandbox Bridge")
+                    && !full_markdown.contains("Complete"),
+                "Phase 2 markdown must never be polluted by thinking timeline: {}",
+                full_markdown
+            );
+            assert_eq!(
+                thoughts,
+                vec![
+                    "Thinking it through…",
+                    "Checking Cargo.toml version on DESKTOP-ULIO8G8-win",
+                    "[Tool] Http Only Sandbox Bridge",
+                    "Listing source files under src/",
+                    "[Tool] Http Only Sandbox Bridge",
+                    "Checked Cargo.toml version and listed src/ files.",
+                    "Formatting final version summary",
+                    "Complete",
+                ]
+            );
+        }
+        other => panic!("expected Done, got {:?}", other),
+    }
+}
+
+#[test]
+fn task_mode_rolling_capped_ticker_window_emits_only_new_tail() {
+    let mut sm = ResponseCaptureMachine::with_stable_polls(DeliveryMode::Stream, 2);
+
+    // Poll 1: Window holds [A, T1, B]
+    let p1 = DomSnapshot {
+        is_generating: true,
+        thought_items: vec![
+            "Step A".to_string(),
+            "[Tool] Http Only Sandbox Bridge".to_string(),
+            "Step B".to_string(),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        sm.step(&p1),
+        StepOutcome::Continue(vec![
+            CaptureEvent::ThoughtChunk("Step A\n".to_string()),
+            CaptureEvent::ThoughtChunk("[Tool] Http Only Sandbox Bridge\n".to_string()),
+            CaptureEvent::ThoughtChunk("Step B\n".to_string()),
+        ])
+    );
+
+    // Poll 2: Ticker scrolls forward (Step A dropped from front, new Tool call appended)
+    let p2 = DomSnapshot {
+        is_generating: true,
+        thought_items: vec![
+            "[Tool] Http Only Sandbox Bridge".to_string(),
+            "Step B".to_string(),
+            "[Tool] Http Only Sandbox Bridge".to_string(),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        sm.step(&p2),
+        StepOutcome::Continue(vec![CaptureEvent::ThoughtChunk(
+            "[Tool] Http Only Sandbox Bridge\n".to_string()
+        )])
+    );
+
+    // Poll 3: Ticker scrolls forward again (Step C appended)
+    let p3 = DomSnapshot {
+        is_generating: true,
+        thought_items: vec![
+            "Step B".to_string(),
+            "[Tool] Http Only Sandbox Bridge".to_string(),
+            "Step C".to_string(),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        sm.step(&p3),
+        StepOutcome::Continue(vec![CaptureEvent::ThoughtChunk("Step C\n".to_string())])
+    );
+
+    // Poll 4: Identical snapshot -> zero spam
+    assert_eq!(sm.step(&p3), StepOutcome::Continue(vec![]));
+
+    // Poll 5: Partial flicker back to an already-emitted slice -> zero spam
+    let p5 = DomSnapshot {
+        is_generating: true,
+        thought_items: vec![
+            "[Tool] Http Only Sandbox Bridge".to_string(),
+            "Step C".to_string(),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(sm.step(&p5), StepOutcome::Continue(vec![]));
+}
+
+#[test]
+fn embedded_selectors_prioritize_task_mode_spark_thinking_step() {
+    let cfg = gemini_web_acp::selectors::SelectorsConfig::embedded_default()
+        .expect("embedded selectors.json should parse");
+    assert_eq!(
+        cfg.thinking_steps.first().map(|s| s.as_str()),
+        Some("[data-testid='spark-thinking-step']")
+    );
+    assert!(
+        cfg.response_exclude_selectors
+            .iter()
+            .any(|s| s.contains("spark-thinking-steps")),
+        "response_exclude_selectors must exclude spark-thinking-steps"
+    );
+}
