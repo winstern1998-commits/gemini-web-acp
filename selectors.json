@@ -210,5 +210,59 @@
     "Unusual traffic from your computer network",
     "请登录",
     "验证您的身份"
+  ],
+  "confirmation_card_containers": [
+    "section[data-test-id='confirmation-action-card']",
+    "section[data-testid='confirmation-action-card']",
+    "[data-test-id='confirmation-action-card']",
+    "[data-testid='confirmation-action-card']",
+    "[data-card-style='permission']"
+  ],
+  "confirmation_buttons_rows": [
+    "[data-test-id='confirmation-buttons-row']",
+    "[data-testid='confirmation-buttons-row']"
+  ],
+  "confirmation_confirm_buttons": [
+    "button[data-test-id^='confirmation-primary-button']",
+    "button[data-testid^='confirmation-primary-button']"
+  ],
+  "confirmation_cancel_buttons": [
+    "button[data-test-id^='confirmation-secondary-button']",
+    "button[data-testid^='confirmation-secondary-button']"
+  ],
+  "confirmation_card_titles": [
+    "h3",
+    "h2",
+    "[data-test-id='confirmation-title']",
+    "[data-testid='confirmation-title']",
+    "[role='heading']"
+  ],
+  "confirmation_card_bodies": [
+    "[data-test-id='confirmation-body']",
+    "[data-testid='confirmation-body']"
+  ],
+  "confirmation_exclude_containers": [
+    "[data-testid='elicitation']",
+    "[data-test-id='elicitation']",
+    "[data-stream-block*='FollowUp']",
+    "[data-testid='chat-response-action-bar']",
+    "[data-test-id='chat-response-action-bar']",
+    "message-actions"
+  ],
+  "confirmation_confirm_labels": [
+    "Confirm",
+    "Approve",
+    "Allow",
+    "Continue",
+    "确认",
+    "允许",
+    "继续"
+  ],
+  "confirmation_cancel_labels": [
+    "Cancel",
+    "Decline",
+    "Reject",
+    "取消",
+    "拒绝"
   ]
 }

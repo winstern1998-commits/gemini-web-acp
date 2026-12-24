@@ -1,10 +1,591 @@
 use crate::config::DeliveryMode;
 use crate::markdown::html_to_markdown;
+use crate::selectors::SelectorsConfig;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 pub const DEFAULT_STABLE_POLLS: usize = 3;
 pub const DEFAULT_UNCONFIRMED_SETTLE_POLLS: usize = 15;
 pub const DEFAULT_EMPTY_GRACE_POLLS: usize = 25;
+pub const DEFAULT_MAX_CONFIRMATION_PROMPTS: usize = 5;
+pub const DEFAULT_POST_CONFIRM_GRACE_POLLS: usize = 25;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDecision {
+    Confirm,
+    Cancel,
+    ShowChrome,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationCard {
+    pub title: String,
+    pub summary: String,
+    pub confirm_label: String,
+    pub cancel_label: String,
+    /// Stable fingerprint derived from normalized card title + summary + button labels
+    /// so the exact same confirmation card is never prompted twice in a loop.
+    pub fingerprint: String,
+    /// Optional DOM `data-test-id` / `data-testid` locator of the Confirm button.
+    #[serde(default)]
+    pub confirm_test_id: Option<String>,
+    /// Optional DOM `data-test-id` / `data-testid` locator of the Cancel button.
+    #[serde(default)]
+    pub cancel_test_id: Option<String>,
+}
+
+impl ConfirmationCard {
+    pub fn new(
+        title: impl Into<String>,
+        summary: impl Into<String>,
+        confirm_label: impl Into<String>,
+        cancel_label: impl Into<String>,
+        confirm_test_id: Option<String>,
+        cancel_test_id: Option<String>,
+    ) -> Self {
+        let title = normalize_inline_space(&title.into());
+        let summary = summary.into().trim().to_string();
+        let confirm_label = normalize_inline_space(&confirm_label.into());
+        let cancel_label = normalize_inline_space(&cancel_label.into());
+        let fingerprint =
+            compute_confirmation_fingerprint(&title, &summary, &confirm_label, &cancel_label);
+        Self {
+            title,
+            summary,
+            confirm_label,
+            cancel_label,
+            fingerprint,
+            confirm_test_id,
+            cancel_test_id,
+        }
+    }
+}
+
+pub fn compute_confirmation_fingerprint(
+    title: &str,
+    summary: &str,
+    confirm_label: &str,
+    cancel_label: &str,
+) -> String {
+    // Deterministic FNV-1a 64-bit hash over normalized fields (no external crate needed)
+    let norm = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let canonical = format!(
+        "{}|{}|{}|{}",
+        norm(title),
+        norm(summary),
+        norm(confirm_label),
+        norm(cancel_label)
+    );
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in canonical.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("card-{:016x}", hash)
+}
+
+/// Strictly match a button's visible text against configured confirm/cancel labels.
+/// Prevents false positives on long prose buttons or unrelated follow-up chips (e.g. "Yes").
+pub fn matches_confirmation_label(button_text: &str, labels: &[String]) -> bool {
+    let cleaned = normalize_inline_space(button_text);
+    if cleaned.is_empty() || cleaned.chars().count() > 32 {
+        return false;
+    }
+    let lower = cleaned.to_lowercase();
+    for raw_label in labels {
+        let label = normalize_inline_space(raw_label).to_lowercase();
+        if label.is_empty() {
+            continue;
+        }
+        if lower == label {
+            return true;
+        }
+        // Allow short prefixed labels like "Confirm edits" or "确认执行",
+        // requiring a word boundary for ASCII labels so e.g. "allow" does not match "swallow".
+        if label.is_ascii() {
+            if let Some(rest) = lower.strip_prefix(&label) {
+                if rest.starts_with(' ') || rest.starts_with('(') || rest.starts_with('-') {
+                    return true;
+                }
+            }
+        } else if lower.starts_with(&label) && cleaned.chars().count() <= 12 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pure-Rust HTML confirmation-card detector calibrated against Gemini Web's real
+/// `section[data-test-id='confirmation-action-card']` DOM (as well as generic card fallbacks).
+/// Mirrors the strict rules enforced in browser JS:
+/// - Ignores excluded containers (`[data-testid='elicitation']`, FollowUp chips, action bars);
+/// - Requires BOTH a visible enabled confirm-like button AND a visible enabled cancel-like button
+///   inside the same card/action container;
+/// - Rejects disabled (`disabled` / `aria-disabled="true"`) or hidden buttons.
+pub fn detect_confirmation_card_from_html(
+    turn_html: &str,
+    selectors: &SelectorsConfig,
+) -> Option<ConfirmationCard> {
+    if turn_html.trim().is_empty() {
+        return None;
+    }
+
+    // Remove excluded containers (follow-up elicitation chips, response action bars, thinking steps)
+    let cleaned_turn = strip_excluded_html_blocks(turn_html);
+
+    // Pass 1: Explicit confirmation card containers (`data-test-id="confirmation-action-card"`,
+    // `data-testid="confirmation-action-card"`, `data-card-style="permission"`).
+    let explicit_cards = extract_tagged_blocks_matching(&cleaned_turn, |open_tag| {
+        let lower = open_tag.to_ascii_lowercase();
+        lower.contains("confirmation-action-card")
+            || lower.contains("data-card-style=\"permission\"")
+            || lower.contains("data-card-style='permission'")
+    });
+
+    for card_html in explicit_cards.into_iter().rev() {
+        if let Some(card) = extract_card_from_container_html(&card_html, selectors, true) {
+            return Some(card);
+        }
+    }
+
+    // Pass 2: Generic card container fallback (`<section>`, `role="dialog"`, `role="region"`),
+    // checked before bare button rows so we preserve the card heading and body!
+    let generic_cards = extract_tagged_blocks_matching(&cleaned_turn, |open_tag| {
+        let lower = open_tag.to_ascii_lowercase();
+        lower.starts_with("<section")
+            || lower.contains("role=\"dialog\"")
+            || lower.contains("role='dialog'")
+            || lower.contains("role=\"region\"")
+            || lower.contains("role='region'")
+    });
+
+    for container_html in generic_cards.into_iter().rev() {
+        if let Some(card) = extract_card_from_container_html(&container_html, selectors, false) {
+            return Some(card);
+        }
+    }
+
+    // Pass 3: Bare `confirmation-buttons-row` fallback if not wrapped in a semantic card element
+    let button_rows = extract_tagged_blocks_matching(&cleaned_turn, |open_tag| {
+        open_tag.to_ascii_lowercase().contains("confirmation-buttons-row")
+    });
+
+    for row_html in button_rows.into_iter().rev() {
+        if let Some(card) = extract_card_from_container_html(&row_html, selectors, false) {
+            return Some(card);
+        }
+    }
+
+    None
+}
+
+#[derive(Debug, Clone)]
+struct ParsedButton {
+    text: String,
+    test_id: Option<String>,
+    enabled: bool,
+    visible: bool,
+}
+
+fn extract_card_from_container_html(
+    container_html: &str,
+    selectors: &SelectorsConfig,
+    is_explicit_card: bool,
+) -> Option<ConfirmationCard> {
+    let buttons = parse_html_buttons(container_html);
+    if buttons.len() < 2 {
+        return None;
+    }
+
+    let mut confirm_btn: Option<&ParsedButton> = None;
+    let mut cancel_btn: Option<&ParsedButton> = None;
+
+    for btn in &buttons {
+        if !btn.enabled || !btn.visible {
+            continue;
+        }
+        let is_primary_testid = btn
+            .test_id
+            .as_deref()
+            .map(|id| id.starts_with("confirmation-primary-button"))
+            .unwrap_or(false);
+        let is_secondary_testid = btn
+            .test_id
+            .as_deref()
+            .map(|id| id.starts_with("confirmation-secondary-button"))
+            .unwrap_or(false);
+
+        let is_confirm_label =
+            matches_confirmation_label(&btn.text, &selectors.confirmation_confirm_labels);
+        let is_cancel_label =
+            matches_confirmation_label(&btn.text, &selectors.confirmation_cancel_labels);
+
+        if confirm_btn.is_none()
+            && (is_confirm_label || (is_explicit_card && is_primary_testid && !is_cancel_label))
+        {
+            confirm_btn = Some(btn);
+        } else if cancel_btn.is_none()
+            && (is_cancel_label || (is_explicit_card && is_secondary_testid && !is_confirm_label))
+        {
+            cancel_btn = Some(btn);
+        }
+    }
+
+    let (confirm, cancel) = match (confirm_btn, cancel_btn) {
+        (Some(c), Some(x)) => (c, x),
+        _ => return None,
+    };
+
+    let title = extract_first_heading_text(container_html)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Gemini Web Confirmation".to_string());
+
+    let summary = extract_confirmation_body_text(container_html, &title)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    Some(ConfirmationCard::new(
+        title,
+        summary,
+        confirm.text.clone(),
+        cancel.text.clone(),
+        confirm.test_id.clone(),
+        cancel.test_id.clone(),
+    ))
+}
+
+fn strip_excluded_html_blocks(html: &str) -> String {
+    let mut out = html.to_string();
+    loop {
+        let mut removed = false;
+        let bytes = out.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'<' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() {
+                if let Some(gt_rel) = out[i..].find('>') {
+                    let open_tag = &out[i..=i + gt_rel];
+                    let lower_tag = open_tag.to_ascii_lowercase();
+                    let is_excluded = lower_tag.contains("data-testid=\"elicitation\"")
+                        || lower_tag.contains("data-testid='elicitation'")
+                        || lower_tag.contains("data-test-id=\"elicitation\"")
+                        || lower_tag.contains("data-test-id='elicitation'")
+                        || lower_tag.contains("data-testid=\"chat-response-action-bar\"")
+                        || lower_tag.contains("data-testid='chat-response-action-bar'")
+                        || lower_tag.contains("data-test-id=\"chat-response-action-bar\"")
+                        || lower_tag.contains("data-test-id='chat-response-action-bar'")
+                        || lower_tag.starts_with("<message-actions")
+                        || extract_attr(open_tag, "data-stream-block")
+                            .map(|v| v.to_ascii_lowercase().contains("followup"))
+                            .unwrap_or(false);
+                    if is_excluded {
+                        if let Some((end_idx, _)) = find_matching_element_end(&out, i) {
+                            out.replace_range(i..end_idx, "");
+                            removed = true;
+                            break;
+                        }
+                    }
+                    i += gt_rel + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if !removed {
+            break;
+        }
+    }
+    out
+}
+
+fn extract_tagged_blocks_matching<F>(html: &str, pred: F) -> Vec<String>
+where
+    F: Fn(&str) -> bool,
+{
+    let mut results = Vec::new();
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() {
+            if let Some(gt_rel) = html[i..].find('>') {
+                let open_tag = &html[i..=i + gt_rel];
+                if pred(open_tag) {
+                    if let Some((end_idx, _)) = find_matching_element_end(html, i) {
+                        results.push(html[i..end_idx].to_string());
+                    }
+                }
+                i += gt_rel + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    results
+}
+
+fn find_matching_element_end(html: &str, start: usize) -> Option<(usize, String)> {
+    let rest = &html[start..];
+    if !rest.starts_with('<') {
+        return None;
+    }
+    let gt = rest.find('>')?;
+    let open_inner = &rest[1..gt];
+    let tag_name = open_inner
+        .split_whitespace()
+        .next()?
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if tag_name.is_empty() {
+        return None;
+    }
+    if open_inner.trim_end().ends_with('/') {
+        return Some((start + gt + 1, tag_name));
+    }
+
+    let mut depth = 1usize;
+    let mut cursor = start + gt + 1;
+    let lower = html.to_ascii_lowercase();
+    while cursor < html.len() {
+        let next_lt = match lower[cursor..].find('<') {
+            Some(rel) => cursor + rel,
+            None => return Some((html.len(), tag_name)),
+        };
+        let next_gt = match lower[next_lt..].find('>') {
+            Some(rel) => next_lt + rel,
+            None => return Some((html.len(), tag_name)),
+        };
+        let tag_content = lower[next_lt + 1..next_gt].trim();
+        if let Some(closing) = tag_content.strip_prefix('/') {
+            let close_name = closing.split_whitespace().next().unwrap_or("");
+            if close_name == tag_name {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((next_gt + 1, tag_name));
+                }
+            }
+        } else if !tag_content.starts_with('!')
+            && !tag_content.ends_with('/')
+            && tag_content
+                .split_whitespace()
+                .next()
+                .map(|n| n == tag_name)
+                .unwrap_or(false)
+        {
+            depth += 1;
+        }
+        cursor = next_gt + 1;
+    }
+    Some((html.len(), tag_name))
+}
+
+fn parse_html_buttons(html: &str) -> Vec<ParsedButton> {
+    let mut buttons = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find("<button") {
+        let start = cursor + rel;
+        let after = lower.as_bytes().get(start + 7).copied();
+        if !matches!(after, Some(b' ') | Some(b'>') | Some(b'\t') | Some(b'\n') | Some(b'\r')) {
+            cursor = start + 7;
+            continue;
+        }
+        let open_end = match html[start..].find('>') {
+            Some(r) => start + r,
+            None => break,
+        };
+        let (end_idx, _) = match find_matching_element_end(html, start) {
+            Some(v) => v,
+            None => break,
+        };
+        let open_tag = &html[start..=open_end];
+        let inner_end = end_idx.saturating_sub("</button>".len()).max(open_end + 1);
+        let inner_html = &html[open_end + 1..inner_end];
+
+        let test_id = extract_attr(open_tag, "data-test-id")
+            .or_else(|| extract_attr(open_tag, "data-testid"));
+        let enabled = !is_button_disabled_tag(open_tag);
+        let visible = !is_hidden_tag(open_tag);
+        let text = clean_inner_html_text(inner_html);
+
+        buttons.push(ParsedButton {
+            text,
+            test_id,
+            enabled,
+            visible,
+        });
+        cursor = end_idx;
+    }
+    buttons
+}
+
+fn is_button_disabled_tag(open_tag: &str) -> bool {
+    let lower = open_tag.to_ascii_lowercase();
+    if let Some(aria) = extract_attr(&lower, "aria-disabled") {
+        if aria.trim() == "true" {
+            return true;
+        }
+    }
+    if let Some(data_dis) = extract_attr(&lower, "data-disabled") {
+        if data_dis.trim() == "true" || data_dis.trim().is_empty() {
+            return true;
+        }
+    }
+    // Match standalone `disabled` boolean attribute (not `aria-disabled` or `data-disabled`)
+    for token in lower
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .split_whitespace()
+        .skip(1)
+    {
+        if token == "disabled"
+            || token.starts_with("disabled=")
+                && !matches!(
+                    token.trim_start_matches("disabled=").trim_matches(['"', '\'']),
+                    "false"
+                )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_hidden_tag(open_tag: &str) -> bool {
+    let lower = open_tag.to_ascii_lowercase();
+    if lower.contains("display:none")
+        || lower.contains("display: none")
+        || lower.contains("visibility:hidden")
+        || lower.contains("visibility: hidden")
+        || lower.contains("opacity:0")
+        || lower.contains("opacity: 0")
+    {
+        return true;
+    }
+    for token in lower
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .split_whitespace()
+        .skip(1)
+    {
+        if token == "hidden" || token.starts_with("hidden=") {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_attr(open_tag: &str, attr_name: &str) -> Option<String> {
+    let lower = open_tag.to_ascii_lowercase();
+    let needle_dq = format!("{}=\"", attr_name.to_ascii_lowercase());
+    if let Some(pos) = lower.find(&needle_dq) {
+        let val_start = pos + needle_dq.len();
+        if let Some(end_rel) = open_tag[val_start..].find('"') {
+            return Some(open_tag[val_start..val_start + end_rel].to_string());
+        }
+    }
+    let needle_sq = format!("{}='", attr_name.to_ascii_lowercase());
+    if let Some(pos) = lower.find(&needle_sq) {
+        let val_start = pos + needle_sq.len();
+        if let Some(end_rel) = open_tag[val_start..].find('\'') {
+            return Some(open_tag[val_start..val_start + end_rel].to_string());
+        }
+    }
+    None
+}
+
+fn clean_inner_html_text(inner_html: &str) -> String {
+    // Strip aria-hidden="true" spans/icons and svg blocks before converting to text
+    let mut cleaned = inner_html.to_string();
+    loop {
+        let lower = cleaned.to_ascii_lowercase();
+        let mut removed = false;
+        for marker in ["aria-hidden=\"true\"", "aria-hidden='true'", "<svg", "<mat-icon"] {
+            if let Some(pos) = lower.find(marker) {
+                if let Some(tag_start) = lower[..pos].rfind('<') {
+                    if let Some((end_idx, _)) = find_matching_element_end(&cleaned, tag_start) {
+                        cleaned.replace_range(tag_start..end_idx, " ");
+                        removed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+    normalize_inline_space(&html_to_markdown(&cleaned))
+}
+
+fn extract_first_heading_text(html: &str) -> Option<String> {
+    for tag in ["<h3", "<h2", "<h4"] {
+        let lower = html.to_ascii_lowercase();
+        if let Some(start) = lower.find(tag) {
+            if let Some((end_idx, _)) = find_matching_element_end(html, start) {
+                let text = normalize_inline_space(&html_to_markdown(&html[start..end_idx]))
+                    .trim_start_matches('#')
+                    .trim()
+                    .to_string();
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_confirmation_body_text(container_html: &str, title: &str) -> Option<String> {
+    // Prefer explicit `data-test-id="confirmation-body"` / `data-testid="confirmation-body"`
+    let body_blocks = extract_tagged_blocks_matching(container_html, |open_tag| {
+        let lower = open_tag.to_ascii_lowercase();
+        lower.contains("confirmation-body")
+    });
+    if let Some(body_html) = body_blocks.first() {
+        let md = html_to_markdown(body_html).trim().to_string();
+        if !md.is_empty() {
+            return Some(md);
+        }
+    }
+
+    // Fallback: remove button rows and heading, then render remaining body text
+    let mut fallback = container_html.to_string();
+    loop {
+        let lower = fallback.to_ascii_lowercase();
+        if let Some(pos) = lower.find("<button") {
+            if let Some((end_idx, _)) = find_matching_element_end(&fallback, pos) {
+                fallback.replace_range(pos..end_idx, "");
+                continue;
+            }
+        }
+        break;
+    }
+    let md = html_to_markdown(&fallback);
+    let cleaned = md
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| {
+            !l.is_empty()
+                && l.trim_start_matches('#').trim() != title.trim()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn normalize_inline_space(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct DomSnapshot {
@@ -15,6 +596,9 @@ pub struct DomSnapshot {
     /// and `data-turn-status="settled"`). `None` means unknown/legacy snapshot;
     /// `Some(false)` requires an extended stability window to prevent mid-table cutoff.
     pub completion_confirmed: Option<bool>,
+    /// Stable identifier of the latest model-response turn container (used to detect
+    /// if Gemini Web opens a fresh response section after clicking Confirm).
+    pub turn_id: Option<String>,
     pub thought_heading: Option<String>,
     /// Ordered timeline items (thought step lines and tool connector badges).
     pub thought_items: Vec<String>,
@@ -24,6 +608,9 @@ pub struct DomSnapshot {
     /// Ordered top-level block HTML snippets inside the latest response body container.
     /// Used for Safe Block-Boundary Streaming (Plan A).
     pub response_blocks_html: Vec<String>,
+    /// Active interactive confirmation card (`[ Cancel ] [ Confirm ]`) detected inside
+    /// the latest model response turn, if visible and enabled.
+    pub active_confirmation_card: Option<ConfirmationCard>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +622,10 @@ pub enum CaptureEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepOutcome {
     Continue(Vec<CaptureEvent>),
+    ConfirmationRequired {
+        events: Vec<CaptureEvent>,
+        card: ConfirmationCard,
+    },
     Done {
         events: Vec<CaptureEvent>,
         full_markdown: String,
@@ -49,20 +640,38 @@ pub struct ResponseCaptureMachine {
     stable_polls_required: usize,
     unconfirmed_settle_polls: usize,
     empty_grace_polls: usize,
+    max_confirmation_prompts: usize,
+    post_confirm_grace_polls: usize,
     seen_thoughts: HashSet<String>,
     emitted_thoughts: Vec<String>,
     emitted_heading: Option<String>,
     emitted_complete: bool,
     /// Block-boundary streaming state (Plan A)
     emitted_block_count: usize,
+    emitted_blocks_snapshot: Vec<String>,
     latest_blocks_md: Vec<String>,
     using_block_mode: bool,
     /// Legacy full-HTML prefix streaming fallback state
     emitted_markdown: String,
     latest_markdown: String,
+    /// Accumulated markdown from prior response section(s) if Gemini Web opens a new
+    /// turn container after clicking Confirm.
+    accumulated_prefix_markdown: String,
+    active_turn_id: Option<String>,
     last_observed_signature: Option<(Vec<String>, String)>,
     stable_poll_count: usize,
     seen_activity: bool,
+    /// Confirmation card loop guard & stability state
+    prompted_card_fingerprints: HashSet<String>,
+    prompted_card_count: usize,
+    pending_card_signature: Option<(String, String)>,
+    pending_card_stable_polls: usize,
+    /// Post-confirmation continuation state
+    post_confirm_waiting_for_change: bool,
+    post_confirm_baseline_markdown: String,
+    post_confirm_baseline_thoughts: Vec<String>,
+    post_confirm_baseline_turn_id: Option<String>,
+    post_confirm_active: bool,
 }
 
 impl ResponseCaptureMachine {
@@ -76,19 +685,43 @@ impl ResponseCaptureMachine {
             stable_polls_required: stable_polls_required.max(1),
             unconfirmed_settle_polls: DEFAULT_UNCONFIRMED_SETTLE_POLLS,
             empty_grace_polls: DEFAULT_EMPTY_GRACE_POLLS,
+            max_confirmation_prompts: DEFAULT_MAX_CONFIRMATION_PROMPTS,
+            post_confirm_grace_polls: DEFAULT_POST_CONFIRM_GRACE_POLLS,
             seen_thoughts: HashSet::new(),
             emitted_thoughts: Vec::new(),
             emitted_heading: None,
             emitted_complete: false,
             emitted_block_count: 0,
+            emitted_blocks_snapshot: Vec::new(),
             latest_blocks_md: Vec::new(),
             using_block_mode: false,
             emitted_markdown: String::new(),
             latest_markdown: String::new(),
+            accumulated_prefix_markdown: String::new(),
+            active_turn_id: None,
             last_observed_signature: None,
             stable_poll_count: 0,
             seen_activity: false,
+            prompted_card_fingerprints: HashSet::new(),
+            prompted_card_count: 0,
+            pending_card_signature: None,
+            pending_card_stable_polls: 0,
+            post_confirm_waiting_for_change: false,
+            post_confirm_baseline_markdown: String::new(),
+            post_confirm_baseline_thoughts: Vec::new(),
+            post_confirm_baseline_turn_id: None,
+            post_confirm_active: false,
         }
+    }
+
+    pub fn with_max_confirmation_prompts(mut self, max_prompts: usize) -> Self {
+        self.max_confirmation_prompts = max_prompts;
+        self
+    }
+
+    pub fn with_post_confirm_grace_polls(mut self, grace_polls: usize) -> Self {
+        self.post_confirm_grace_polls = grace_polls.max(1);
+        self
     }
 
     pub fn emitted_thoughts(&self) -> &[String] {
@@ -99,9 +732,52 @@ impl ResponseCaptureMachine {
         &self.latest_markdown
     }
 
+    pub fn full_markdown(&self) -> String {
+        if self.accumulated_prefix_markdown.is_empty() {
+            self.latest_markdown.clone()
+        } else if self.latest_markdown.is_empty() {
+            self.accumulated_prefix_markdown.clone()
+        } else {
+            format!(
+                "{}\n\n{}",
+                self.accumulated_prefix_markdown, self.latest_markdown
+            )
+        }
+    }
+
+    pub fn prompted_card_count(&self) -> usize {
+        self.prompted_card_count
+    }
+
+    /// Call after clicking Confirm on a confirmation card so the state machine
+    /// waits for Gemini Web to resume generating / emit post-confirmation output
+    /// instead of settling prematurely on the pre-click DOM snapshot.
+    pub fn begin_post_confirmation_wait(&mut self) {
+        self.post_confirm_waiting_for_change = true;
+        self.post_confirm_active = true;
+        self.post_confirm_baseline_markdown = self.latest_markdown.clone();
+        self.post_confirm_baseline_thoughts = self.emitted_thoughts.clone();
+        self.post_confirm_baseline_turn_id = self.active_turn_id.clone();
+        self.stable_poll_count = 0;
+        self.last_observed_signature = None;
+    }
+
     pub fn step(&mut self, snapshot: &DomSnapshot) -> StepOutcome {
         if let Some(reason) = &snapshot.auth_blocked {
             return StepOutcome::AuthRequired(reason.clone());
+        }
+
+        // Detect if Gemini Web opened a brand-new response turn container after confirmation
+        if let Some(new_tid) = snapshot.turn_id.as_deref().filter(|s| !s.is_empty()) {
+            match self.active_turn_id.as_deref() {
+                None => {
+                    self.active_turn_id = Some(new_tid.to_string());
+                }
+                Some(prev_tid) if prev_tid != new_tid && self.post_confirm_active => {
+                    self.roll_over_to_new_turn(new_tid);
+                }
+                _ => {}
+            }
         }
 
         let mut events = Vec::new();
@@ -157,6 +833,29 @@ impl ResponseCaptureMachine {
 
             if !blocks_md.is_empty() {
                 self.seen_activity = true;
+
+                // Handle post-confirmation in-place card block replacement (same turn, no new block count)
+                if self.post_confirm_active
+                    && !self.emitted_blocks_snapshot.is_empty()
+                    && blocks_md.len() <= self.emitted_block_count
+                {
+                    let common = self
+                        .emitted_blocks_snapshot
+                        .iter()
+                        .zip(blocks_md.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    if common < blocks_md.len() && common < self.emitted_block_count {
+                        // Only rebase if the replaced block is genuinely new post-confirm content
+                        let old_blk = &self.emitted_blocks_snapshot[common];
+                        let new_blk = &blocks_md[common];
+                        if !new_blk.starts_with(old_blk) {
+                            self.emitted_block_count = common;
+                            self.emitted_blocks_snapshot.truncate(common);
+                        }
+                    }
+                }
+
                 self.latest_blocks_md = blocks_md;
                 self.latest_markdown = self.latest_blocks_md.join("\n\n");
 
@@ -183,7 +882,12 @@ impl ResponseCaptureMachine {
 
                 if self.delivery_mode == DeliveryMode::Stream {
                     if self.emitted_markdown.is_empty() {
-                        events.push(CaptureEvent::MessageChunk(new_markdown.clone()));
+                        let chunk = if self.accumulated_prefix_markdown.is_empty() {
+                            new_markdown.clone()
+                        } else {
+                            format!("\n\n{}", new_markdown)
+                        };
+                        events.push(CaptureEvent::MessageChunk(chunk));
                         self.emitted_markdown = new_markdown.clone();
                     } else if new_markdown.starts_with(&self.emitted_markdown)
                         && new_markdown.len() > self.emitted_markdown.len()
@@ -194,6 +898,67 @@ impl ResponseCaptureMachine {
                     }
                 }
             }
+        }
+
+        // Clear post-confirm change wait as soon as Gemini Web starts generating or emits new content
+        if self.post_confirm_waiting_for_change {
+            let changed = snapshot.is_generating
+                || self.latest_markdown != self.post_confirm_baseline_markdown
+                || self.emitted_thoughts != self.post_confirm_baseline_thoughts
+                || self.active_turn_id != self.post_confirm_baseline_turn_id
+                || snapshot
+                    .active_confirmation_card
+                    .as_ref()
+                    .map(|c| !self.prompted_card_fingerprints.contains(&c.fingerprint))
+                    .unwrap_or(false);
+            if changed {
+                self.post_confirm_waiting_for_change = false;
+                self.stable_poll_count = 0;
+            }
+        }
+
+        // Phase 2.5: Interactive confirmation card interception (before settling!)
+        if let Some(card) = &snapshot.active_confirmation_card {
+            let is_new_card = !self.prompted_card_fingerprints.contains(&card.fingerprint)
+                && self.prompted_card_count < self.max_confirmation_prompts;
+            if is_new_card {
+                self.seen_activity = true;
+                self.stable_poll_count = 0;
+                let card_sig = (card.fingerprint.clone(), self.latest_markdown.clone());
+                if self.pending_card_signature.as_ref() == Some(&card_sig) {
+                    self.pending_card_stable_polls += 1;
+                } else {
+                    self.pending_card_signature = Some(card_sig);
+                    self.pending_card_stable_polls = 1;
+                }
+
+                // Wait briefly for the card body & preceding text to settle before interrupting,
+                // while still triggering even if Gemini Web keeps streaming indicators active while awaiting click.
+                let required_card_polls = if snapshot.is_generating {
+                    self.stable_polls_required.max(2)
+                } else {
+                    self.stable_polls_required.min(2).max(1)
+                };
+
+                if self.pending_card_stable_polls >= required_card_polls {
+                    self.flush_unemitted_markdown(&mut events);
+                    self.prompted_card_fingerprints
+                        .insert(card.fingerprint.clone());
+                    self.prompted_card_count += 1;
+                    self.pending_card_signature = None;
+                    self.pending_card_stable_polls = 0;
+                    self.last_observed_signature = None;
+                    return StepOutcome::ConfirmationRequired {
+                        events,
+                        card: card.clone(),
+                    };
+                }
+
+                return StepOutcome::Continue(events);
+            }
+        } else {
+            self.pending_card_signature = None;
+            self.pending_card_stable_polls = 0;
         }
 
         if snapshot.is_generating {
@@ -208,7 +973,8 @@ impl ResponseCaptureMachine {
         // Guard against premature empty completion during brief Phase 1 -> Phase 2 DOM transitions:
         // require `empty_grace_polls` when no markdown text has arrived yet.
         let current_sig = (snapshot.thought_items.clone(), self.latest_markdown.clone());
-        let has_markdown = !self.latest_markdown.is_empty();
+        let has_markdown =
+            !self.latest_markdown.is_empty() || !self.accumulated_prefix_markdown.is_empty();
         let has_meaningful_output = has_markdown || self.seen_activity;
 
         if has_meaningful_output {
@@ -220,7 +986,9 @@ impl ResponseCaptureMachine {
             }
         }
 
-        let required_polls = if !has_markdown {
+        let required_polls = if self.post_confirm_waiting_for_change {
+            self.post_confirm_grace_polls
+        } else if !has_markdown {
             if snapshot.completion_confirmed == Some(false) {
                 // Multi-step thinking / MCP tool pause before completion bar appears:
                 // NEVER prematurely settle empty; wait for answer or turn timeout.
@@ -235,49 +1003,11 @@ impl ResponseCaptureMachine {
         };
 
         if has_meaningful_output && self.stable_poll_count >= required_polls {
-            if self.using_block_mode {
-                match self.delivery_mode {
-                    DeliveryMode::Final => {
-                        if !self.latest_markdown.is_empty() {
-                            events.push(CaptureEvent::MessageChunk(self.latest_markdown.clone()));
-                            self.emitted_block_count = self.latest_blocks_md.len();
-                        }
-                    }
-                    DeliveryMode::Stream => {
-                        let total = self.latest_blocks_md.len();
-                        self.emit_blocks_up_to(total, &mut events);
-                    }
-                }
-            } else {
-                match self.delivery_mode {
-                    DeliveryMode::Final => {
-                        if !self.latest_markdown.is_empty() {
-                            events.push(CaptureEvent::MessageChunk(self.latest_markdown.clone()));
-                            self.emitted_markdown = self.latest_markdown.clone();
-                        }
-                    }
-                    DeliveryMode::Stream => {
-                        if !self.latest_markdown.is_empty() {
-                            if self.emitted_markdown.is_empty() {
-                                events.push(CaptureEvent::MessageChunk(
-                                    self.latest_markdown.clone(),
-                                ));
-                                self.emitted_markdown = self.latest_markdown.clone();
-                            } else if self.latest_markdown.starts_with(&self.emitted_markdown)
-                                && self.latest_markdown.len() > self.emitted_markdown.len()
-                            {
-                                let tail = &self.latest_markdown[self.emitted_markdown.len()..];
-                                events.push(CaptureEvent::MessageChunk(tail.to_string()));
-                                self.emitted_markdown = self.latest_markdown.clone();
-                            }
-                        }
-                    }
-                }
-            }
+            self.flush_unemitted_markdown(&mut events);
 
             return StepOutcome::Done {
                 events,
-                full_markdown: self.latest_markdown.clone(),
+                full_markdown: self.full_markdown(),
                 thoughts: self.emitted_thoughts.clone(),
             };
         }
@@ -285,16 +1015,89 @@ impl ResponseCaptureMachine {
         StepOutcome::Continue(events)
     }
 
+    fn roll_over_to_new_turn(&mut self, new_tid: &str) {
+        if !self.latest_markdown.is_empty() {
+            if self.accumulated_prefix_markdown.is_empty() {
+                self.accumulated_prefix_markdown = self.latest_markdown.clone();
+            } else {
+                self.accumulated_prefix_markdown.push_str("\n\n");
+                self.accumulated_prefix_markdown
+                    .push_str(&self.latest_markdown);
+            }
+        }
+        self.active_turn_id = Some(new_tid.to_string());
+        self.emitted_block_count = 0;
+        self.emitted_blocks_snapshot.clear();
+        self.latest_blocks_md.clear();
+        self.emitted_markdown.clear();
+        self.latest_markdown.clear();
+        self.emitted_heading = None;
+        self.emitted_complete = false;
+        self.stable_poll_count = 0;
+        self.last_observed_signature = None;
+    }
+
+    fn flush_unemitted_markdown(&mut self, events: &mut Vec<CaptureEvent>) {
+        if self.using_block_mode {
+            match self.delivery_mode {
+                DeliveryMode::Final => {
+                    let total = self.latest_blocks_md.len();
+                    if self.emitted_block_count < total {
+                        let joined = self.latest_blocks_md[self.emitted_block_count..total]
+                            .join("\n\n");
+                        let needs_leading_sep = self.emitted_block_count > 0
+                            || !self.accumulated_prefix_markdown.is_empty();
+                        let chunk = if needs_leading_sep {
+                            format!("\n\n{}", joined)
+                        } else {
+                            joined
+                        };
+                        events.push(CaptureEvent::MessageChunk(chunk));
+                        self.emitted_blocks_snapshot = self.latest_blocks_md.clone();
+                        self.emitted_block_count = total;
+                    }
+                }
+                DeliveryMode::Stream => {
+                    let total = self.latest_blocks_md.len();
+                    self.emit_blocks_up_to(total, events);
+                }
+            }
+        } else if !self.latest_markdown.is_empty() {
+            if self.emitted_markdown.is_empty() {
+                let chunk = if self.accumulated_prefix_markdown.is_empty() {
+                    self.latest_markdown.clone()
+                } else {
+                    format!("\n\n{}", self.latest_markdown)
+                };
+                events.push(CaptureEvent::MessageChunk(chunk));
+                self.emitted_markdown = self.latest_markdown.clone();
+            } else if self.latest_markdown.starts_with(&self.emitted_markdown)
+                && self.latest_markdown.len() > self.emitted_markdown.len()
+            {
+                let tail = &self.latest_markdown[self.emitted_markdown.len()..];
+                events.push(CaptureEvent::MessageChunk(tail.to_string()));
+                self.emitted_markdown = self.latest_markdown.clone();
+            }
+        }
+    }
+
     fn emit_blocks_up_to(&mut self, target_count: usize, events: &mut Vec<CaptureEvent>) {
         let limit = target_count.min(self.latest_blocks_md.len());
         while self.emitted_block_count < limit {
             let block = &self.latest_blocks_md[self.emitted_block_count];
-            let chunk = if self.emitted_block_count == 0 {
-                block.clone()
-            } else {
+            let needs_leading_sep =
+                self.emitted_block_count > 0 || !self.accumulated_prefix_markdown.is_empty();
+            let chunk = if needs_leading_sep {
                 format!("\n\n{}", block)
+            } else {
+                block.clone()
             };
             events.push(CaptureEvent::MessageChunk(chunk));
+            if self.emitted_blocks_snapshot.len() == self.emitted_block_count {
+                self.emitted_blocks_snapshot.push(block.clone());
+            } else if self.emitted_block_count < self.emitted_blocks_snapshot.len() {
+                self.emitted_blocks_snapshot[self.emitted_block_count] = block.clone();
+            }
             self.emitted_block_count += 1;
         }
     }

@@ -76,6 +76,87 @@ fn default_response_exclude_selectors() -> Vec<String> {
     ]
 }
 
+fn default_confirmation_card_containers() -> Vec<String> {
+    vec![
+        "section[data-test-id='confirmation-action-card']".to_string(),
+        "section[data-testid='confirmation-action-card']".to_string(),
+        "[data-test-id='confirmation-action-card']".to_string(),
+        "[data-testid='confirmation-action-card']".to_string(),
+        "[data-card-style='permission']".to_string(),
+    ]
+}
+
+fn default_confirmation_buttons_rows() -> Vec<String> {
+    vec![
+        "[data-test-id='confirmation-buttons-row']".to_string(),
+        "[data-testid='confirmation-buttons-row']".to_string(),
+    ]
+}
+
+fn default_confirmation_confirm_buttons() -> Vec<String> {
+    vec![
+        "button[data-test-id^='confirmation-primary-button']".to_string(),
+        "button[data-testid^='confirmation-primary-button']".to_string(),
+    ]
+}
+
+fn default_confirmation_cancel_buttons() -> Vec<String> {
+    vec![
+        "button[data-test-id^='confirmation-secondary-button']".to_string(),
+        "button[data-testid^='confirmation-secondary-button']".to_string(),
+    ]
+}
+
+fn default_confirmation_card_titles() -> Vec<String> {
+    vec![
+        "h3".to_string(),
+        "h2".to_string(),
+        "[data-test-id='confirmation-title']".to_string(),
+        "[data-testid='confirmation-title']".to_string(),
+        "[role='heading']".to_string(),
+    ]
+}
+
+fn default_confirmation_card_bodies() -> Vec<String> {
+    vec![
+        "[data-test-id='confirmation-body']".to_string(),
+        "[data-testid='confirmation-body']".to_string(),
+    ]
+}
+
+fn default_confirmation_exclude_containers() -> Vec<String> {
+    vec![
+        "[data-testid='elicitation']".to_string(),
+        "[data-test-id='elicitation']".to_string(),
+        "[data-stream-block*='FollowUp']".to_string(),
+        "[data-testid='chat-response-action-bar']".to_string(),
+        "[data-test-id='chat-response-action-bar']".to_string(),
+        "message-actions".to_string(),
+    ]
+}
+
+fn default_confirmation_confirm_labels() -> Vec<String> {
+    vec![
+        "Confirm".to_string(),
+        "Approve".to_string(),
+        "Allow".to_string(),
+        "Continue".to_string(),
+        "确认".to_string(),
+        "允许".to_string(),
+        "继续".to_string(),
+    ]
+}
+
+fn default_confirmation_cancel_labels() -> Vec<String> {
+    vec![
+        "Cancel".to_string(),
+        "Decline".to_string(),
+        "Reject".to_string(),
+        "取消".to_string(),
+        "拒绝".to_string(),
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelectorsConfig {
     #[serde(default)]
@@ -126,6 +207,24 @@ pub struct SelectorsConfig {
     pub auth_dom_selectors: Vec<String>,
     #[serde(default)]
     pub auth_text_markers: Vec<String>,
+    #[serde(default = "default_confirmation_card_containers")]
+    pub confirmation_card_containers: Vec<String>,
+    #[serde(default = "default_confirmation_buttons_rows")]
+    pub confirmation_buttons_rows: Vec<String>,
+    #[serde(default = "default_confirmation_confirm_buttons")]
+    pub confirmation_confirm_buttons: Vec<String>,
+    #[serde(default = "default_confirmation_cancel_buttons")]
+    pub confirmation_cancel_buttons: Vec<String>,
+    #[serde(default = "default_confirmation_card_titles")]
+    pub confirmation_card_titles: Vec<String>,
+    #[serde(default = "default_confirmation_card_bodies")]
+    pub confirmation_card_bodies: Vec<String>,
+    #[serde(default = "default_confirmation_exclude_containers")]
+    pub confirmation_exclude_containers: Vec<String>,
+    #[serde(default = "default_confirmation_confirm_labels")]
+    pub confirmation_confirm_labels: Vec<String>,
+    #[serde(default = "default_confirmation_cancel_labels")]
+    pub confirmation_cancel_labels: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

@@ -19,7 +19,8 @@ gemini-web-acp.exe (Rust)
 
 ### 核心特性
 
-- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.7.0)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.8.0)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **交互式确认卡片 ↔ Orca 原生审批桥接（v0.8）**：当 Gemini Web（尤其是 `Task` 模式）弹出操作确认卡片（`[ Cancel ] [ Confirm ]`，如写入文件、发送消息、运行工具等）时，自动拦截并通过标准 ACP 反向 RPC `session/request_permission` 推送到 Orca 原生审批卡片，支持 **Confirm（自动点击网页确认并继续流式输出）**、**Cancel（自动点击取消）** 或 **Show Chrome（立即唤出专属 Chrome 窗口供人工审阅）**，带卡片指纹防重复、超时安全保护与 `session/cancel` 实时中断。
 - **默认开启 Gemini Web `Task` 模式（v0.7）**：新建会话默认在 `https://gemini.google.com/app` 自动切换到 **`Task`** 模式（支持在 `Chat | Task` 切换器无焦点点击校验），同时可通过 `--session-mode <task|chat>`、`GEMINI_WEB_ACP_SESSION_MODE`、`config.json`（`default_session_mode`）或 ACP `configOptions`（`session_mode`）随时切换回 `Chat` 模式；历史 `/app/<id>` 会话无缝续聊且保持向后兼容。
 - **Gemini Web 用量监控与 Orca 状态栏插件（v0.6）**：内置 `gemini-web-acp usage [--json] [--cached]` 子命令，通过后台临时标签抓取 `https://gemini.google.com/usage`（支持 5 小时当前用量、每周限额、重置时间与 `Extra usage`，自动原子缓存到 `%LOCALAPPDATA%\gemini-web-acp\usage.json` 且永不自动拉起 Chrome 或残留临时标签）；附带官方 Orca Manifest v2 插件 [orca-plugin/](orca-plugin/)，在 Orca 左下角状态栏与内置用量并排显示实时百分比，悬停查看详情、点击展开侧栏面板并触发刷新。
 - **零手动启动与免防火墙弹窗（v0.2 / v0.5）**：若开启会话时 Chrome CDP 未运行，默认自动通过跨进程锁 (`chrome-launch.lock`) 在后台无任务栏拉起专属 Chrome（端口探测通过只读 Windows `GetExtendedTcpTable` + 仅回环检测完成，绝不绑定 `0.0.0.0`，彻底消除 Windows Defender 防火墙弹窗；冲突时自动从 `9223` 起递增并写入 `config.json`）；如遇 `401` 需登录自动唤出窗口。可通过 `--no-auto-launch` 或 `GEMINI_WEB_ACP_AUTO_LAUNCH=0` 关闭。

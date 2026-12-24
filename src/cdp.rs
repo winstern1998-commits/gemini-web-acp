@@ -85,6 +85,18 @@ impl CdpClient {
         Ok(())
     }
 
+    pub async fn activate_tab(&self, target_id: &str) -> Result<(), String> {
+        let ver = self.version().await?;
+        if ver.web_socket_debugger_url.is_empty() {
+            return Err("CDP /json/version did not return webSocketDebuggerUrl".to_string());
+        }
+        let mut browser = CdpConnection::connect(&ver.web_socket_debugger_url).await?;
+        browser
+            .call("Target.activateTarget", json!({ "targetId": target_id }))
+            .await?;
+        Ok(())
+    }
+
     pub async fn connect_to_target(&self, target_id: &str) -> Result<CdpConnection, String> {
         let targets = self.list_targets().await?;
         let ws_url = targets

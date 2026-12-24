@@ -3,16 +3,21 @@ use crate::gemini_web::{GeminiError, GeminiWebManager};
 use crate::selectors::SelectorsConfig;
 use crate::session::{now_secs, SessionStore, TurnRecord};
 use crate::skills_index::{discover_skills_with_bot, DEFAULT_MAX_SKILLS};
-use crate::state_machine::CaptureEvent;
+use crate::state_machine::{CaptureEvent, ConfirmationCard, PermissionDecision};
 use crate::workspace_context::{OrcaHostEnv, WorkspaceContextsConfig};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use uuid::Uuid;
+
+pub const PERM_OPTION_CONFIRM: &str = "confirm";
+pub const PERM_OPTION_CANCEL: &str = "cancel";
+pub const PERM_OPTION_SHOW_CHROME: &str = "show_chrome";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageAttachment {
@@ -148,6 +153,163 @@ impl ActiveCancelRegistry {
     }
 }
 
+/// Canonicalizes a JSON-RPC `id` (string or number) into a stable HashMap key.
+pub fn rpc_id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::String(s) => Some(format!("s:{}", s)),
+        Value::Number(n) => Some(format!("n:{}", n)),
+        _ => None,
+    }
+}
+
+/// Tracks outbound agent->client JSON-RPC requests awaiting client responses over stdin.
+#[derive(Debug, Default)]
+pub struct PendingResponseRegistry {
+    pending: HashMap<String, oneshot::Sender<Result<Value, Value>>>,
+}
+
+impl PendingResponseRegistry {
+    pub fn register(&mut self, id: &Value) -> Option<oneshot::Receiver<Result<Value, Value>>> {
+        let key = rpc_id_key(id)?;
+        let (tx, rx) = oneshot::channel();
+        self.pending.insert(key, tx);
+        Some(rx)
+    }
+
+    pub fn resolve(&mut self, id: &Value, outcome: Result<Value, Value>) -> bool {
+        let Some(key) = rpc_id_key(id) else {
+            return false;
+        };
+        if let Some(tx) = self.pending.remove(&key) {
+            let _ = tx.send(outcome);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove(&mut self, id: &Value) -> bool {
+        let Some(key) = rpc_id_key(id) else {
+            return false;
+        };
+        self.pending.remove(&key).is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+/// Parse Orca's ACP v1 `session/request_permission` response payload into `PermissionDecision`.
+pub fn parse_permission_outcome(result: &Value) -> PermissionDecision {
+    let Some(outcome_obj) = result.get("outcome").and_then(|v| v.as_object()) else {
+        return PermissionDecision::Cancelled;
+    };
+    let outcome_kind = outcome_obj
+        .get("outcome")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    match outcome_kind {
+        "selected" => match outcome_obj.get("optionId").and_then(|v| v.as_str()) {
+            Some(PERM_OPTION_CONFIRM) => PermissionDecision::Confirm,
+            Some(PERM_OPTION_CANCEL) => PermissionDecision::Cancel,
+            Some(PERM_OPTION_SHOW_CHROME) => PermissionDecision::ShowChrome,
+            _ => PermissionDecision::Cancel,
+        },
+        "cancelled" => PermissionDecision::Cancelled,
+        _ => PermissionDecision::Cancelled,
+    }
+}
+
+pub fn infer_confirmation_tool_kind(card: &ConfirmationCard) -> &'static str {
+    let combined = format!("{} {}", card.title, card.summary).to_lowercase();
+    if combined.contains("delete") || combined.contains("remove") || combined.contains("删除") {
+        "delete"
+    } else if combined.contains("move") || combined.contains("rename") || combined.contains("移动") {
+        "move"
+    } else if combined.contains("edit")
+        || combined.contains("write")
+        || combined.contains("update")
+        || combined.contains("document")
+        || combined.contains("docs")
+        || combined.contains("编辑")
+        || combined.contains("写入")
+        || combined.contains("更新")
+        || combined.contains("修改")
+    {
+        "edit"
+    } else if combined.contains("send")
+        || combined.contains("email")
+        || combined.contains("gmail")
+        || combined.contains("run")
+        || combined.contains("execute")
+        || combined.contains("发送")
+        || combined.contains("执行")
+    {
+        "execute"
+    } else {
+        "other"
+    }
+}
+
+pub fn build_request_permission_params(
+    session_id: &str,
+    tool_call_id: &str,
+    card: &ConfirmationCard,
+) -> Value {
+    let kind = infer_confirmation_tool_kind(card);
+    let mut tool_call = json!({
+        "toolCallId": tool_call_id,
+        "title": card.title,
+        "kind": kind,
+        "status": "pending",
+    });
+    if !card.summary.is_empty() {
+        tool_call["rawInput"] = json!({
+            "title": card.title,
+            "summary": card.summary,
+        });
+        tool_call["content"] = json!([
+            {
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": card.summary,
+                }
+            }
+        ]);
+    }
+    json!({
+        "sessionId": session_id,
+        "toolCall": tool_call,
+        "options": [
+            {
+                "optionId": PERM_OPTION_CONFIRM,
+                "name": "确认执行 (Confirm)",
+                "kind": "allow_once"
+            },
+            {
+                "optionId": PERM_OPTION_CANCEL,
+                "name": "取消 (Cancel)",
+                "kind": "reject_once"
+            },
+            {
+                "optionId": PERM_OPTION_SHOW_CHROME,
+                "name": "呼出 Chrome 手动处理",
+                "kind": "reject_once"
+            }
+        ]
+    })
+}
+
 pub struct AcpServer {
     config: AppConfig,
     workspace_contexts: Option<WorkspaceContextsConfig>,
@@ -155,6 +317,8 @@ pub struct AcpServer {
     store: Arc<Mutex<SessionStore>>,
     web: Option<Arc<GeminiWebManager>>,
     active_cancels: Arc<Mutex<ActiveCancelRegistry>>,
+    pending_responses: Arc<Mutex<PendingResponseRegistry>>,
+    next_outbound_id: AtomicU64,
     out_tx: mpsc::UnboundedSender<String>,
 }
 
@@ -248,6 +412,8 @@ pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
         store: Arc::new(Mutex::new(store)),
         web,
         active_cancels: Arc::new(Mutex::new(ActiveCancelRegistry::default())),
+        pending_responses: Arc::new(Mutex::new(PendingResponseRegistry::default())),
+        next_outbound_id: AtomicU64::new(1),
         out_tx,
     });
 
@@ -271,10 +437,14 @@ pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
         server.handle_message(msg).await;
     }
 
-    // Cancel any in-flight tasks on stdin EOF
+    // Cancel any in-flight tasks and unblock pending client requests on stdin EOF
     {
         let cancels = server.active_cancels.lock().await;
         cancels.cancel_all();
+    }
+    {
+        let mut pending = server.pending_responses.lock().await;
+        pending.clear();
     }
 
     drop(server);
@@ -288,9 +458,31 @@ impl AcpServer {
         let method = match msg.get("method").and_then(|m| m.as_str()) {
             Some(m) => m.to_string(),
             None => {
-                if let Some(req_id) = id {
+                // Bidirectional JSON-RPC 2.0 response from client (Orca) to an outbound request
+                // (e.g. `session/request_permission`): has `id` + `result`/`error` and no `method`.
+                let has_result = msg.get("result").is_some();
+                let has_error = msg.get("error").is_some();
+                if let Some(resp_id) = id {
+                    if has_result || has_error {
+                        let outcome = if let Some(err) = msg.get("error") {
+                            Err(err.clone())
+                        } else {
+                            Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                        };
+                        let resolved = {
+                            let mut pending = self.pending_responses.lock().await;
+                            pending.resolve(&resp_id, outcome)
+                        };
+                        if !resolved {
+                            eprintln!(
+                                "[gemini-web-acp] ignored unsolicited/late JSON-RPC response for id={}",
+                                resp_id
+                            );
+                        }
+                        return;
+                    }
                     self.send_error(
-                        req_id,
+                        resp_id,
                         -32600,
                         "Invalid Request: missing method".to_string(),
                         None,
@@ -695,6 +887,11 @@ impl AcpServer {
             let sid_for_events = rec.session_id.clone();
             let store_for_url = Arc::clone(&self.store);
             let sid_for_url = rec.session_id.clone();
+            let server_for_perm = Arc::clone(self);
+            let sid_for_perm = rec.session_id.clone();
+            let active_tool_calls: Arc<Mutex<Vec<(String, String)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let active_tool_calls_for_perm = Arc::clone(&active_tool_calls);
 
             let res = web
                 .run_prompt(
@@ -735,9 +932,100 @@ impl AcpServer {
                             });
                         });
                     },
+                    move |card, mut perm_cancel_rx| {
+                        let srv = Arc::clone(&server_for_perm);
+                        let sid = sid_for_perm.clone();
+                        let active_calls = Arc::clone(&active_tool_calls_for_perm);
+                        async move {
+                            // Close any earlier in-progress confirmation tool call before opening a new one
+                            {
+                                let mut calls = active_calls.lock().await;
+                                for (prev_id, prev_title) in calls.drain(..) {
+                                    srv.send_tool_call_update(
+                                        &sid,
+                                        &prev_id,
+                                        &prev_title,
+                                        "completed",
+                                        None,
+                                    );
+                                }
+                            }
+                            let tool_call_id = format!("confirm-{}", Uuid::new_v4().simple());
+                            srv.send_tool_call(&sid, &tool_call_id, &card);
+                            let decision = srv
+                                .send_request_permission(
+                                    &sid,
+                                    &tool_call_id,
+                                    &card,
+                                    &mut perm_cancel_rx,
+                                )
+                                .await;
+                            match decision {
+                                PermissionDecision::Confirm => {
+                                    srv.send_tool_call_update(
+                                        &sid,
+                                        &tool_call_id,
+                                        &card.title,
+                                        "in_progress",
+                                        Some("已确认，等待 Gemini 网页端执行..."),
+                                    );
+                                    srv.send_session_update(
+                                        &sid,
+                                        "agent_thought_chunk",
+                                        "已确认，等待 Gemini 网页端执行...\n",
+                                    );
+                                    let mut calls = active_calls.lock().await;
+                                    calls.push((tool_call_id, card.title.clone()));
+                                }
+                                PermissionDecision::Cancel => {
+                                    srv.send_tool_call_update(
+                                        &sid,
+                                        &tool_call_id,
+                                        &card.title,
+                                        "failed",
+                                        Some("已取消操作 (Cancel)"),
+                                    );
+                                }
+                                PermissionDecision::Cancelled => {
+                                    srv.send_tool_call_update(
+                                        &sid,
+                                        &tool_call_id,
+                                        &card.title,
+                                        "failed",
+                                        Some("已取消确认请求 (Cancelled)"),
+                                    );
+                                }
+                                PermissionDecision::ShowChrome => {
+                                    srv.send_tool_call_update(
+                                        &sid,
+                                        &tool_call_id,
+                                        &card.title,
+                                        "completed",
+                                        Some(
+                                            "已为你呼出 Chrome 窗口，请在网页端确认或取消该操作。",
+                                        ),
+                                    );
+                                }
+                            }
+                            decision
+                        }
+                    },
                 )
                 .await;
             drop(materialized);
+            {
+                let final_status = if res.is_ok() { "completed" } else { "failed" };
+                let mut calls = active_tool_calls.lock().await;
+                for (tc_id, tc_title) in calls.drain(..) {
+                    self.send_tool_call_update(
+                        &rec.session_id,
+                        &tc_id,
+                        &tc_title,
+                        final_status,
+                        None,
+                    );
+                }
+            }
             res
         } else {
             Err(GeminiError::Internal(
@@ -854,6 +1142,17 @@ impl AcpServer {
             .and_then(|v| v.parse().ok())
             .unwrap_or(60);
 
+        let trigger_mock_confirm = payload.text.contains("[mock-confirm]")
+            || std::env::var("GEMINI_WEB_ACP_MOCK_CONFIRM")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+
+        if trigger_mock_confirm {
+            return self
+                .run_mock_confirmation_prompt(session_id, model, delay_ms, cancel_rx)
+                .await;
+        }
+
         let thoughts = vec![
             format!("Reviewing request with {}...", model.display_name()),
             "[Tool] Http Only Sandbox Bridge".to_string(),
@@ -926,6 +1225,291 @@ impl AcpServer {
             thoughts,
             conversation_url: Some(format!("https://gemini.google.com/app/mock-{}", short_id)),
         })
+    }
+
+    async fn run_mock_confirmation_prompt(
+        &self,
+        session_id: &str,
+        model: ModelChoice,
+        delay_ms: u64,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> Result<crate::gemini_web::PromptRunResult, GeminiError> {
+        let mut thoughts = vec![format!(
+            "Reviewing Google Docs edit plan with {}...",
+            model.display_name()
+        )];
+        for step in &thoughts {
+            if *cancel_rx.borrow() {
+                return Err(GeminiError::Cancelled);
+            }
+            self.send_session_update(session_id, "agent_thought_chunk", &format!("{}\n", step));
+            if sleep_or_cancel(delay_ms, &mut cancel_rx).await {
+                return Err(GeminiError::Cancelled);
+            }
+        }
+
+        let plan_md = "### Suggested edits to shared document (changes attributed to you)\n\n1. 补充核心架构说明\n2. 新增第六节 Orca 接入指南";
+        self.send_session_update(session_id, "agent_message_chunk", plan_md);
+
+        let card = ConfirmationCard::new(
+            "Suggested edits to shared document (changes attributed to you)",
+            "Gemini 桥接自治模式标准化操作流程（SOP）\n1. 补充核心架构说明\n2. 新增第六节 Orca 接入指南",
+            "Confirm",
+            "Cancel",
+            Some("confirmation-primary-button-0".to_string()),
+            Some("confirmation-secondary-button-0".to_string()),
+        );
+        let tool_call_id = format!("confirm-{}", Uuid::new_v4().simple());
+        self.send_tool_call(session_id, &tool_call_id, &card);
+
+        let decision = self
+            .send_request_permission(session_id, &tool_call_id, &card, &mut cancel_rx)
+            .await;
+
+        let short_id: String = session_id.chars().take(8).collect();
+        let mock_url = Some(format!("https://gemini.google.com/app/mock-{}", short_id));
+
+        match decision {
+            PermissionDecision::Confirm => {
+                self.send_tool_call_update(
+                    session_id,
+                    &tool_call_id,
+                    &card.title,
+                    "in_progress",
+                    Some("已确认，等待 Gemini 网页端执行..."),
+                );
+                let confirm_thought = "已确认，等待 Gemini 网页端执行...";
+                thoughts.push(confirm_thought.to_string());
+                self.send_session_update(
+                    session_id,
+                    "agent_thought_chunk",
+                    &format!("{}\n", confirm_thought),
+                );
+                if sleep_or_cancel(delay_ms, &mut cancel_rx).await {
+                    self.send_tool_call_update(
+                        session_id,
+                        &tool_call_id,
+                        &card.title,
+                        "failed",
+                        Some("已取消操作"),
+                    );
+                    return Err(GeminiError::Cancelled);
+                }
+                let post_md = "已完成 Google Docs 更新。";
+                self.send_session_update(
+                    session_id,
+                    "agent_message_chunk",
+                    &format!("\n\n{}", post_md),
+                );
+                self.send_tool_call_update(
+                    session_id,
+                    &tool_call_id,
+                    &card.title,
+                    "completed",
+                    Some(post_md),
+                );
+                Ok(crate::gemini_web::PromptRunResult {
+                    full_markdown: format!("{}\n\n{}", plan_md, post_md),
+                    thoughts,
+                    conversation_url: mock_url,
+                })
+            }
+            PermissionDecision::Cancel => {
+                self.send_tool_call_update(
+                    session_id,
+                    &tool_call_id,
+                    &card.title,
+                    "failed",
+                    Some("已取消操作 (Cancel)"),
+                );
+                Ok(crate::gemini_web::PromptRunResult {
+                    full_markdown: plan_md.to_string(),
+                    thoughts,
+                    conversation_url: mock_url,
+                })
+            }
+            PermissionDecision::ShowChrome => {
+                let note = "已为你呼出 Chrome 窗口，请在网页端确认或取消该操作。";
+                self.send_tool_call_update(
+                    session_id,
+                    &tool_call_id,
+                    &card.title,
+                    "completed",
+                    Some(note),
+                );
+                self.send_session_update(
+                    session_id,
+                    "agent_message_chunk",
+                    &format!("\n\n{}", note),
+                );
+                Ok(crate::gemini_web::PromptRunResult {
+                    full_markdown: format!("{}\n\n{}", plan_md, note),
+                    thoughts,
+                    conversation_url: mock_url,
+                })
+            }
+            PermissionDecision::Cancelled => {
+                self.send_tool_call_update(
+                    session_id,
+                    &tool_call_id,
+                    &card.title,
+                    "failed",
+                    Some("已取消确认请求 (Cancelled)"),
+                );
+                Err(GeminiError::Cancelled)
+            }
+        }
+    }
+
+    pub async fn send_request_permission(
+        &self,
+        session_id: &str,
+        tool_call_id: &str,
+        card: &ConfirmationCard,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> PermissionDecision {
+        if *cancel_rx.borrow() {
+            return PermissionDecision::Cancelled;
+        }
+
+        let seq = self.next_outbound_id.fetch_add(1, Ordering::Relaxed);
+        let req_id = Value::String(format!("perm-{}", seq));
+        let rx = {
+            let mut pending = self.pending_responses.lock().await;
+            match pending.register(&req_id) {
+                Some(rx) => rx,
+                None => return PermissionDecision::Cancelled,
+            }
+        };
+
+        let params = build_request_permission_params(session_id, tool_call_id, card);
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/request_permission",
+            "params": params
+        });
+        let Ok(line) = serde_json::to_string(&req) else {
+            let mut pending = self.pending_responses.lock().await;
+            pending.remove(&req_id);
+            return PermissionDecision::Cancelled;
+        };
+        if self.out_tx.send(line).is_err() {
+            let mut pending = self.pending_responses.lock().await;
+            pending.remove(&req_id);
+            return PermissionDecision::Cancelled;
+        }
+
+        let decision = tokio::select! {
+            resp = rx => {
+                match resp {
+                    Ok(Ok(result)) => parse_permission_outcome(&result),
+                    Ok(Err(err)) => {
+                        eprintln!(
+                            "[gemini-web-acp] session/request_permission returned JSON-RPC error: {}",
+                            err
+                        );
+                        PermissionDecision::Cancelled
+                    }
+                    Err(_) => PermissionDecision::Cancelled,
+                }
+            }
+            changed = cancel_rx.changed() => {
+                let mut pending = self.pending_responses.lock().await;
+                pending.remove(&req_id);
+                drop(pending);
+                self.send_cancel_request(&req_id);
+                let _ = changed;
+                PermissionDecision::Cancelled
+            }
+        };
+
+        // Defensive cleanup in case rx resolved/dropped unexpectedly
+        {
+            let mut pending = self.pending_responses.lock().await;
+            pending.remove(&req_id);
+        }
+
+        decision
+    }
+
+    fn send_cancel_request(&self, request_id: &Value) {
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancel_request",
+            "params": {
+                "requestId": request_id
+            }
+        });
+        if let Ok(line) = serde_json::to_string(&notif) {
+            let _ = self.out_tx.send(line);
+        }
+    }
+
+    fn send_tool_call(&self, session_id: &str, tool_call_id: &str, card: &ConfirmationCard) {
+        let mut update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": tool_call_id,
+            "title": card.title,
+            "name": card.title,
+            "kind": infer_confirmation_tool_kind(card),
+            "status": "pending",
+        });
+        if !card.summary.is_empty() {
+            update["rawInput"] = json!({
+                "title": card.title,
+                "summary": card.summary,
+            });
+        }
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": update
+            }
+        });
+        if let Ok(line) = serde_json::to_string(&notif) {
+            let _ = self.out_tx.send(line);
+        }
+    }
+
+    fn send_tool_call_update(
+        &self,
+        session_id: &str,
+        tool_call_id: &str,
+        title: &str,
+        status: &str,
+        output_text: Option<&str>,
+    ) {
+        let mut update = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": tool_call_id,
+            "title": title,
+            "status": status,
+        });
+        if let Some(txt) = output_text {
+            update["content"] = json!([
+                {
+                    "type": "content",
+                    "content": {
+                        "type": "text",
+                        "text": txt
+                    }
+                }
+            ]);
+        }
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": update
+            }
+        });
+        if let Ok(line) = serde_json::to_string(&notif) {
+            let _ = self.out_tx.send(line);
+        }
     }
 
     fn send_session_update(&self, session_id: &str, update_type: &str, text: &str) {

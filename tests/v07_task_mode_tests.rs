@@ -36,7 +36,11 @@ fn read_until_id(reader: &mut BufReader<std::process::ChildStdout>, target_id: i
 
 #[test]
 fn version_string_reports_v070_and_orca_compat() {
-    assert_eq!(version_string(), "0.68.0 (gemini-web-acp 0.7.0)");
+    assert_eq!(
+        version_string(),
+        format!("0.68.0 (gemini-web-acp {})", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(version_string(), "0.68.0 (gemini-web-acp 0.8.0)");
 }
 
 #[test]
@@ -254,11 +258,13 @@ fn task_mode_selectors_and_dom_completion_state_machine() {
         auth_blocked: None,
         is_generating: true,
         completion_confirmed: Some(false),
+        turn_id: None,
         thought_heading: Some("Thinking it through…".to_string()),
         thought_items: vec!["Inspecting workspace via Bridge".to_string()],
         thought_complete: false,
         response_html: String::new(),
         response_blocks_html: vec![],
+        active_confirmation_card: None,
     };
     match machine.step(&thinking_snap) {
         StepOutcome::Continue(events) => {
@@ -274,6 +280,7 @@ fn task_mode_selectors_and_dom_completion_state_machine() {
         auth_blocked: None,
         is_generating: false,
         completion_confirmed: Some(true),
+        turn_id: Some("r_task_001".to_string()),
         thought_heading: None,
         thought_items: vec![],
         thought_complete: true,
@@ -282,6 +289,7 @@ fn task_mode_selectors_and_dom_completion_state_machine() {
         response_blocks_html: vec![
             "<p><span>TASK_DOM_OK</span></p>".to_string(),
         ],
+        active_confirmation_card: None,
     };
     let mut final_md = None;
     for _ in 0..5 {
