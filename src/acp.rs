@@ -698,10 +698,14 @@ impl AcpServer {
                                 );
                             }
                             if !turn.assistant.is_empty() {
+                                let assistant_md =
+                                    crate::markdown::unwrap_google_links_in_markdown(
+                                        &turn.assistant,
+                                    );
                                 self.send_session_update(
                                     &rec.session_id,
                                     "agent_message_chunk",
-                                    &turn.assistant,
+                                    &assistant_md,
                                 );
                             }
                         }
