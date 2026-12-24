@@ -27,6 +27,9 @@ pub fn html_to_markdown(html: &str) -> String {
 struct RenderCtx {
     out: String,
     in_pre: bool,
+    in_bold: bool,
+    in_italic: bool,
+    in_strike: bool,
     preserve_leading_space: bool,
     list_stack: Vec<ListKind>,
     blockquote_depth: usize,
@@ -168,13 +171,25 @@ fn render_element(el: &Element, ctx: &mut RenderCtx) {
             ctx.out.push_str("---\n\n");
         }
         "strong" | "b" => {
-            emit_inline_wrapper(&el.children, "**", ctx);
+            if ctx.in_bold {
+                render_nodes(&el.children, ctx);
+            } else {
+                emit_inline_wrapper(&el.children, "**", InlineStyle::Bold, ctx);
+            }
         }
         "em" | "i" => {
-            emit_inline_wrapper(&el.children, "*", ctx);
+            if ctx.in_italic {
+                render_nodes(&el.children, ctx);
+            } else {
+                emit_inline_wrapper(&el.children, "*", InlineStyle::Italic, ctx);
+            }
         }
         "del" | "s" | "strike" => {
-            emit_inline_wrapper(&el.children, "~~", ctx);
+            if ctx.in_strike {
+                render_nodes(&el.children, ctx);
+            } else {
+                emit_inline_wrapper(&el.children, "~~", InlineStyle::Strike, ctx);
+            }
         }
         "code" => {
             if ctx.in_pre {
@@ -209,13 +224,7 @@ fn render_element(el: &Element, ctx: &mut RenderCtx) {
         "blockquote" => {
             ensure_blank_line(ctx);
             ctx.blockquote_depth += 1;
-            let mut sub = RenderCtx {
-                out: String::new(),
-                in_pre: false,
-                preserve_leading_space: false,
-                list_stack: Vec::new(),
-                blockquote_depth: 0,
-            };
+            let mut sub = RenderCtx::default();
             render_nodes(&el.children, &mut sub);
             ctx.blockquote_depth -= 1;
             let inner = normalize_markdown(&sub.out);
@@ -570,8 +579,58 @@ fn collect_table_rows(el: &Element, in_thead: bool, out: &mut Vec<(bool, Vec<Str
     }
 }
 
-fn emit_inline_wrapper(children: &[Node], marker: &str, ctx: &mut RenderCtx) {
-    let inner = render_inline_fragment(children);
+#[derive(Clone, Copy)]
+enum InlineStyle {
+    Bold,
+    Italic,
+    Strike,
+}
+
+fn is_cjk_or_ascii_punct(ch: char) -> bool {
+    ch.is_ascii_punctuation()
+        || matches!(
+            ch,
+            '（' | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '，'
+                | '。'
+                | '、'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '—'
+                | '…'
+        )
+}
+
+fn emit_inline_wrapper(
+    children: &[Node],
+    marker: &str,
+    style: InlineStyle,
+    ctx: &mut RenderCtx,
+) {
+    let mut sub = RenderCtx {
+        preserve_leading_space: true,
+        in_bold: ctx.in_bold || matches!(style, InlineStyle::Bold),
+        in_italic: ctx.in_italic || matches!(style, InlineStyle::Italic),
+        in_strike: ctx.in_strike || matches!(style, InlineStyle::Strike),
+        ..Default::default()
+    };
+    render_nodes(children, &mut sub);
+    let inner = sub.out;
+
     let leading_space = inner.starts_with(char::is_whitespace);
     let trailing_space = inner.ends_with(char::is_whitespace);
     let trimmed = inner.trim();
@@ -602,6 +661,11 @@ fn emit_inline_wrapper(children: &[Node], marker: &str, ctx: &mut RenderCtx) {
             ctx.out.push(' ');
         }
         return;
+    } else if let (Some(prev), Some(first)) = (ctx.out.chars().last(), trimmed.chars().next()) {
+        // CommonMark flanking guard: opening `**` before punctuation must be preceded by whitespace or punctuation
+        if is_cjk_or_ascii_punct(first) && !prev.is_whitespace() && !is_cjk_or_ascii_punct(prev) {
+            ctx.out.push(' ');
+        }
     }
 
     ctx.out.push_str(marker);

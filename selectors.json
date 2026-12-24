@@ -146,6 +146,13 @@
     "bard-avatar[is-loading='true']",
     ".loading-spinner"
   ],
+  "completion_indicators": [
+    "[data-testid='chat-response-action-bar']",
+    "[data-test-id='chat-response-action-bar']",
+    "[data-testid='response-copy-button']",
+    "button[aria-label='Copy response']",
+    "message-actions"
+  ],
   "auth_url_patterns": [
     "accounts.google.com",
     "/ServiceLogin",

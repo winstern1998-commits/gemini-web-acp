@@ -3,6 +3,7 @@ use crate::markdown::html_to_markdown;
 use std::collections::HashSet;
 
 pub const DEFAULT_STABLE_POLLS: usize = 3;
+pub const DEFAULT_UNCONFIRMED_SETTLE_POLLS: usize = 15;
 pub const DEFAULT_EMPTY_GRACE_POLLS: usize = 25;
 
 #[derive(Debug, Clone, Default)]
@@ -10,6 +11,10 @@ pub struct DomSnapshot {
     pub url: String,
     pub auth_blocked: Option<String>,
     pub is_generating: bool,
+    /// Positive completion confirmation from the DOM (e.g. response action bar visible
+    /// and `data-turn-status="settled"`). `None` means unknown/legacy snapshot;
+    /// `Some(false)` requires an extended stability window to prevent mid-table cutoff.
+    pub completion_confirmed: Option<bool>,
     pub thought_heading: Option<String>,
     /// Ordered timeline items (thought step lines and tool connector badges).
     pub thought_items: Vec<String>,
@@ -42,6 +47,7 @@ pub enum StepOutcome {
 pub struct ResponseCaptureMachine {
     delivery_mode: DeliveryMode,
     stable_polls_required: usize,
+    unconfirmed_settle_polls: usize,
     empty_grace_polls: usize,
     seen_thoughts: HashSet<String>,
     emitted_thoughts: Vec<String>,
@@ -68,6 +74,7 @@ impl ResponseCaptureMachine {
         Self {
             delivery_mode,
             stable_polls_required: stable_polls_required.max(1),
+            unconfirmed_settle_polls: DEFAULT_UNCONFIRMED_SETTLE_POLLS,
             empty_grace_polls: DEFAULT_EMPTY_GRACE_POLLS,
             seen_thoughts: HashSet::new(),
             emitted_thoughts: Vec::new(),
@@ -213,10 +220,12 @@ impl ResponseCaptureMachine {
             }
         }
 
-        let required_polls = if has_markdown {
-            self.stable_polls_required
-        } else {
+        let required_polls = if !has_markdown {
             self.empty_grace_polls
+        } else if snapshot.completion_confirmed == Some(false) {
+            self.unconfirmed_settle_polls
+        } else {
+            self.stable_polls_required
         };
 
         if has_meaningful_output && self.stable_poll_count >= required_polls {

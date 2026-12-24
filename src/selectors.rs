@@ -4,6 +4,16 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SELECTORS_JSON: &str = include_str!("../selectors.json");
 
+fn default_completion_indicators() -> Vec<String> {
+    vec![
+        "[data-testid='chat-response-action-bar']".to_string(),
+        "[data-test-id='chat-response-action-bar']".to_string(),
+        "[data-testid='response-copy-button']".to_string(),
+        "button[aria-label='Copy response']".to_string(),
+        "message-actions".to_string(),
+    ]
+}
+
 fn default_response_exclude_selectors() -> Vec<String> {
     vec![
         "[data-hide-from-message-actions]".to_string(),
@@ -50,6 +60,8 @@ pub struct SelectorsConfig {
     pub response_exclude_selectors: Vec<String>,
     #[serde(default)]
     pub streaming_indicators: Vec<String>,
+    #[serde(default = "default_completion_indicators")]
+    pub completion_indicators: Vec<String>,
     #[serde(default)]
     pub auth_url_patterns: Vec<String>,
     #[serde(default)]

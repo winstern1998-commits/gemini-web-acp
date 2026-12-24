@@ -165,6 +165,25 @@ fn preserves_inline_whitespace_and_prevents_quadruple_asterisk_artifacts() {
     // 4. Adjacent span/code/strong nodes preserve whitespace
     let html4 = r#"<p><span>Node</span> <code>dorm-nas</code> <strong>online</strong></p>"#;
     assert_eq!(html_to_markdown(html4), "Node `dorm-nas` **online**");
+
+    // 5. Exact live Turn 3 HTML from Gemini Web (CJK bold + parentheses/enumeration punctuation)
+    let turn3 = r#"<p dir="ltr"><span>当前节点列表与刚才一致，共 <b>7 个节点</b>（<b>3 个在线</b>、<b>4 个离线</b>）：</span></p>"#;
+    let md_t3 = html_to_markdown(turn3);
+    assert!(!md_t3.contains("****"), "found **** in turn3: {:?}", md_t3);
+    assert_eq!(
+        md_t3,
+        "当前节点列表与刚才一致，共 **7 个节点**（**3 个在线**、**4 个离线**）："
+    );
+
+    // 6. Live streaming data-stream-chunk spans + nested <b> tags must never emit ****
+    let streamed_chunks = r#"<p><span><span data-stream-chunk="0">当前共 </span><span data-stream-chunk="1"><b>7</b></span><span data-stream-chunk="2"><b>个节点</b></span>（<b><b>3个在线</b></b>、<b>4个离线</b>）：</span></p>"#;
+    let md_sc = html_to_markdown(streamed_chunks);
+    assert!(!md_sc.contains("****"), "found **** in streamed chunks: {:?}", md_sc);
+    assert_eq!(md_sc, "当前共 **7个节点**（**3个在线**、**4个离线**）：");
+
+    // 7. CommonMark flanking guard when bold starts with CJK punctuation after a CJK char
+    let punct_bold = r#"<p>共<b>（3个在线）</b>测试</p>"#;
+    assert_eq!(html_to_markdown(punct_bold), "共 **（3个在线）**测试");
 }
 
 #[test]

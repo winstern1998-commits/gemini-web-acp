@@ -731,18 +731,26 @@ impl GeminiWebManager {
                     }} catch (_) {{}}
                 }}
 
-                // 3. Generating status: stop button, streaming indicators, unsettled new turn, or newTurn without body yet
+                // 3. Generating & positive completion status:
+                // stop button, streaming indicators, unsettled new turn, or newTurn without body yet.
+                // Positive completion: response action bar / copy button visible (and data-turn-status==='settled' when present).
                 const stopBtn = findFirstVisible(cfg.stop_button);
                 const streamInd = findFirstVisible(cfg.streaming_indicators);
                 const newTurnStatus = newTurn ? (newTurn.getAttribute('data-turn-status') || '') : '';
-                const turnNotSettled = !!(newTurn && newTurnStatus && newTurnStatus.toLowerCase() !== 'settled');
+                const hasTurnStatusAttr = !!(newTurn && newTurn.hasAttribute('data-turn-status'));
+                const turnSettled = hasTurnStatusAttr && newTurnStatus.toLowerCase() === 'settled';
+                const turnNotSettled = hasTurnStatusAttr && !turnSettled;
                 const bodyEl = newTurn
                     ? (newTurn.querySelector('[data-model-response-turn-id]')
                         || newTurn.querySelector('message-content .markdown')
                         || newTurn.querySelector('.markdown-main-panel')
                         || newTurn.querySelector('.markdown'))
                     : null;
-                const awaitingBody = !!(newTurn && !bodyEl && newTurnStatus.toLowerCase() !== 'settled');
+                const awaitingBody = !!(newTurn && !bodyEl && !turnSettled);
+                const hasCompletionBar = !!(newTurn && findFirstVisible(cfg.completion_indicators, newTurn));
+                const completionConfirmed = newTurn
+                    ? (hasTurnStatusAttr ? (turnSettled && hasCompletionBar) : hasCompletionBar)
+                    : null;
                 const isGenerating = !!(stopBtn || streamInd || turnNotSettled || awaitingBody);
 
                 // 4. Phase 1: Thinking / hidden tool timeline (strictly scoped to newTurn!)
@@ -896,6 +904,7 @@ impl GeminiWebManager {
                     url,
                     authBlocked,
                     isGenerating,
+                    completionConfirmed,
                     thoughtHeading,
                     thoughtItems,
                     thoughtComplete,
@@ -928,6 +937,7 @@ fn parse_snapshot_value(val: &Value) -> DomSnapshot {
         .get("isGenerating")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let completion_confirmed = val.get("completionConfirmed").and_then(|v| v.as_bool());
     let thought_heading = val
         .get("thoughtHeading")
         .and_then(|v| v.as_str())
@@ -964,6 +974,7 @@ fn parse_snapshot_value(val: &Value) -> DomSnapshot {
         url,
         auth_blocked,
         is_generating,
+        completion_confirmed,
         thought_heading,
         thought_items,
         thought_complete,

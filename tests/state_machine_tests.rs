@@ -345,3 +345,79 @@ fn safe_block_boundary_streaming_seals_intro_and_emits_full_6x7_table_intact() {
         other => panic!("expected Done, got {:?}", other),
     }
 }
+
+#[test]
+fn mid_table_streaming_pause_without_completion_bar_does_not_truncate() {
+    let mut sm = ResponseCaptureMachine::with_stable_polls(DeliveryMode::Stream, 2);
+
+    let intro = r#"<p>当前节点列表与刚才一致，共 <b>7 个节点</b>（<b>3 个在线</b>、<b>4 个离线</b>）：</p>"#;
+    let partial_3_rows = r#"<table><thead><tr><th>节点 ID</th><th>状态</th><th>环境</th><th>目录</th><th>版本</th><th>心跳</th></tr></thead><tbody>
+        <tr><td><code>node-1</code></td><td>🟢 在线</td><td>Linux</td><td>/root</td><td>0.3.0</td><td>6s</td></tr>
+        <tr><td><code>node-2</code></td><td>🟢 在线</td><td>K8s</td><td>/root</td><td>0.3.0</td><td>17s</td></tr>
+        <tr><td><code>dorm-nas</code></td><td>🟢 在线</td><td>Linux</td><td></td><td></td><td></td></tr>
+    </tbody></table>"#;
+
+    // Poll 1: generating, intro + partial 3-row table -> intro emits, partial table stays buffered
+    let p1 = DomSnapshot {
+        is_generating: true,
+        completion_confirmed: Some(false),
+        response_blocks_html: vec![intro.to_string(), partial_3_rows.to_string()],
+        ..Default::default()
+    };
+    let out1 = sm.step(&p1);
+    assert_eq!(
+        out1,
+        StepOutcome::Continue(vec![CaptureEvent::MessageChunk(
+            "当前节点列表与刚才一致，共 **7 个节点**（**3 个在线**、**4 个离线**）：".to_string()
+        )])
+    );
+
+    // Polls 2..7: Brief mid-table pause where is_generating flickers false for 6 polls,
+    // BUT action bar / settled status is NOT present (completion_confirmed == Some(false)) -> MUST NOT finish!
+    let paused = DomSnapshot {
+        is_generating: false,
+        completion_confirmed: Some(false),
+        response_blocks_html: vec![intro.to_string(), partial_3_rows.to_string()],
+        ..Default::default()
+    };
+    for _ in 0..6 {
+        assert_eq!(
+            sm.step(&paused),
+            StepOutcome::Continue(vec![]),
+            "must NOT prematurely finish mid-table while completion_confirmed is false"
+        );
+    }
+
+    // Resume: full 7 rows + closing sentence arrive and completion_confirmed becomes Some(true)
+    let mut rows = String::new();
+    for i in 1..=7 {
+        rows.push_str(&format!(
+            "<tr><td><code>node-{i}</code></td><td>在线</td><td>Linux</td><td>/root</td><td>0.5.0</td><td>{i}s</td></tr>"
+        ));
+    }
+    let full_table = format!(
+        "<table><thead><tr><th>节点 ID</th><th>状态</th><th>环境</th><th>目录</th><th>版本</th><th>心跳</th></tr></thead><tbody>{}</tbody></table>",
+        rows
+    );
+    let closing = r#"<p>需要我对其中一个在线节点执行命令或排查服务状态吗？</p>"#;
+    let done_snap = DomSnapshot {
+        is_generating: false,
+        completion_confirmed: Some(true),
+        response_blocks_html: vec![intro.to_string(), full_table, closing.to_string()],
+        ..Default::default()
+    };
+    assert_eq!(sm.step(&done_snap), StepOutcome::Continue(vec![]));
+    match sm.step(&done_snap) {
+        StepOutcome::Done {
+            events,
+            full_markdown,
+            ..
+        } => {
+            assert_eq!(events.len(), 2, "table + closing block should both emit");
+            assert!(full_markdown.contains("| `node-7` |"));
+            assert!(full_markdown.contains("需要我对其中一个在线节点执行命令或排查服务状态吗？"));
+            assert!(!full_markdown.contains("****"));
+        }
+        other => panic!("expected Done with full 7-row table, got {:?}", other),
+    }
+}
