@@ -1,0 +1,134 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_SELECTORS_JSON: &str = include_str!("../selectors.json");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectorsConfig {
+    #[serde(default)]
+    pub prompt_input: Vec<String>,
+    #[serde(default)]
+    pub send_button: Vec<String>,
+    #[serde(default)]
+    pub stop_button: Vec<String>,
+    #[serde(default)]
+    pub model_picker_button: Vec<String>,
+    #[serde(default)]
+    pub model_menu_items: Vec<String>,
+    #[serde(default)]
+    pub model_aliases: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub turn_containers: Vec<String>,
+    #[serde(default)]
+    pub thinking_container: Vec<String>,
+    #[serde(default)]
+    pub thinking_heading: Vec<String>,
+    #[serde(default)]
+    pub thinking_steps: Vec<String>,
+    #[serde(default)]
+    pub thinking_tool_badges: Vec<String>,
+    #[serde(default)]
+    pub thinking_complete_markers: Vec<String>,
+    #[serde(default)]
+    pub response_containers: Vec<String>,
+    #[serde(default)]
+    pub streaming_indicators: Vec<String>,
+    #[serde(default)]
+    pub auth_url_patterns: Vec<String>,
+    #[serde(default)]
+    pub auth_dom_selectors: Vec<String>,
+    #[serde(default)]
+    pub auth_text_markers: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedSelectors {
+    pub config: SelectorsConfig,
+    pub source: String,
+}
+
+impl SelectorsConfig {
+    pub fn embedded_default() -> Result<Self, String> {
+        serde_json::from_str(DEFAULT_SELECTORS_JSON)
+            .map_err(|e| format!("Failed to parse embedded selectors.json: {}", e))
+    }
+
+    pub fn load(explicit_path: Option<&Path>, data_dir: &Path) -> Result<LoadedSelectors, String> {
+        if let Some(path) = explicit_path {
+            let content = std::fs::read_to_string(path).map_err(|e| {
+                format!(
+                    "Failed to read selectors file '{}': {}",
+                    path.display(),
+                    e
+                )
+            })?;
+            let cfg: SelectorsConfig = serde_json::from_str(&content).map_err(|e| {
+                format!(
+                    "Failed to parse selectors JSON '{}': {}",
+                    path.display(),
+                    e
+                )
+            })?;
+            return Ok(LoadedSelectors {
+                config: cfg,
+                source: path.display().to_string(),
+            });
+        }
+
+        let user_override = data_dir.join("selectors.json");
+        if user_override.exists() {
+            let content = std::fs::read_to_string(&user_override).map_err(|e| {
+                format!(
+                    "Failed to read selectors override '{}': {}",
+                    user_override.display(),
+                    e
+                )
+            })?;
+            let cfg: SelectorsConfig = serde_json::from_str(&content).map_err(|e| {
+                format!(
+                    "Failed to parse selectors override '{}': {}",
+                    user_override.display(),
+                    e
+                )
+            })?;
+            return Ok(LoadedSelectors {
+                config: cfg,
+                source: user_override.display().to_string(),
+            });
+        }
+
+        // Also check LOCALAPPDATA default path if data_dir differs
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let appdata_override = PathBuf::from(local_app_data)
+                .join("gemini-web-acp")
+                .join("selectors.json");
+            if appdata_override != user_override && appdata_override.exists() {
+                let content = std::fs::read_to_string(&appdata_override).map_err(|e| {
+                    format!(
+                        "Failed to read selectors override '{}': {}",
+                        appdata_override.display(),
+                        e
+                    )
+                })?;
+                let cfg: SelectorsConfig = serde_json::from_str(&content).map_err(|e| {
+                    format!(
+                        "Failed to parse selectors override '{}': {}",
+                        appdata_override.display(),
+                        e
+                    )
+                })?;
+                return Ok(LoadedSelectors {
+                    config: cfg,
+                    source: appdata_override.display().to_string(),
+                });
+            }
+        }
+
+        let cfg = Self::embedded_default()?;
+        Ok(LoadedSelectors {
+            config: cfg,
+            source: "embedded default".to_string(),
+        })
+    }
+}

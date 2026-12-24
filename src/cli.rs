@@ -1,0 +1,248 @@
+use crate::config::{default_data_dir, AppConfig, DeliveryMode, ModelChoice, DEFAULT_CDP_URL};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Version,
+    Help,
+    Acp(AcpArgs),
+    LaunchChrome(LaunchChromeArgs),
+    Doctor(DoctorArgs),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpArgs {
+    pub approval_mode: Option<String>,
+    pub cdp_url: String,
+    pub delivery_mode: DeliveryMode,
+    pub default_model: ModelChoice,
+    pub selectors_path: Option<PathBuf>,
+    pub data_dir: PathBuf,
+    pub mock: bool,
+}
+
+impl From<AcpArgs> for AppConfig {
+    fn from(a: AcpArgs) -> Self {
+        Self {
+            cdp_url: a.cdp_url,
+            delivery_mode: a.delivery_mode,
+            default_model: a.default_model,
+            selectors_path: a.selectors_path,
+            data_dir: a.data_dir,
+            mock: a.mock,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchChromeArgs {
+    pub cdp_url: String,
+    pub data_dir: PathBuf,
+    pub chrome_path: Option<PathBuf>,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorArgs {
+    pub cdp_url: String,
+    pub selectors_path: Option<PathBuf>,
+    pub data_dir: PathBuf,
+}
+
+pub fn parse_args<I, S>(args: I) -> Result<Command, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let raw: Vec<String> = args.into_iter().map(Into::into).collect();
+    let tokens = if raw.is_empty() { &[][..] } else { &raw[1..] };
+
+    let env_cdp = std::env::var("GEMINI_WEB_ACP_CDP_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_CDP_URL.to_string());
+
+    let env_delivery = match std::env::var("GEMINI_WEB_ACP_DELIVERY_MODE") {
+        Ok(v) if !v.trim().is_empty() => DeliveryMode::parse(&v)?,
+        _ => DeliveryMode::Stream,
+    };
+
+    let env_model = match std::env::var("GEMINI_WEB_ACP_DEFAULT_MODEL") {
+        Ok(v) if !v.trim().is_empty() => ModelChoice::parse(&v)?,
+        _ => ModelChoice::Neon,
+    };
+
+    let mut cdp_url = env_cdp;
+    let mut delivery_mode = env_delivery;
+    let mut default_model = env_model;
+    let mut selectors_path: Option<PathBuf> = None;
+    let mut data_dir = default_data_dir();
+    let mut mock = false;
+    let mut acp_flag = false;
+    let mut approval_mode: Option<String> = None;
+    let mut chrome_path: Option<PathBuf> = None;
+    let mut launch_url = crate::config::GEMINI_APP_URL.to_string();
+    let mut subcommand: Option<String> = None;
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        match tok {
+            "-V" | "--version" => return Ok(Command::Version),
+            "-h" | "--help" => return Ok(Command::Help),
+            "--acp" | "--experimental-acp" => {
+                acp_flag = true;
+            }
+            "--mock" => {
+                mock = true;
+            }
+            "--approval-mode" => {
+                let val = next_val(tokens, &mut i, "--approval-mode")?;
+                approval_mode = Some(val);
+            }
+            "--cdp-url" => {
+                cdp_url = next_val(tokens, &mut i, "--cdp-url")?;
+            }
+            "--delivery-mode" => {
+                let val = next_val(tokens, &mut i, "--delivery-mode")?;
+                delivery_mode = DeliveryMode::parse(&val)?;
+            }
+            "--default-model" => {
+                let val = next_val(tokens, &mut i, "--default-model")?;
+                default_model = ModelChoice::parse(&val)?;
+            }
+            "--selectors" => {
+                let val = next_val(tokens, &mut i, "--selectors")?;
+                selectors_path = Some(PathBuf::from(val));
+            }
+            "--data-dir" => {
+                let val = next_val(tokens, &mut i, "--data-dir")?;
+                data_dir = PathBuf::from(val);
+            }
+            "--chrome-path" => {
+                let val = next_val(tokens, &mut i, "--chrome-path")?;
+                chrome_path = Some(PathBuf::from(val));
+            }
+            "--url" => {
+                launch_url = next_val(tokens, &mut i, "--url")?;
+            }
+            "launch-chrome" if subcommand.is_none() => {
+                subcommand = Some("launch-chrome".to_string());
+            }
+            "doctor" if subcommand.is_none() => {
+                subcommand = Some("doctor".to_string());
+            }
+            other => {
+                if let Some((flag, val)) = other.split_once('=') {
+                    match flag {
+                        "--approval-mode" => approval_mode = Some(val.to_string()),
+                        "--cdp-url" => cdp_url = val.to_string(),
+                        "--delivery-mode" => delivery_mode = DeliveryMode::parse(val)?,
+                        "--default-model" => default_model = ModelChoice::parse(val)?,
+                        "--selectors" => selectors_path = Some(PathBuf::from(val)),
+                        "--data-dir" => data_dir = PathBuf::from(val),
+                        "--chrome-path" => chrome_path = Some(PathBuf::from(val)),
+                        "--url" => launch_url = val.to_string(),
+                        _ => {
+                            eprintln!(
+                                "[gemini-web-acp] ignoring unknown passthrough flag: {}",
+                                other
+                            );
+                        }
+                    }
+                } else if other.starts_with('-') {
+                    // Gracefully ignore unknown Orca passthrough flags (and any non-flag value that follows)
+                    eprintln!(
+                        "[gemini-web-acp] ignoring unknown passthrough flag: {}",
+                        other
+                    );
+                    if i + 1 < tokens.len()
+                        && !tokens[i + 1].starts_with('-')
+                        && tokens[i + 1] != "launch-chrome"
+                        && tokens[i + 1] != "doctor"
+                    {
+                        i += 1;
+                    }
+                } else {
+                    eprintln!(
+                        "[gemini-web-acp] ignoring unknown positional arg: {}",
+                        other
+                    );
+                }
+            }
+        }
+        i += 1;
+    }
+
+    match subcommand.as_deref() {
+        Some("launch-chrome") => Ok(Command::LaunchChrome(LaunchChromeArgs {
+            cdp_url,
+            data_dir,
+            chrome_path,
+            url: launch_url,
+        })),
+        Some("doctor") => Ok(Command::Doctor(DoctorArgs {
+            cdp_url,
+            selectors_path,
+            data_dir,
+        })),
+        _ => {
+            if acp_flag || mock || tokens.is_empty() {
+                Ok(Command::Acp(AcpArgs {
+                    approval_mode,
+                    cdp_url,
+                    delivery_mode,
+                    default_model,
+                    selectors_path,
+                    data_dir,
+                    mock,
+                }))
+            } else {
+                Ok(Command::Acp(AcpArgs {
+                    approval_mode,
+                    cdp_url,
+                    delivery_mode,
+                    default_model,
+                    selectors_path,
+                    data_dir,
+                    mock,
+                }))
+            }
+        }
+    }
+}
+
+fn next_val(tokens: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    if *i + 1 >= tokens.len() {
+        return Err(format!("Missing value for {}", flag));
+    }
+    *i += 1;
+    Ok(tokens[*i].clone())
+}
+
+pub fn help_text() -> &'static str {
+    r#"gemini-web-acp - Wrap Gemini Web as an ACP v1 stdio JSON-RPC 2.0 agent
+
+USAGE:
+  gemini-web-acp --acp [OPTIONS]
+  gemini-web-acp launch-chrome [OPTIONS]
+  gemini-web-acp doctor [OPTIONS]
+  gemini-web-acp --version
+
+OPTIONS:
+  -V, --version                     Print Orca-compatible version string
+  -h, --help                        Print this help message
+      --acp                         Run ACP v1 stdio JSON-RPC 2.0 server
+      --approval-mode <MODE>        Accepted for Orca compatibility (ignored)
+      --cdp-url <URL>               Chrome CDP HTTP URL (default: http://127.0.0.1:9222, env: GEMINI_WEB_ACP_CDP_URL)
+      --delivery-mode <stream|final> Output delivery mode (default: stream, env: GEMINI_WEB_ACP_DELIVERY_MODE)
+      --default-model <helium|neon|carbon> Default Gemini Web model (default: neon, env: GEMINI_WEB_ACP_DEFAULT_MODEL)
+      --selectors <PATH>            Override DOM selectors JSON file
+      --data-dir <PATH>             Persistent data directory (default: %LOCALAPPDATA%\gemini-web-acp)
+      --mock                        Run built-in mock backend without Chrome
+
+SUBCOMMANDS:
+  launch-chrome                     Launch Chrome with persistent profile & remote debugging
+  doctor                            Check Chrome CDP connectivity, tabs, and login state
+"#
+}

@@ -1,0 +1,215 @@
+use crate::config::DeliveryMode;
+use crate::markdown::html_to_markdown;
+use std::collections::HashSet;
+
+pub const DEFAULT_STABLE_POLLS: usize = 3;
+
+#[derive(Debug, Clone, Default)]
+pub struct DomSnapshot {
+    pub url: String,
+    pub auth_blocked: Option<String>,
+    pub is_generating: bool,
+    pub thought_heading: Option<String>,
+    /// Ordered timeline items (thought step lines and tool connector badges).
+    pub thought_items: Vec<String>,
+    pub thought_complete: bool,
+    /// Raw HTML of the latest model response container.
+    pub response_html: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureEvent {
+    ThoughtChunk(String),
+    MessageChunk(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepOutcome {
+    Continue(Vec<CaptureEvent>),
+    Done {
+        events: Vec<CaptureEvent>,
+        full_markdown: String,
+        thoughts: Vec<String>,
+    },
+    AuthRequired(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ResponseCaptureMachine {
+    delivery_mode: DeliveryMode,
+    stable_polls_required: usize,
+    seen_thoughts: HashSet<String>,
+    emitted_thoughts: Vec<String>,
+    emitted_heading: Option<String>,
+    emitted_complete: bool,
+    emitted_markdown: String,
+    latest_markdown: String,
+    last_observed_signature: Option<(Vec<String>, String)>,
+    stable_poll_count: usize,
+    seen_activity: bool,
+}
+
+impl ResponseCaptureMachine {
+    pub fn new(delivery_mode: DeliveryMode) -> Self {
+        Self::with_stable_polls(delivery_mode, DEFAULT_STABLE_POLLS)
+    }
+
+    pub fn with_stable_polls(delivery_mode: DeliveryMode, stable_polls_required: usize) -> Self {
+        Self {
+            delivery_mode,
+            stable_polls_required: stable_polls_required.max(1),
+            seen_thoughts: HashSet::new(),
+            emitted_thoughts: Vec::new(),
+            emitted_heading: None,
+            emitted_complete: false,
+            emitted_markdown: String::new(),
+            latest_markdown: String::new(),
+            last_observed_signature: None,
+            stable_poll_count: 0,
+            seen_activity: false,
+        }
+    }
+
+    pub fn emitted_thoughts(&self) -> &[String] {
+        &self.emitted_thoughts
+    }
+
+    pub fn latest_markdown(&self) -> &str {
+        &self.latest_markdown
+    }
+
+    pub fn step(&mut self, snapshot: &DomSnapshot) -> StepOutcome {
+        if let Some(reason) = &snapshot.auth_blocked {
+            return StepOutcome::AuthRequired(reason.clone());
+        }
+
+        let mut events = Vec::new();
+
+        // Phase 1: Thinking / hidden tool timeline
+        if let Some(heading) = &snapshot.thought_heading {
+            let trimmed = heading.trim();
+            if !trimmed.is_empty() && self.emitted_heading.as_deref() != Some(trimmed) {
+                self.emitted_heading = Some(trimmed.to_string());
+                let key = normalize_thought_key(trimmed);
+                if self.seen_thoughts.insert(key) {
+                    let line = format!("{}\n", trimmed);
+                    self.emitted_thoughts.push(trimmed.to_string());
+                    events.push(CaptureEvent::ThoughtChunk(line));
+                    self.seen_activity = true;
+                }
+            }
+        }
+
+        for item in &snapshot.thought_items {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = normalize_thought_key(trimmed);
+            if self.seen_thoughts.insert(key) {
+                let line = format!("{}\n", trimmed);
+                self.emitted_thoughts.push(trimmed.to_string());
+                events.push(CaptureEvent::ThoughtChunk(line));
+                self.seen_activity = true;
+            }
+        }
+
+        if snapshot.thought_complete && !self.emitted_complete {
+            self.emitted_complete = true;
+            let key = normalize_thought_key("Complete");
+            if self.seen_thoughts.insert(key) {
+                self.emitted_thoughts.push("Complete".to_string());
+                events.push(CaptureEvent::ThoughtChunk("Complete\n".to_string()));
+                self.seen_activity = true;
+            }
+        }
+
+        // Phase 2: Answer generation
+        let new_markdown = if snapshot.response_html.trim().is_empty() {
+            String::new()
+        } else {
+            html_to_markdown(&snapshot.response_html)
+        };
+
+        if !new_markdown.is_empty() {
+            self.seen_activity = true;
+            self.latest_markdown = new_markdown.clone();
+
+            if self.delivery_mode == DeliveryMode::Stream {
+                if self.emitted_markdown.is_empty() {
+                    events.push(CaptureEvent::MessageChunk(new_markdown.clone()));
+                    self.emitted_markdown = new_markdown.clone();
+                } else if new_markdown.starts_with(&self.emitted_markdown)
+                    && new_markdown.len() > self.emitted_markdown.len()
+                {
+                    let delta = &new_markdown[self.emitted_markdown.len()..];
+                    events.push(CaptureEvent::MessageChunk(delta.to_string()));
+                    self.emitted_markdown = new_markdown.clone();
+                }
+                // Note: If DOM reflow mutated an earlier prefix so `starts_with` is false,
+                // we intentionally hold emission to prevent duplicate/garbled output.
+            }
+        }
+
+        if snapshot.is_generating {
+            self.seen_activity = true;
+            self.stable_poll_count = 0;
+            self.last_observed_signature =
+                Some((snapshot.thought_items.clone(), self.latest_markdown.clone()));
+            return StepOutcome::Continue(events);
+        }
+
+        // Not actively generating: track stabilization across consecutive polls
+        let current_sig = (snapshot.thought_items.clone(), self.latest_markdown.clone());
+        let has_meaningful_output = !self.latest_markdown.is_empty() || self.seen_activity;
+
+        if has_meaningful_output {
+            if self.last_observed_signature.as_ref() == Some(&current_sig) {
+                self.stable_poll_count += 1;
+            } else {
+                self.last_observed_signature = Some(current_sig);
+                self.stable_poll_count = 1;
+            }
+        }
+
+        if has_meaningful_output && self.stable_poll_count >= self.stable_polls_required {
+            match self.delivery_mode {
+                DeliveryMode::Final => {
+                    if !self.latest_markdown.is_empty() {
+                        events.push(CaptureEvent::MessageChunk(self.latest_markdown.clone()));
+                        self.emitted_markdown = self.latest_markdown.clone();
+                    }
+                }
+                DeliveryMode::Stream => {
+                    if !self.latest_markdown.is_empty() {
+                        if self.emitted_markdown.is_empty() {
+                            events.push(CaptureEvent::MessageChunk(self.latest_markdown.clone()));
+                            self.emitted_markdown = self.latest_markdown.clone();
+                        } else if self.latest_markdown.starts_with(&self.emitted_markdown)
+                            && self.latest_markdown.len() > self.emitted_markdown.len()
+                        {
+                            let tail = &self.latest_markdown[self.emitted_markdown.len()..];
+                            events.push(CaptureEvent::MessageChunk(tail.to_string()));
+                            self.emitted_markdown = self.latest_markdown.clone();
+                        }
+                    }
+                }
+            }
+
+            return StepOutcome::Done {
+                events,
+                full_markdown: self.latest_markdown.clone(),
+                thoughts: self.emitted_thoughts.clone(),
+            };
+        }
+
+        StepOutcome::Continue(events)
+    }
+}
+
+fn normalize_thought_key(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}

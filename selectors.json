@@ -1,0 +1,143 @@
+{
+  "prompt_input": [
+    "rich-textarea .ql-editor[contenteditable='true']",
+    "div.ql-editor[contenteditable='true']",
+    "rich-textarea [contenteditable='true']",
+    "[role='textbox'][contenteditable='true']",
+    "textarea[aria-label]"
+  ],
+  "send_button": [
+    "button.send-button",
+    "button[data-test-id='send-button']",
+    "button[aria-label*='Send']",
+    "button[aria-label*='Submit']",
+    "button[aria-label*='发送']",
+    ".send-button-container button"
+  ],
+  "stop_button": [
+    "button.stop-button",
+    "button[data-test-id='stop-button']",
+    "button[aria-label*='Stop']",
+    "button[aria-label*='停止']",
+    "button:has(.stop-icon)",
+    "button:has(mat-icon[fonticon='stop'])",
+    "button:has(mat-icon[data-mat-icon-name='stop'])"
+  ],
+  "model_picker_button": [
+    "bard-mode-switcher button",
+    "button[data-test-id='bard-mode-menu-button']",
+    "[data-test-id='model-selector'] button",
+    ".input-area-switch button",
+    "button.logo-pill-btn",
+    "button[aria-haspopup='menu'][aria-label*='model' i]",
+    "button[aria-haspopup='menu'][aria-label*='mode' i]"
+  ],
+  "model_menu_items": [
+    "button[role='menuitem']",
+    "button[role='menuitemradio']",
+    ".mat-mdc-menu-item",
+    "[data-test-id*='mode-option']",
+    "mat-option"
+  ],
+  "model_aliases": {
+    "helium": [
+      "helium",
+      "everyday help",
+      "fast"
+    ],
+    "neon": [
+      "neon",
+      "deeper analysis",
+      "thinking"
+    ],
+    "carbon": [
+      "carbon",
+      "code and complex",
+      "pro"
+    ]
+  },
+  "turn_containers": [
+    ".conversation-container",
+    "conversation-container",
+    "model-response"
+  ],
+  "thinking_container": [
+    "model-thoughts",
+    ".thoughts-container",
+    "[data-test-id='thoughts-container']",
+    ".thought-process",
+    ".thinking-timeline",
+    "thoughts-container"
+  ],
+  "thinking_heading": [
+    ".thoughts-header-button",
+    "[data-test-id='thoughts-header']",
+    ".thought-summary-heading",
+    "summary",
+    "h3",
+    "h4"
+  ],
+  "thinking_steps": [
+    "[data-test-id='thought-step']",
+    ".thought-step",
+    ".timeline-step",
+    ".thoughts-content p",
+    ".thoughts-content li",
+    ".markdown p",
+    ".markdown li"
+  ],
+  "thinking_tool_badges": [
+    "[data-test-id*='tool-badge']",
+    "[data-test-id*='extension-chip']",
+    ".tool-badge",
+    ".tool-connector-badge",
+    ".extension-chip",
+    ".connector-chip",
+    "mat-chip",
+    ".mdc-evolution-chip__text-label"
+  ],
+  "thinking_complete_markers": [
+    "Complete",
+    "Completed",
+    "完成"
+  ],
+  "response_containers": [
+    "model-response message-content .markdown",
+    "model-response .markdown-main-panel",
+    "message-content .markdown",
+    ".model-response-text .markdown",
+    ".response-content .markdown",
+    "structured-content-container .markdown"
+  ],
+  "streaming_indicators": [
+    ".response-streaming",
+    "[data-is-streaming='true']",
+    ".avatar_spinner_animation",
+    "bard-avatar[is-loading='true']",
+    ".loading-spinner"
+  ],
+  "auth_url_patterns": [
+    "accounts.google.com",
+    "/ServiceLogin",
+    "/v3/signin",
+    "/signin/v2",
+    "/challenge/",
+    "google.com/sorry"
+  ],
+  "auth_dom_selectors": [
+    "a[href*='accounts.google.com/ServiceLogin']",
+    "button[data-test-id='sign-in-button']",
+    "iframe[src*='recaptcha']",
+    "iframe[src*='challenges.cloudflare.com']",
+    "#captcha-form",
+    "form[action*='signin']"
+  ],
+  "auth_text_markers": [
+    "Sign in to continue",
+    "Verify it's you",
+    "verify you are human",
+    "Unusual traffic from your computer network",
+    "请登录",
+    "验证您的身份"
+  ]
+}
