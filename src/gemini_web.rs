@@ -1798,38 +1798,82 @@ impl GeminiWebManager {
                             try {{
                                 const h = thoughtRoot.querySelector(s);
                                 if (h) {{
-                                    const t = cleanText(h);
+                                    const t = cleanText(h)
+                                        .replace(/\b(?:keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less)\b/gi, '')
+                                        .replace(/\s+/g, ' ')
+                                        .trim();
                                     if (t) {{ thoughtHeading = t; break; }}
                                 }}
                             }} catch (_) {{}}
                         }}
 
-                        for (const s of cfg.thinking_tool_badges || []) {{
-                            try {{
-                                const badges = thoughtRoot.querySelectorAll(s);
-                                for (const b of badges) {{
-                                    const t = cleanText(b);
-                                    if (t) thoughtItems.push('[Tool] ' + t);
-                                }}
-                            }} catch (_) {{}}
+                        const completeMarkersLower = (cfg.thinking_complete_markers || ['Complete', 'Completed', '完成'])
+                            .map(m => (m || '').trim().toLowerCase())
+                            .filter(Boolean);
+
+                        // Always prioritize Task-mode ordered timeline steps (`[data-testid='spark-thinking-step']`),
+                        // even if an older user selectors.json override omitted them.
+                        const stepSelectors = [];
+                        for (const s of (cfg.thinking_steps || [])) {{
+                            if (s && !stepSelectors.includes(s)) stepSelectors.push(s);
+                        }}
+                        for (const req of ["[data-testid='spark-thinking-step']", "[data-test-id='spark-thinking-step']"]) {{
+                            if (!stepSelectors.includes(req)) stepSelectors.unshift(req);
                         }}
 
-                        for (const s of cfg.thinking_steps || []) {{
+                        let hasStructuredSteps = false;
+                        let hasStructuredToolSteps = false;
+                        for (const s of stepSelectors) {{
                             try {{
                                 const steps = thoughtRoot.querySelectorAll(s);
-                                for (const st of steps) {{
-                                    const t = cleanText(st);
-                                    if (t) thoughtItems.push(t);
+                                if (steps.length > 0) {{
+                                    for (const st of steps) {{
+                                        const rawStepType = (st.getAttribute('data-step-type') || '').trim().toUpperCase();
+                                        if (rawStepType) hasStructuredSteps = true;
+                                        const t = cleanText(st);
+                                        if (!t) continue;
+                                        if (rawStepType === 'COMPLETE' || completeMarkersLower.includes(t.toLowerCase())) {{
+                                            thoughtComplete = true;
+                                            continue;
+                                        }}
+                                        if (rawStepType === 'TOOL_CALL') {{
+                                            hasStructuredToolSteps = true;
+                                            thoughtItems.push(t.startsWith('[Tool] ') ? t : ('[Tool] ' + t));
+                                        }} else {{
+                                            thoughtItems.push(t);
+                                        }}
+                                    }}
+                                    break;
                                 }}
-                                if (steps.length > 0) break;
                             }} catch (_) {{}}
                         }}
 
-                        const fullThoughtText = cleanText(thoughtRoot);
-                        for (const marker of cfg.thinking_complete_markers || []) {{
-                            if (fullThoughtText.includes(marker)) {{
-                                thoughtComplete = true;
-                                break;
+                        // Legacy tool badges (only when Task-mode structured TOOL_CALL steps aren't present,
+                        // preserving chronological interleaving for Task mode).
+                        if (!hasStructuredToolSteps) {{
+                            const badgeItems = [];
+                            for (const s of cfg.thinking_tool_badges || []) {{
+                                try {{
+                                    const badges = thoughtRoot.querySelectorAll(s);
+                                    for (const b of badges) {{
+                                        if (b.closest("[data-testid='spark-thinking-step'], [data-test-id='spark-thinking-step']")) continue;
+                                        const t = cleanText(b);
+                                        if (t) badgeItems.push('[Tool] ' + t);
+                                    }}
+                                }} catch (_) {{}}
+                            }}
+                            if (badgeItems.length > 0) {{
+                                thoughtItems.unshift(...badgeItems);
+                            }}
+                        }}
+
+                        if (!thoughtComplete && !hasStructuredSteps) {{
+                            const fullThoughtText = cleanText(thoughtRoot);
+                            for (const marker of cfg.thinking_complete_markers || []) {{
+                                if (fullThoughtText.includes(marker)) {{
+                                    thoughtComplete = true;
+                                    break;
+                                }}
                             }}
                         }}
                     }} else if (!bodyEl) {{
