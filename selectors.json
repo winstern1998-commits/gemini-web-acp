@@ -62,6 +62,24 @@
       "pro"
     ]
   },
+  "session_mode_tabs": [
+    "[role='tablist'][aria-label*='Conversation mode' i] [role='tab']",
+    "[role='tablist'][aria-label*='对话模式'] [role='tab']",
+    "[role='tablist'][aria-label*='模式'] [role='tab']",
+    "[role='tablist'] button[role='tab']",
+    "button[role='tab']"
+  ],
+  "session_mode_aliases": {
+    "task": [
+      "task",
+      "任务"
+    ],
+    "chat": [
+      "chat",
+      "对话",
+      "聊天"
+    ]
+  },
   "turn_containers": [
     "section[data-test-id='model-response']",
     "section[data-testid='model-response']",

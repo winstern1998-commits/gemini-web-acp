@@ -1,6 +1,7 @@
 use crate::config::{
-    default_data_dir, resolve_cdp_url, resolve_default_model, resolve_max_open_tabs, AppConfig,
-    DeliveryMode, ModelChoice, DEFAULT_TURN_TIMEOUT_SECS,
+    default_data_dir, resolve_cdp_url, resolve_default_model, resolve_default_session_mode,
+    resolve_max_open_tabs, AppConfig, DeliveryMode, ModelChoice, SessionMode,
+    DEFAULT_TURN_TIMEOUT_SECS,
 };
 use std::path::PathBuf;
 
@@ -22,6 +23,7 @@ pub struct AcpArgs {
     pub cdp_url: String,
     pub delivery_mode: DeliveryMode,
     pub default_model: ModelChoice,
+    pub default_session_mode: SessionMode,
     pub selectors_path: Option<PathBuf>,
     pub workspace_contexts_path: Option<PathBuf>,
     pub workspace_context_enabled: bool,
@@ -40,6 +42,7 @@ impl From<AcpArgs> for AppConfig {
             cdp_url: a.cdp_url,
             delivery_mode: a.delivery_mode,
             default_model: a.default_model,
+            default_session_mode: a.default_session_mode,
             selectors_path: a.selectors_path,
             workspace_contexts_path: a.workspace_contexts_path,
             workspace_context_enabled: a.workspace_context_enabled,
@@ -72,6 +75,7 @@ pub struct WindowControlArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorArgs {
     pub cdp_url: String,
+    pub default_session_mode: SessionMode,
     pub selectors_path: Option<PathBuf>,
     pub workspace_contexts_path: Option<PathBuf>,
     pub workspace_context_enabled: bool,
@@ -111,6 +115,11 @@ where
         _ => None,
     };
 
+    let env_session_mode = match std::env::var("GEMINI_WEB_ACP_SESSION_MODE") {
+        Ok(v) if !v.trim().is_empty() => Some(SessionMode::parse(&v)?),
+        _ => None,
+    };
+
     let env_workspace_contexts = std::env::var("GEMINI_WEB_ACP_WORKSPACE_CONTEXTS")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -147,6 +156,7 @@ where
     let mut cli_cdp_url: Option<String> = None;
     let mut delivery_mode = env_delivery;
     let mut cli_default_model: Option<ModelChoice> = None;
+    let mut cli_session_mode: Option<SessionMode> = None;
     let mut selectors_path: Option<PathBuf> = None;
     let mut workspace_contexts_path: Option<PathBuf> = env_workspace_contexts;
     let mut workspace_context_enabled = true;
@@ -211,6 +221,10 @@ where
                 let val = next_val(tokens, &mut i, "--default-model")?;
                 cli_default_model = Some(ModelChoice::parse(&val)?);
             }
+            "--session-mode" => {
+                let val = next_val(tokens, &mut i, "--session-mode")?;
+                cli_session_mode = Some(SessionMode::parse(&val)?);
+            }
             "--selectors" => {
                 let val = next_val(tokens, &mut i, "--selectors")?;
                 selectors_path = Some(PathBuf::from(val));
@@ -264,6 +278,7 @@ where
                         "--cdp-url" => cli_cdp_url = Some(val.to_string()),
                         "--delivery-mode" => delivery_mode = DeliveryMode::parse(val)?,
                         "--default-model" => cli_default_model = Some(ModelChoice::parse(val)?),
+                        "--session-mode" => cli_session_mode = Some(SessionMode::parse(val)?),
                         "--selectors" => selectors_path = Some(PathBuf::from(val)),
                         "--workspace-contexts" => {
                             workspace_contexts_path = Some(PathBuf::from(val));
@@ -327,6 +342,8 @@ where
     let cdp_url = resolve_cdp_url(cli_cdp_url.as_deref(), env_cdp.as_deref(), &data_dir);
     let max_open_tabs = resolve_max_open_tabs(cli_max_tabs, env_max_tabs, &data_dir);
     let default_model = resolve_default_model(cli_default_model, env_model, &data_dir);
+    let default_session_mode =
+        resolve_default_session_mode(cli_session_mode, env_session_mode, &data_dir);
 
     match subcommand.as_deref() {
         Some("launch-chrome") => Ok(Command::LaunchChrome(LaunchChromeArgs {
@@ -346,6 +363,7 @@ where
         })),
         Some("doctor") => Ok(Command::Doctor(DoctorArgs {
             cdp_url,
+            default_session_mode,
             selectors_path,
             workspace_contexts_path,
             workspace_context_enabled,
@@ -367,6 +385,7 @@ where
                 cdp_url,
                 delivery_mode,
                 default_model,
+                default_session_mode,
                 selectors_path,
                 workspace_contexts_path,
                 workspace_context_enabled,
@@ -410,6 +429,7 @@ OPTIONS:
       --cdp-url <URL>               Chrome CDP HTTP URL (default: http://127.0.0.1:9222, env: GEMINI_WEB_ACP_CDP_URL)
       --delivery-mode <stream|final> Output delivery mode (default: stream, env: GEMINI_WEB_ACP_DELIVERY_MODE)
       --default-model <helium|neon|carbon> Default Gemini Web model (default: neon, env: GEMINI_WEB_ACP_DEFAULT_MODEL)
+      --session-mode <task|chat>    Default Gemini Web conversation mode for new chats (default: task, env: GEMINI_WEB_ACP_SESSION_MODE)
       --selectors <PATH>            Override DOM selectors JSON file
       --workspace-contexts <PATH>   Optional workspace context rules JSON (env: GEMINI_WEB_ACP_WORKSPACE_CONTEXTS)
       --no-workspace-context        Disable all workspace context & per-turn prefix injection

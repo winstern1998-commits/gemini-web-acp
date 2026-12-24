@@ -1,4 +1,4 @@
-use crate::config::ModelChoice;
+use crate::config::{ModelChoice, SessionMode};
 use crate::lock::{atomic_replace_file, FileLock};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -20,6 +20,8 @@ pub struct SessionRecord {
     pub session_id: String,
     pub cwd: String,
     pub model: ModelChoice,
+    #[serde(default)]
+    pub session_mode: SessionMode,
     pub conversation_url: Option<String>,
     #[serde(default)]
     pub context_injected: bool,
@@ -71,11 +73,21 @@ impl SessionStore {
     }
 
     pub fn create(&self, cwd: String, model: ModelChoice) -> Result<SessionRecord, String> {
+        self.create_with_mode(cwd, model, SessionMode::default())
+    }
+
+    pub fn create_with_mode(
+        &self,
+        cwd: String,
+        model: ModelChoice,
+        session_mode: SessionMode,
+    ) -> Result<SessionRecord, String> {
         let now = now_secs();
         let record = SessionRecord {
             session_id: Uuid::new_v4().to_string(),
             cwd,
             model,
+            session_mode,
             conversation_url: None,
             context_injected: false,
             context_deferred: false,

@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
@@ -283,4 +284,67 @@ test('panel.html is self-contained, wires window.orca.plugin, and renders graphi
   assert.match(html, /#ef4444/)
   assert.match(html, /Gemini · 5h/)
   assert.match(html, /Gemini · 每周/)
+})
+
+test('v0.6.1 QA Minor #1: resolveOrcaCliPath guards unset LOCALAPPDATA against relative paths', () => {
+  const fakeExec = path.join(os.tmpdir(), 'nonexistent-orca-dir-v070', 'orca.exe')
+  const resolved = main.resolveOrcaCliPath({ PATH: '', LOCALAPPDATA: '' }, fakeExec, 'win32')
+  assert.equal(resolved, 'orca.exe')
+  assert.ok(!resolved.includes('Programs'))
+})
+
+test('v0.6.1 QA Minor #2: deactivate() aborts in-flight openDetailsPanel without retrying', async () => {
+  let openCalls = 0
+  let listCalls = 0
+  let resolveFirstOpen: ((res: main.CommandExecResult) => void) | null = null
+
+  main.setCommandRunner(async (_file, args, signal) => {
+    if (args[0] === 'plugin' && args[1] === 'open') {
+      openCalls += 1
+      return new Promise((resolve, reject) => {
+        resolveFirstOpen = resolve
+        signal?.addEventListener('abort', () => {
+          const abortErr = Object.assign(new Error('aborted'), {
+            code: 'ABORT_ERR',
+            name: 'AbortError'
+          })
+          reject(abortErr)
+        })
+      })
+    }
+    if (args[0] === 'plugin' && args[1] === 'list') {
+      listCalls += 1
+      return { exitCode: 0, stdout: 'other.gemini-web-usage 0.7.0 running\n', stderr: '' }
+    }
+    if (args[0] === 'usage') {
+      return {
+        exitCode: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          fetched_at_ms: 1_766_600_000_000,
+          plan: 'PRO',
+          current_usage: { label: 'Current usage', percent: 3, reset_text: 'Resets at 10:00' },
+          weekly_limit: { label: 'Weekly limit', percent: 5, reset_text: 'Resets on 29 Dec' },
+          extra_usage: 'Off',
+          source_url: 'https://gemini.google.com/usage',
+          stale: false,
+          error: null
+        })
+      }
+    }
+    return { exitCode: 0, stdout: '', stderr: '' }
+  })
+
+  const host = mockHost({ results: { 'statusBar.update': { ok: true } } })
+  const worker = await mountWorker(main, { host })
+
+  const openCmd = worker.command('open-usage')
+  await new Promise((r) => setTimeout(r, 15))
+  assert.equal(openCalls, 1)
+  assert.ok(resolveFirstOpen !== null)
+
+  await worker.deactivate()
+  await openCmd
+
+  assert.equal(listCalls, 0, 'deactivated worker must not retry plugin list/open')
 })

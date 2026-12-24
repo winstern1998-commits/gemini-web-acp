@@ -4,6 +4,29 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SELECTORS_JSON: &str = include_str!("../selectors.json");
 
+fn default_session_mode_tabs() -> Vec<String> {
+    vec![
+        "[role='tablist'][aria-label*='Conversation mode' i] [role='tab']".to_string(),
+        "[role='tablist'][aria-label*='对话模式'] [role='tab']".to_string(),
+        "[role='tablist'][aria-label*='模式'] [role='tab']".to_string(),
+        "[role='tablist'] button[role='tab']".to_string(),
+        "button[role='tab']".to_string(),
+    ]
+}
+
+fn default_session_mode_aliases() -> HashMap<String, Vec<String>> {
+    let mut map = HashMap::new();
+    map.insert(
+        "task".to_string(),
+        vec!["task".to_string(), "任务".to_string()],
+    );
+    map.insert(
+        "chat".to_string(),
+        vec!["chat".to_string(), "对话".to_string(), "聊天".to_string()],
+    );
+    map
+}
+
 fn default_file_input() -> Vec<String> {
     vec![
         "[data-chat-composer-dock] input[type='file'][multiple]".to_string(),
@@ -67,6 +90,10 @@ pub struct SelectorsConfig {
     pub model_menu_items: Vec<String>,
     #[serde(default)]
     pub model_aliases: HashMap<String, Vec<String>>,
+    #[serde(default = "default_session_mode_tabs")]
+    pub session_mode_tabs: Vec<String>,
+    #[serde(default = "default_session_mode_aliases")]
+    pub session_mode_aliases: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub turn_containers: Vec<String>,
     #[serde(default)]

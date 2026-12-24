@@ -19,7 +19,8 @@ gemini-web-acp.exe (Rust)
 
 ### 核心特性
 
-- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.6.1)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.7.0)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **默认开启 Gemini Web `Task` 模式（v0.7）**：新建会话默认在 `https://gemini.google.com/app` 自动切换到 **`Task`** 模式（支持在 `Chat | Task` 切换器无焦点点击校验），同时可通过 `--session-mode <task|chat>`、`GEMINI_WEB_ACP_SESSION_MODE`、`config.json`（`default_session_mode`）或 ACP `configOptions`（`session_mode`）随时切换回 `Chat` 模式；历史 `/app/<id>` 会话无缝续聊且保持向后兼容。
 - **Gemini Web 用量监控与 Orca 状态栏插件（v0.6）**：内置 `gemini-web-acp usage [--json] [--cached]` 子命令，通过后台临时标签抓取 `https://gemini.google.com/usage`（支持 5 小时当前用量、每周限额、重置时间与 `Extra usage`，自动原子缓存到 `%LOCALAPPDATA%\gemini-web-acp\usage.json` 且永不自动拉起 Chrome 或残留临时标签）；附带官方 Orca Manifest v2 插件 [orca-plugin/](orca-plugin/)，在 Orca 左下角状态栏与内置用量并排显示实时百分比，悬停查看详情、点击展开侧栏面板并触发刷新。
 - **零手动启动与免防火墙弹窗（v0.2 / v0.5）**：若开启会话时 Chrome CDP 未运行，默认自动通过跨进程锁 (`chrome-launch.lock`) 在后台无任务栏拉起专属 Chrome（端口探测通过只读 Windows `GetExtendedTcpTable` + 仅回环检测完成，绝不绑定 `0.0.0.0`，彻底消除 Windows Defender 防火墙弹窗；冲突时自动从 `9223` 起递增并写入 `config.json`）；如遇 `401` 需登录自动唤出窗口。可通过 `--no-auto-launch` 或 `GEMINI_WEB_ACP_AUTO_LAUNCH=0` 关闭。
 - **图片附件与 `@file` 资源透传（v0.2 / v0.3）**：声明 `promptCapabilities.image = true` 与 `embeddedContext = true`，支持将 Orca 粘贴的 `image`（base64）或本地图片文件通过 CDP `DOM.setFileInputFiles` 上传到 Gemini Web；非图片 `resource_link`（`@file`）自动解码 Windows `file:///` 路径与百分号编码，嵌入式文本 `resource` 自动以安全反引号围栏透传。
@@ -100,6 +101,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\launch-chrome.ps1
 | `--cdp-url <URL>` | `GEMINI_WEB_ACP_CDP_URL` | 优先级：`--cdp-url` > 环境变量 > `%LOCALAPPDATA%\gemini-web-acp\config.json` > `http://127.0.0.1:9222` | Chrome CDP 监听地址（`launch-chrome` 会自动写入 `config.json`） |
 | `--delivery-mode <stream\|final>` | `GEMINI_WEB_ACP_DELIVERY_MODE` | `stream` | `stream` 实时增量流式输出；`final` 等待生成稳定后一次性输出 |
 | `--default-model <helium\|neon\|carbon>` | `GEMINI_WEB_ACP_DEFAULT_MODEL` | 优先级：`--default-model` > 环境变量 > `config.json` (`default_model`) > `neon` | 新建会话默认模型 |
+| `--session-mode <task\|chat>` | `GEMINI_WEB_ACP_SESSION_MODE` | 优先级：`--session-mode` > 环境变量 > `config.json` (`default_session_mode`) > `task` | 新建会话默认对话模式（`Task` 或 `Chat`），同时暴露为 ACP `configOptions` 中的 `session_mode` |
 | `--selectors <PATH>` | — | 优先读取 `%LOCALAPPDATA%\gemini-web-acp\selectors.json` | 自定义 DOM 选择器配置 |
 | `--workspace-contexts <PATH>` | `GEMINI_WEB_ACP_WORKSPACE_CONTEXTS` | 可选 `%LOCALAPPDATA%\gemini-web-acp\workspace-contexts.json` | 全局 `default` 兜底 + 按 `cwd` 最长前缀覆盖的宿主纠偏与每轮前缀配置（不存在且未设快捷环境变量时严格 NO-OP） |
 | `--no-workspace-context` | — | 关闭 | 禁用全部工作区上下文与每轮前缀注入 |

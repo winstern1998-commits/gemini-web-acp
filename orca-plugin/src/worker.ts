@@ -166,10 +166,15 @@ export function resolveOrcaCliPath(
     const knownCandidates = [
       path.join(execDir, 'resources', 'bin', 'orca.exe'),
       path.resolve(execDir, '..', 'resources', 'bin', 'orca.exe'),
-      path.resolve(execDir, '..', '..', 'resources', 'bin', 'orca.exe'),
-      path.join(env.LOCALAPPDATA?.trim() || '', 'Programs', 'Orca', 'resources', 'bin', 'orca.exe'),
-      path.join(env.LOCALAPPDATA?.trim() || '', 'orca', 'app', 'resources', 'bin', 'orca.exe')
+      path.resolve(execDir, '..', '..', 'resources', 'bin', 'orca.exe')
     ]
+    const localAppData = env.LOCALAPPDATA?.trim()
+    if (localAppData) {
+      knownCandidates.push(
+        path.join(localAppData, 'Programs', 'Orca', 'resources', 'bin', 'orca.exe'),
+        path.join(localAppData, 'orca', 'app', 'resources', 'bin', 'orca.exe')
+      )
+    }
     for (const candidate of knownCandidates) {
       if (candidate && existsSync(candidate)) {
         return candidate
@@ -242,6 +247,7 @@ let periodicTimer: ReturnType<typeof setInterval> | null = null
 let initialTimer: ReturnType<typeof setTimeout> | null = null
 let agentDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let activeAbort: AbortController | null = null
+let shutdownAbort: AbortController | null = null
 let cachedPluginKey: string | null = null
 let isDeactivating = false
 
@@ -262,11 +268,17 @@ function clearTimersAndAbort(): void {
     activeAbort.abort()
     activeAbort = null
   }
+  if (shutdownAbort) {
+    shutdownAbort.abort()
+    shutdownAbort = null
+  }
 }
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   isDeactivating = false
   clearTimersAndAbort()
+  const workerShutdown = new AbortController()
+  shutdownAbort = workerShutdown
 
   const runtimeKey = (orca as { pluginKey?: unknown }).pluginKey
   cachedPluginKey =
@@ -440,10 +452,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return inflightRefresh
   }
 
-  async function discoverPluginKey(orcaCli: string): Promise<string | null> {
+  async function discoverPluginKey(orcaCli: string, signal?: AbortSignal): Promise<string | null> {
+    if (isDeactivating || signal?.aborted) {
+      return null
+    }
     try {
-      const listed = await activeRunner(orcaCli, ['plugin', 'list'], undefined, OPEN_PANEL_TIMEOUT_MS)
-      if (listed.exitCode !== 0) {
+      const listed = await activeRunner(orcaCli, ['plugin', 'list'], signal, OPEN_PANEL_TIMEOUT_MS)
+      if (isDeactivating || signal?.aborted || listed.exitCode !== 0) {
         return null
       }
       const match = listed.stdout
@@ -457,16 +472,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   async function openDetailsPanel(): Promise<void> {
+    if (isDeactivating || workerShutdown.signal.aborted) {
+      return
+    }
     const orcaCli = resolveOrcaCliPath()
     const targetKey = cachedPluginKey || DEFAULT_PLUGIN_KEY
+    const signal = workerShutdown.signal
     try {
       const res = await activeRunner(
         orcaCli,
         ['plugin', 'open', targetKey, '--panel', PANEL_ID],
-        undefined,
+        signal,
         OPEN_PANEL_TIMEOUT_MS
       )
-      if (res.exitCode === 0) {
+      if (isDeactivating || signal.aborted || res.exitCode === 0) {
         return
       }
 
@@ -477,16 +496,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
 
       // If the plugin is installed under a non-local publisher prefix, discover once and retry
-      const discovered = await discoverPluginKey(orcaCli)
+      const discovered = await discoverPluginKey(orcaCli, signal)
+      if (isDeactivating || signal.aborted) {
+        return
+      }
       if (discovered && discovered !== targetKey) {
         cachedPluginKey = discovered
         const retry = await activeRunner(
           orcaCli,
           ['plugin', 'open', discovered, '--panel', PANEL_ID],
-          undefined,
+          signal,
           OPEN_PANEL_TIMEOUT_MS
         )
-        if (retry.exitCode === 0) {
+        if (isDeactivating || signal.aborted || retry.exitCode === 0) {
           return
         }
         const retryDetail = (retry.stderr || retry.stdout).trim()
@@ -498,6 +520,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         `open panel failed via ${orcaCli} (exit ${res.exitCode}): ${detail || 'unknown error'}`
       )
     } catch (err) {
+      if (isDeactivating || isAbortError(err, signal)) {
+        return
+      }
       orca.log(
         `open panel failed via ${orcaCli}: ${err instanceof Error ? err.message : String(err)}`
       )

@@ -15,7 +15,10 @@ const BIN: &str = env!("CARGO_BIN_EXE_gemini-web-acp");
 
 #[test]
 fn version_string_reports_v061_and_orca_compat() {
-    assert_eq!(version_string(), "0.68.0 (gemini-web-acp 0.6.1)");
+    assert_eq!(
+        version_string(),
+        format!("0.68.0 (gemini-web-acp {})", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]

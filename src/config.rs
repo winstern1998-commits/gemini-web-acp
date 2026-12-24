@@ -23,6 +23,8 @@ pub struct PersistedConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<ModelChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_session_mode: Option<SessionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_path: Option<String>,
 }
 
@@ -35,6 +37,15 @@ pub fn load_persisted_config(data_dir: &Path) -> Option<PersistedConfig> {
 pub fn save_persisted_cdp_url(data_dir: &Path, cdp_url: &str) -> Result<PathBuf, String> {
     update_persisted_config(data_dir, |cfg| {
         cfg.cdp_url = Some(cdp_url.trim().to_string());
+    })
+}
+
+pub fn save_persisted_session_mode(
+    data_dir: &Path,
+    session_mode: SessionMode,
+) -> Result<PathBuf, String> {
+    update_persisted_config(data_dir, |cfg| {
+        cfg.default_session_mode = Some(session_mode);
     })
 }
 
@@ -163,6 +174,30 @@ pub fn resolve_default_model(
         }
     }
     ModelChoice::Neon
+}
+
+/// Resolve `default_session_mode` with priority:
+/// 1. explicit `--session-mode` CLI flag
+/// 2. `GEMINI_WEB_ACP_SESSION_MODE` environment variable
+/// 3. `<data_dir>/config.json` (`default_session_mode`)
+/// 4. default `SessionMode::Task`
+pub fn resolve_default_session_mode(
+    cli_val: Option<SessionMode>,
+    env_val: Option<SessionMode>,
+    data_dir: &Path,
+) -> SessionMode {
+    if let Some(m) = cli_val {
+        return m;
+    }
+    if let Some(m) = env_val {
+        return m;
+    }
+    if let Some(cfg) = load_persisted_config(data_dir) {
+        if let Some(m) = cfg.default_session_mode {
+            return m;
+        }
+    }
+    SessionMode::Task
 }
 
 /// Pick an available local TCP port for Chrome CDP.
@@ -439,11 +474,47 @@ impl ModelChoice {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionMode {
+    #[default]
+    Task,
+    Chat,
+}
+
+impl SessionMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "task" => Ok(Self::Task),
+            "chat" => Ok(Self::Chat),
+            other => Err(format!(
+                "Invalid session mode '{}': expected 'task' or 'chat'",
+                other
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Chat => "chat",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Task => "Task",
+            Self::Chat => "Chat",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub cdp_url: String,
     pub delivery_mode: DeliveryMode,
     pub default_model: ModelChoice,
+    pub default_session_mode: SessionMode,
     pub selectors_path: Option<PathBuf>,
     pub workspace_contexts_path: Option<PathBuf>,
     pub workspace_context_enabled: bool,
@@ -470,7 +541,7 @@ pub fn default_data_dir() -> PathBuf {
     PathBuf::from(".gemini-web-acp")
 }
 
-pub fn build_config_options(current_model: ModelChoice) -> Value {
+pub fn build_config_options(current_model: ModelChoice, current_session_mode: SessionMode) -> Value {
     json!([
         {
             "id": "model",
@@ -494,6 +565,26 @@ pub fn build_config_options(current_model: ModelChoice) -> Value {
                     "value": "carbon",
                     "name": "Carbon - Code and complex work",
                     "description": "Code and complex work"
+                }
+            ]
+        },
+        {
+            "id": "session_mode",
+            "name": "Session Mode",
+            "description": "Gemini Web conversation mode for new chats (Task or Chat)",
+            "category": "mode",
+            "type": "select",
+            "currentValue": current_session_mode.as_str(),
+            "options": [
+                {
+                    "value": "task",
+                    "name": "Task",
+                    "description": "Task mode (default)"
+                },
+                {
+                    "value": "chat",
+                    "name": "Chat",
+                    "description": "Standard conversational chat mode"
                 }
             ]
         }

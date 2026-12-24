@@ -2,7 +2,7 @@ use crate::cdp::{parse_http_host_port, CdpClient, CdpConnection};
 use crate::cli::{DoctorArgs, LaunchChromeArgs};
 use crate::config::{
     load_persisted_config, pick_available_cdp_port, save_persisted_cdp_url, DeliveryMode,
-    ModelChoice, GEMINI_APP_URL,
+    ModelChoice, SessionMode, GEMINI_APP_URL,
 };
 use crate::lock::FileLock;
 use crate::selectors::SelectorsConfig;
@@ -217,6 +217,7 @@ impl GeminiWebManager {
         prompt_text: &str,
         image_paths: &[String],
         model: ModelChoice,
+        session_mode: SessionMode,
         existing_conversation_url: Option<&str>,
         mut cancel_rx: watch::Receiver<bool>,
         mut on_event: F,
@@ -250,6 +251,12 @@ impl GeminiWebManager {
 
         self.wait_for_ready_or_auth(&mut conn, &mut cancel_rx, is_fresh_tab)
             .await?;
+
+        // Select Gemini Web conversation mode (Task vs Chat) on fresh /app new-chat tabs BEFORE model selection
+        if existing_conversation_url.is_none() {
+            self.best_effort_select_session_mode(&mut conn, session_mode)
+                .await;
+        }
 
         // Best-effort model selection
         self.best_effort_select_model(&mut conn, model).await;
@@ -734,6 +741,166 @@ impl GeminiWebManager {
                 }
             }
         }
+    }
+
+    async fn best_effort_select_session_mode(
+        &self,
+        conn: &mut CdpConnection,
+        session_mode: SessionMode,
+    ) {
+        let selectors_json = match serde_json::to_string(&self.selectors) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let target_key = session_mode.as_str();
+
+        // Click target tab on fresh /app page without stealing OS window focus.
+        // Never errors if the page is already a created /app/<id> conversation where the toggle is hidden.
+        let click_expr = format!(
+            r#"(() => {{
+                const cfg = {cfg};
+                const targetKey = {target:?};
+                const url = window.location.href || '';
+                if (/\/app\/[A-Za-z0-9_-]{{6,}}/.test(url)) {{
+                    return {{ status: 'existing_conversation', url }};
+                }}
+                const isVisible = (el) => {{
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }};
+                const aliasMap = cfg.session_mode_aliases || {{}};
+                const taskAliases = (aliasMap.task || ['task', '任务']).map(s => s.toLowerCase());
+                const chatAliases = (aliasMap.chat || ['chat', '对话', '聊天']).map(s => s.toLowerCase());
+                const targetAliases = targetKey === 'task' ? taskAliases : chatAliases;
+                const cleanLabel = (el) => ((el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase());
+                const exactMatch = (el, aliases) => {{
+                    const t = cleanLabel(el);
+                    const al = (el.getAttribute('aria-label') || '').trim().toLowerCase();
+                    return aliases.includes(t) || (al && aliases.includes(al));
+                }};
+                const isActive = (el) => (
+                    el.getAttribute('aria-selected') === 'true'
+                    || el.getAttribute('aria-pressed') === 'true'
+                    || el.hasAttribute('data-active')
+                );
+
+                // Prefer a visible tablist containing BOTH Chat and Task tabs so we never click an unrelated tab
+                let targetEl = null;
+                const tablists = Array.from(document.querySelectorAll("[role='tablist']"));
+                for (const list of tablists) {{
+                    if (!isVisible(list)) continue;
+                    const tabs = Array.from(list.querySelectorAll("button, [role='tab']")).filter(isVisible);
+                    const hasTask = tabs.some(t => exactMatch(t, taskAliases));
+                    const hasChat = tabs.some(t => exactMatch(t, chatAliases));
+                    if (hasTask && hasChat) {{
+                        targetEl = tabs.find(t => exactMatch(t, targetAliases)) || null;
+                        if (targetEl) break;
+                    }}
+                }}
+
+                // Fallback to configured session_mode_tabs selectors
+                if (!targetEl) {{
+                    for (const s of cfg.session_mode_tabs || []) {{
+                        try {{
+                            const els = Array.from(document.querySelectorAll(s)).filter(isVisible);
+                            const found = els.find(el => exactMatch(el, targetAliases));
+                            if (found) {{ targetEl = found; break; }}
+                        }} catch (_) {{}}
+                    }}
+                }}
+
+                if (!targetEl) {{
+                    return {{ status: 'toggle_not_found', url }};
+                }}
+                if (isActive(targetEl)) {{
+                    return {{ status: 'already_selected', text: cleanLabel(targetEl) }};
+                }}
+                targetEl.click();
+                return {{ status: 'clicked', text: cleanLabel(targetEl) }};
+            }})()"#,
+            cfg = selectors_json,
+            target = target_key
+        );
+
+        let clicked = match conn.evaluate_json(&click_expr).await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "[gemini-web-acp] warning: session mode '{}' check failed: {}",
+                    target_key, e
+                );
+                return;
+            }
+        };
+
+        let status = clicked
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        match status {
+            "existing_conversation" => return,
+            "already_selected" => {
+                eprintln!(
+                    "[gemini-web-acp] Gemini Web session mode already '{}'",
+                    target_key
+                );
+                return;
+            }
+            "clicked" => {}
+            other => {
+                eprintln!(
+                    "[gemini-web-acp] warning: could not locate Chat|Task toggle for session mode '{}' (status={}), continuing",
+                    target_key, other
+                );
+                return;
+            }
+        }
+
+        // Verify the toggle reflected the active state without stealing focus (up to ~1.2s)
+        let verify_expr = format!(
+            r#"(() => {{
+                const cfg = {cfg};
+                const targetKey = {target:?};
+                const aliasMap = cfg.session_mode_aliases || {{}};
+                const targetAliases = (aliasMap[targetKey] || [targetKey]).map(s => s.toLowerCase());
+                const cleanLabel = (el) => ((el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase());
+                const isActive = (el) => (
+                    el.getAttribute('aria-selected') === 'true'
+                    || el.getAttribute('aria-pressed') === 'true'
+                    || el.hasAttribute('data-active')
+                );
+                const tabs = Array.from(document.querySelectorAll("[role='tablist'] [role='tab'], button[role='tab']"));
+                const found = tabs.find(el => targetAliases.includes(cleanLabel(el)));
+                const input = document.querySelector("div[data-test-id='prompt-input'][contenteditable='true'], [role='textbox'][contenteditable='true']");
+                return {{
+                    active: !!(found && isActive(found)),
+                    ariaLabel: input ? (input.getAttribute('aria-label') || '') : ''
+                }};
+            }})()"#,
+            cfg = selectors_json,
+            target = target_key
+        );
+
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            if let Ok(v) = conn.evaluate_json(&verify_expr).await {
+                if v.get("active").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    let aria_label = v.get("ariaLabel").and_then(|x| x.as_str()).unwrap_or("");
+                    eprintln!(
+                        "[gemini-web-acp] selected Gemini Web session mode '{}' (composer='{}')",
+                        target_key, aria_label
+                    );
+                    return;
+                }
+            }
+        }
+        eprintln!(
+            "[gemini-web-acp] selected Gemini Web session mode '{}' (clicked; verification pending)",
+            target_key
+        );
     }
 
     async fn best_effort_select_model(&self, conn: &mut CdpConnection, model: ModelChoice) {
@@ -1628,6 +1795,10 @@ pub async fn run_doctor(args: &DoctorArgs) -> Result<(), String> {
     println!("=====================");
     println!("CDP URL  : {}", args.cdp_url);
     println!("Data dir : {}", args.data_dir.display());
+    println!(
+        "Default session mode: {}",
+        args.default_session_mode.as_str()
+    );
     if let Some(cfg) = load_persisted_config(&args.data_dir) {
         let mut details = Vec::new();
         if let Some(saved) = cfg.cdp_url {
@@ -1635,6 +1806,9 @@ pub async fn run_doctor(args: &DoctorArgs) -> Result<(), String> {
         }
         if let Some(m) = cfg.default_model {
             details.push(format!("default_model={}", m.as_str()));
+        }
+        if let Some(sm) = cfg.default_session_mode {
+            details.push(format!("default_session_mode={}", sm.as_str()));
         }
         if let Some(tabs) = cfg.max_open_tabs {
             details.push(format!("max_open_tabs={}", tabs));

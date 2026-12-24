@@ -1,4 +1,4 @@
-use crate::config::{build_config_options, AppConfig, DeliveryMode, ModelChoice};
+use crate::config::{build_config_options, AppConfig, DeliveryMode, ModelChoice, SessionMode};
 use crate::gemini_web::{GeminiError, GeminiWebManager};
 use crate::selectors::SelectorsConfig;
 use crate::session::{now_secs, SessionStore, TurnRecord};
@@ -188,22 +188,24 @@ pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
     };
     let web = if config.mock {
         eprintln!(
-            "[gemini-web-acp] starting ACP v1 stdio server in MOCK mode (delivery={}, default_model={}, data_dir={})",
+            "[gemini-web-acp] starting ACP v1 stdio server in MOCK mode (delivery={}, default_model={}, default_session_mode={}, data_dir={})",
             config.delivery_mode.as_str(),
             config.default_model.as_str(),
+            config.default_session_mode.as_str(),
             config.data_dir.display()
         );
         None
     } else {
         let loaded = SelectorsConfig::load(config.selectors_path.as_deref(), &config.data_dir)?;
         eprintln!(
-            "[gemini-web-acp] starting ACP v1 stdio server (cdp={}, auto_launch={}, max_open_tabs={}, turn_timeout={}s, delivery={}, default_model={}, selectors={}, data_dir={})",
+            "[gemini-web-acp] starting ACP v1 stdio server (cdp={}, auto_launch={}, max_open_tabs={}, turn_timeout={}s, delivery={}, default_model={}, default_session_mode={}, selectors={}, data_dir={})",
             config.cdp_url,
             config.auto_launch,
             config.max_open_tabs,
             config.turn_timeout_secs,
             config.delivery_mode.as_str(),
             config.default_model.as_str(),
+            config.default_session_mode.as_str(),
             loaded.source,
             config.data_dir.display()
         );
@@ -349,14 +351,18 @@ impl AcpServer {
 
                 let created = {
                     let store = self.store.lock().await;
-                    store.create(cwd, self.config.default_model)
+                    store.create_with_mode(
+                        cwd,
+                        self.config.default_model,
+                        self.config.default_session_mode,
+                    )
                 };
 
                 match created {
                     Ok(rec) => {
                         let res = json!({
                             "sessionId": rec.session_id,
-                            "configOptions": build_config_options(rec.model)
+                            "configOptions": build_config_options(rec.model, rec.session_mode)
                         });
                         if let Some(req_id) = id {
                             self.send_result(req_id, res);
@@ -391,37 +397,54 @@ impl AcpServer {
                     .unwrap_or("");
                 let value = params.get("value").and_then(|v| v.as_str()).unwrap_or("");
 
-                if config_id != "model" {
-                    if let Some(req_id) = id {
-                        self.send_error(
-                            req_id,
-                            -32602,
-                            format!(
-                                "Unsupported configId '{}': only 'model' is supported",
-                                config_id
-                            ),
-                            None,
-                        );
+                let updated = match config_id {
+                    "model" => {
+                        let model = match ModelChoice::parse(value) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                if let Some(req_id) = id {
+                                    self.send_error(req_id, -32602, e, None);
+                                }
+                                return;
+                            }
+                        };
+                        let store = self.store.lock().await;
+                        match store.update(&session_id, |rec| rec.model = model) {
+                            Ok(Some(rec)) => Ok(rec),
+                            Ok(None) => Err(format!("Session '{}' not found", session_id)),
+                            Err(e) => Err(e),
+                        }
                     }
-                    return;
-                }
-
-                let model = match ModelChoice::parse(value) {
-                    Ok(m) => m,
-                    Err(e) => {
+                    "session_mode" => {
+                        let mode = match SessionMode::parse(value) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                if let Some(req_id) = id {
+                                    self.send_error(req_id, -32602, e, None);
+                                }
+                                return;
+                            }
+                        };
+                        let store = self.store.lock().await;
+                        match store.update(&session_id, |rec| rec.session_mode = mode) {
+                            Ok(Some(rec)) => Ok(rec),
+                            Ok(None) => Err(format!("Session '{}' not found", session_id)),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    _ => {
                         if let Some(req_id) = id {
-                            self.send_error(req_id, -32602, e, None);
+                            self.send_error(
+                                req_id,
+                                -32602,
+                                format!(
+                                    "Unsupported configId '{}': expected 'model' or 'session_mode'",
+                                    config_id
+                                ),
+                                None,
+                            );
                         }
                         return;
-                    }
-                };
-
-                let updated = {
-                    let store = self.store.lock().await;
-                    match store.update(&session_id, |rec| rec.model = model) {
-                        Ok(Some(rec)) => Ok(rec),
-                        Ok(None) => Err(format!("Session '{}' not found", session_id)),
-                        Err(e) => Err(e),
                     }
                 };
 
@@ -431,7 +454,7 @@ impl AcpServer {
                             self.send_result(
                                 req_id,
                                 json!({
-                                    "configOptions": build_config_options(rec.model)
+                                    "configOptions": build_config_options(rec.model, rec.session_mode)
                                 }),
                             );
                         }
@@ -495,7 +518,7 @@ impl AcpServer {
                             self.send_result(
                                 req_id,
                                 json!({
-                                    "configOptions": build_config_options(rec.model)
+                                    "configOptions": build_config_options(rec.model, rec.session_mode)
                                 }),
                             );
                         }
@@ -679,6 +702,7 @@ impl AcpServer {
                     &effective_text,
                     &image_paths,
                     rec.model,
+                    rec.session_mode,
                     rec.conversation_url.as_deref(),
                     cancel_rx,
                     move |ev| match ev {
