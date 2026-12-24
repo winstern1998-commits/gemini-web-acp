@@ -1,6 +1,6 @@
 [package]
 name = "gemini-web-acp"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Wrap Gemini Web as a standard ACP v1 stdio JSON-RPC 2.0 agent for Orca"
 license = "MIT"

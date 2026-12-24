@@ -22,6 +22,8 @@ pub struct PersistedConfig {
     pub max_open_tabs: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<ModelChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
 }
 
 pub fn load_persisted_config(data_dir: &Path) -> Option<PersistedConfig> {
@@ -31,6 +33,41 @@ pub fn load_persisted_config(data_dir: &Path) -> Option<PersistedConfig> {
 }
 
 pub fn save_persisted_cdp_url(data_dir: &Path, cdp_url: &str) -> Result<PathBuf, String> {
+    update_persisted_config(data_dir, |cfg| {
+        cfg.cdp_url = Some(cdp_url.trim().to_string());
+    })
+}
+
+pub fn save_persisted_binary_path(data_dir: &Path, binary_path: &Path) -> Result<PathBuf, String> {
+    let normalized = binary_path.to_string_lossy().trim().to_string();
+    if normalized.is_empty() {
+        return Err("Refusing to persist empty binary_path".to_string());
+    }
+    if let Some(existing) = load_persisted_config(data_dir) {
+        if existing.binary_path.as_deref() == Some(normalized.as_str()) {
+            return Ok(data_dir.join("config.json"));
+        }
+    }
+    update_persisted_config(data_dir, |cfg| {
+        cfg.binary_path = Some(normalized);
+    })
+}
+
+pub fn persist_current_exe_path(data_dir: &Path) {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Err(e) = save_persisted_binary_path(data_dir, &exe) {
+            eprintln!(
+                "[gemini-web-acp] warning: failed to persist binary_path to config.json: {}",
+                e
+            );
+        }
+    }
+}
+
+fn update_persisted_config<F>(data_dir: &Path, mutator: F) -> Result<PathBuf, String>
+where
+    F: FnOnce(&mut PersistedConfig),
+{
     std::fs::create_dir_all(data_dir).map_err(|e| {
         format!(
             "Failed to create data directory '{}': {}",
@@ -41,7 +78,7 @@ pub fn save_persisted_cdp_url(data_dir: &Path, cdp_url: &str) -> Result<PathBuf,
     let _lock = FileLock::acquire(data_dir.join("config.lock"), Duration::from_secs(5))?;
     let path = data_dir.join("config.json");
     let mut cfg = load_persisted_config(data_dir).unwrap_or_default();
-    cfg.cdp_url = Some(cdp_url.trim().to_string());
+    mutator(&mut cfg);
     let json = serde_json::to_string_pretty(&cfg)
         .map_err(|e| format!("Failed to serialize config.json: {}", e))?;
     let tmp = data_dir.join(format!("config.{}.tmp", Uuid::new_v4()));
@@ -199,6 +236,7 @@ fn windows_tcp_listener_entries() -> Option<Vec<TcpListenerEntry>> {
     const AF_INET: u32 = 2;
     const AF_INET6: u32 = 23;
     const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+    const MIB_TCP_STATE_LISTEN: u32 = 2;
     const NO_ERROR: u32 = 0;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
@@ -238,7 +276,8 @@ fn windows_tcp_listener_entries() -> Option<Vec<TcpListenerEntry>> {
         ) -> u32;
     }
 
-    fn query_table(af: u32) -> Option<Vec<u8>> {
+    /// Returns a 4-byte-aligned buffer (`Vec<u32>`) plus its valid byte length.
+    fn query_table(af: u32) -> Option<(Vec<u32>, usize)> {
         let mut size: u32 = 0;
         let first = unsafe {
             GetExtendedTcpTable(
@@ -254,14 +293,16 @@ fn windows_tcp_listener_entries() -> Option<Vec<TcpListenerEntry>> {
             return None;
         }
         if size == 0 {
-            return Some(Vec::new());
+            return Some((Vec::new(), 0));
         }
         for _ in 0..3 {
-            let mut buf = vec![0u8; size as usize];
+            let words = (size as usize).div_ceil(4);
+            let mut buf = vec![0u32; words];
+            let mut actual_size = (words * 4) as u32;
             let res = unsafe {
                 GetExtendedTcpTable(
-                    buf.as_mut_ptr(),
-                    &mut size,
+                    buf.as_mut_ptr() as *mut u8,
+                    &mut actual_size,
                     0,
                     af,
                     TCP_TABLE_OWNER_PID_LISTENER,
@@ -269,11 +310,12 @@ fn windows_tcp_listener_entries() -> Option<Vec<TcpListenerEntry>> {
                 )
             };
             if res == NO_ERROR {
-                return Some(buf);
+                return Some((buf, (actual_size as usize).min(words * 4)));
             }
             if res != ERROR_INSUFFICIENT_BUFFER {
                 return None;
             }
+            size = actual_size;
         }
         None
     }
@@ -281,17 +323,21 @@ fn windows_tcp_listener_entries() -> Option<Vec<TcpListenerEntry>> {
     let mut out = Vec::new();
     let mut any_ok = false;
 
-    if let Some(buf) = query_table(AF_INET) {
+    if let Some((buf, byte_len)) = query_table(AF_INET) {
         any_ok = true;
-        if buf.len() >= 4 {
-            let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        if byte_len >= 4 {
+            let count = buf[0] as usize;
             let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
-            let max_rows = (buf.len() - 4) / row_size;
+            let max_rows = (byte_len - 4) / row_size;
+            let base = buf.as_ptr() as *const u8;
             for i in 0..count.min(max_rows) {
                 let offset = 4 + i * row_size;
                 let row = unsafe {
-                    std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const MibTcpRowOwnerPid)
+                    std::ptr::read_unaligned(base.add(offset) as *const MibTcpRowOwnerPid)
                 };
+                if row.dw_state != MIB_TCP_STATE_LISTEN {
+                    continue;
+                }
                 let addr = IpAddr::V4(Ipv4Addr::from(row.dw_local_addr.to_ne_bytes()));
                 let port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
                 out.push(TcpListenerEntry { addr, port });
@@ -299,17 +345,21 @@ fn windows_tcp_listener_entries() -> Option<Vec<TcpListenerEntry>> {
         }
     }
 
-    if let Some(buf) = query_table(AF_INET6) {
+    if let Some((buf, byte_len)) = query_table(AF_INET6) {
         any_ok = true;
-        if buf.len() >= 4 {
-            let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        if byte_len >= 4 {
+            let count = buf[0] as usize;
             let row_size = std::mem::size_of::<MibTcp6RowOwnerPid>();
-            let max_rows = (buf.len() - 4) / row_size;
+            let max_rows = (byte_len - 4) / row_size;
+            let base = buf.as_ptr() as *const u8;
             for i in 0..count.min(max_rows) {
                 let offset = 4 + i * row_size;
                 let row = unsafe {
-                    std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const MibTcp6RowOwnerPid)
+                    std::ptr::read_unaligned(base.add(offset) as *const MibTcp6RowOwnerPid)
                 };
+                if row.dw_state != MIB_TCP_STATE_LISTEN {
+                    continue;
+                }
                 let addr = IpAddr::V6(Ipv6Addr::from(row.uc_local_addr));
                 let port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
                 out.push(TcpListenerEntry { addr, port });

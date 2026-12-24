@@ -373,18 +373,45 @@ impl WorkspaceContextsConfig {
         }
 
         let explicit_local_node = non_empty_trimmed(self.local_bridge_node.as_deref());
-        let target_alias = non_empty_trimmed(acc.target.as_deref());
-        let resolved_target = target_alias
+        let raw_target_alias = non_empty_trimmed(acc.target.as_deref());
+        let resolved_target = raw_target_alias
             .as_deref()
             .and_then(|alias| self.find_target(alias))
             .cloned();
 
-        // Explicit bridge_node on the winning rule overrides target.node_id; otherwise target.node_id wins over inherited default.bridge_node
-        let rule_explicit_bridge_node = matched
-            .and_then(|r| r.bridge_node.as_deref())
-            .or_else(|| wildcard.and_then(|w| w.bridge_node.as_deref()));
+        // Minor #2: unknown target alias warns and does NOT enter cross-machine mode
+        if let Some(alias) = raw_target_alias.as_deref() {
+            if resolved_target.is_none() {
+                eprintln!(
+                    "[gemini-web-acp] warning: unknown Bridge target alias '{}' for cwd '{}'; falling back to default bridge_node",
+                    alias,
+                    cwd.trim()
+                );
+            }
+        }
+        let target_alias = resolved_target.as_ref().map(|t| t.alias.clone());
 
-        let bridge_node = if let Some(explicit) = rule_explicit_bridge_node {
+        // Minor #3: precedence so a wildcard "*" rule's `bridge_node` never shadows a concrete path rule's `target`:
+        // 1. Concrete rule's explicit `bridge_node`
+        // 2. Concrete rule's resolved `target.node_id`
+        // 3. Wildcard rule's explicit `bridge_node`
+        // 4. Wildcard/default's resolved `target.node_id`
+        // 5. Inherited `default.bridge_node`
+        let concrete_explicit_bridge = matched.and_then(|r| r.bridge_node.as_deref());
+        let concrete_has_target = matched
+            .and_then(|r| non_empty_trimmed(r.target.as_deref()))
+            .is_some();
+        let wildcard_explicit_bridge = wildcard.and_then(|w| w.bridge_node.as_deref());
+
+        let bridge_node = if let Some(explicit) = concrete_explicit_bridge {
+            non_empty_trimmed(Some(explicit))
+        } else if concrete_has_target {
+            if let Some(t) = &resolved_target {
+                non_empty_trimmed(Some(&t.node_id))
+            } else {
+                non_empty_trimmed(acc.bridge_node.as_deref())
+            }
+        } else if let Some(explicit) = wildcard_explicit_bridge {
             non_empty_trimmed(Some(explicit))
         } else if let Some(t) = &resolved_target {
             non_empty_trimmed(Some(&t.node_id))
@@ -427,7 +454,7 @@ impl WorkspaceContextsConfig {
             cwd: trimmed_cwd,
             bridge_node,
             local_bridge_node,
-            target_alias: resolved_target.map(|t| t.alias).or(target_alias),
+            target_alias,
             remote_cwd,
             remote_os,
             targets: self.targets.clone(),

@@ -1,0 +1,83 @@
+{
+  "manifestVersion": 2,
+  "id": "gemini-web-usage",
+  "name": "Gemini Web Usage",
+  "version": "0.6.0",
+  "description": "Displays Gemini Web 5-hour and weekly usage limits in Orca's status bar and sidebar panel via gemini-web-acp.",
+  "repository": "https://github.com/winstern1998-commits/gemini-web-acp",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "commands": [
+      {
+        "id": "open-usage",
+        "title": "Open Gemini Web Usage",
+        "when": "global"
+      },
+      {
+        "id": "refresh-usage",
+        "title": "Refresh Gemini Web Usage",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "gemini-web-usage",
+        "alignment": "left",
+        "icon": "gauge",
+        "text": "Gemini --",
+        "tone": "neutral",
+        "tooltip": "Gemini Web Usage — click to inspect and refresh",
+        "command": "open-usage"
+      }
+    ],
+    "panels": [
+      {
+        "id": "gemini-web-usage",
+        "title": "Gemini Web Usage",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "settings": [
+      {
+        "key": "binaryPath",
+        "title": "gemini-web-acp binary path",
+        "description": "Optional explicit path to gemini-web-acp.exe. Leave empty to auto-detect from %LOCALAPPDATA%\\gemini-web-acp\\config.json.",
+        "type": "string",
+        "default": "",
+        "placeholder": "Auto-detected from config.json"
+      },
+      {
+        "key": "refreshIntervalMinutes",
+        "title": "Refresh interval (minutes)",
+        "description": "How often to poll https://gemini.google.com/usage in the background.",
+        "type": "integer",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 60
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "agent:read"
+    }
+  ]
+}

@@ -13,6 +13,7 @@ pub enum Command {
     HideChrome(WindowControlArgs),
     ShowChrome(WindowControlArgs),
     Doctor(DoctorArgs),
+    Usage(UsageArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +78,15 @@ pub struct DoctorArgs {
     pub env_bridge_node: Option<String>,
     pub env_per_turn_prefix: Option<String>,
     pub data_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageArgs {
+    pub cdp_url: String,
+    pub selectors_path: Option<PathBuf>,
+    pub data_dir: PathBuf,
+    pub json: bool,
+    pub cached: bool,
 }
 
 pub fn parse_args<I, S>(args: I) -> Result<Command, String>
@@ -150,6 +160,8 @@ where
     let mut chrome_path: Option<PathBuf> = None;
     let mut launch_url = crate::config::GEMINI_APP_URL.to_string();
     let mut background = false;
+    let mut json_flag = false;
+    let mut cached_flag = false;
     let mut subcommand: Option<String> = None;
 
     let mut i = 0;
@@ -224,6 +236,12 @@ where
             "--background" => {
                 background = true;
             }
+            "--json" => {
+                json_flag = true;
+            }
+            "--cached" => {
+                cached_flag = true;
+            }
             "launch-chrome" if subcommand.is_none() => {
                 subcommand = Some("launch-chrome".to_string());
             }
@@ -235,6 +253,9 @@ where
             }
             "doctor" if subcommand.is_none() => {
                 subcommand = Some("doctor".to_string());
+            }
+            "usage" if subcommand.is_none() => {
+                subcommand = Some("usage".to_string());
             }
             other => {
                 if let Some((flag, val)) = other.split_once('=') {
@@ -288,6 +309,7 @@ where
                         && tokens[i + 1] != "hide-chrome"
                         && tokens[i + 1] != "show-chrome"
                         && tokens[i + 1] != "doctor"
+                        && tokens[i + 1] != "usage"
                     {
                         i += 1;
                     }
@@ -331,6 +353,13 @@ where
             env_per_turn_prefix,
             data_dir,
         })),
+        Some("usage") => Ok(Command::Usage(UsageArgs {
+            cdp_url,
+            selectors_path,
+            data_dir,
+            json: json_flag,
+            cached: cached_flag,
+        })),
         _ => {
             let _ = acp_flag;
             Ok(Command::Acp(AcpArgs {
@@ -370,6 +399,7 @@ USAGE:
   gemini-web-acp hide-chrome [OPTIONS]
   gemini-web-acp show-chrome [OPTIONS]
   gemini-web-acp doctor [OPTIONS]
+  gemini-web-acp usage [--json] [--cached] [OPTIONS]
   gemini-web-acp --version
 
 OPTIONS:
@@ -396,5 +426,6 @@ SUBCOMMANDS:
   hide-chrome                       Move dedicated Chrome window off-screen and remove from taskbar/Alt+Tab
   show-chrome                       Restore dedicated Chrome window onto the desktop for login/inspection
   doctor                            Check Chrome CDP connectivity, tabs, and login state
+  usage                             Fetch (or read --cached) Gemini Web usage limits (--json)
 "#
 }

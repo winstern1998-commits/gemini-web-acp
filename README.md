@@ -19,7 +19,8 @@ gemini-web-acp.exe (Rust)
 
 ### 核心特性
 
-- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.5.0)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.6.0)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **Gemini Web 用量监控与 Orca 状态栏插件（v0.6）**：内置 `gemini-web-acp usage [--json] [--cached]` 子命令，通过后台临时标签抓取 `https://gemini.google.com/usage`（支持 5 小时当前用量、每周限额、重置时间与 `Extra usage`，自动原子缓存到 `%LOCALAPPDATA%\gemini-web-acp\usage.json` 且永不自动拉起 Chrome 或残留临时标签）；附带官方 Orca Manifest v2 插件 [orca-plugin/](orca-plugin/)，在 Orca 左下角状态栏与内置用量并排显示实时百分比，悬停查看详情、点击展开侧栏面板并触发刷新。
 - **零手动启动与免防火墙弹窗（v0.2 / v0.5）**：若开启会话时 Chrome CDP 未运行，默认自动通过跨进程锁 (`chrome-launch.lock`) 在后台无任务栏拉起专属 Chrome（端口探测通过只读 Windows `GetExtendedTcpTable` + 仅回环检测完成，绝不绑定 `0.0.0.0`，彻底消除 Windows Defender 防火墙弹窗；冲突时自动从 `9223` 起递增并写入 `config.json`）；如遇 `401` 需登录自动唤出窗口。可通过 `--no-auto-launch` 或 `GEMINI_WEB_ACP_AUTO_LAUNCH=0` 关闭。
 - **图片附件与 `@file` 资源透传（v0.2 / v0.3）**：声明 `promptCapabilities.image = true` 与 `embeddedContext = true`，支持将 Orca 粘贴的 `image`（base64）或本地图片文件通过 CDP `DOM.setFileInputFiles` 上传到 Gemini Web；非图片 `resource_link`（`@file`）自动解码 Windows `file:///` 路径与百分号编码，嵌入式文本 `resource` 自动以安全反引号围栏透传。
 - **Orca 宿主上下文纠偏与每轮 Bridge 唤醒**：支持 `%LOCALAPPDATA%\gemini-web-acp\workspace-contexts.json`（参考仓库根目录 [workspace-contexts.example.json](workspace-contexts.example.json)）配置全局 `default` 兜底与按目录最长前缀覆盖：
@@ -132,6 +133,39 @@ powershell -ExecutionPolicy Bypass -File .\scripts\test-acp-mock.ps1
 - 当前打开的 Gemini Web 标签页列表；
 - 登录 / 验证状态（仅只读检测，不会绕过鉴权）与模型选择器识别情况；
 - 当前生效的 `selectors.json` 来源路径。
+
+### 3. 查询 Gemini Web 用量 (`usage`)
+
+```powershell
+# 实时抓取 https://gemini.google.com/usage（默认人类可读摘要）
+.\target\release\gemini-web-acp.exe usage
+
+# 机器可读 JSON（供插件或脚本调用；CDP 不可达时自动回退最近一次缓存并标记 stale: true）
+.\target\release\gemini-web-acp.exe usage --json
+
+# 仅读取本地缓存（不访问 Chrome CDP，即时返回）
+.\target\release\gemini-web-acp.exe usage --cached --json
+```
+
+> `usage` 子命令使用独立的 `%LOCALAPPDATA%\gemini-web-acp\usage.lock` 跨进程锁与原子写入 `usage.json`，抓取完成后无条件关闭临时标签页，绝不写入 `managed-tabs.json`，也绝不会自动拉起 Chrome。
+
+### 4. 安装 Orca 状态栏用量插件 (`orca-plugin`)
+
+仓库内置了面向 Orca Manifest v2 的官方风格 `trusted-worker` 插件 [orca-plugin/](orca-plugin/)，可在 Orca 状态栏左下角紧邻内置用量指标展示 Gemini Web 5 小时/每周用量：
+
+```powershell
+# 校验、测试与渲染自检
+orca plugin validate .\orca-plugin
+orca plugin test .\orca-plugin
+orca plugin check .\orca-plugin
+
+# 安装到本机 Orca（首次会打印信任指纹，按提示附带 --approve <fingerprint> 确认安装）
+orca plugin install D:\Other\projects\gemini-web-acp\orca-plugin
+```
+
+- **状态栏交互**：左侧显示 `Gemini X% · 周 Y%`（根据 5h/周用量自动切换正常/预警/告警色调），悬停展示 5h 与每周限额及重置时间，点击立即打开右侧 **Gemini Web Usage** 面板并触发一次实时刷新。
+- **零配置自动定位**：`gemini-web-acp` 在执行 `doctor` / `usage` / `--acp` 时会自动将当前可执行文件路径记录到 `%LOCALAPPDATA%\gemini-web-acp\config.json`（`binary_path`），插件默认自动读取；亦可在插件设置中覆写 `binaryPath` 与后台轮询间隔 `refreshIntervalMinutes`（默认 5 分钟），并在每次 Agent 轮次结束后防抖自动刷新。
+- **Chrome 快捷控制**：面板底部内置「显示 Chrome」与「隐藏 Chrome」按钮，方便随时呼出登录或收起专属 Chrome 窗口。
 
 ## 自定义 `selectors.json`（应对 Gemini Web 前端 DOM 更新）
 

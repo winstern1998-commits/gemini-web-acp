@@ -10,5 +10,6 @@ pub mod session;
 pub mod skills_index;
 pub mod state_machine;
 pub mod tab_pool;
+pub mod usage;
 pub mod window_ctrl;
 pub mod workspace_context;
