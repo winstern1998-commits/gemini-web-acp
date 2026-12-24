@@ -22,7 +22,10 @@ const BIN: &str = env!("CARGO_BIN_EXE_gemini-web-acp");
 #[test]
 fn version_string_reports_v040_and_orca_compat() {
     let v = version_string();
-    assert_eq!(v, "0.68.0 (gemini-web-acp 0.4.0)");
+    assert_eq!(
+        v,
+        format!("0.68.0 (gemini-web-acp {})", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]
@@ -254,6 +257,7 @@ fn minor_2_unc_and_wsl_paths_in_file_uri_and_workspace_matching() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     };
     assert_eq!(
         cfg.build_prefix_for_cwd(r"\\WSL.LOCALHOST\ubuntu\home\lee\proj")
@@ -333,6 +337,7 @@ fn minor_6_include_cwd_suppression_applies_across_default_and_wildcard_layers() 
             inject_orca_host_env: Some(false),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let wc_res = wc_cfg.resolve_for_cwd(r"D:\Other").unwrap();
     assert!(!wc_res.inject_orca_host_env);

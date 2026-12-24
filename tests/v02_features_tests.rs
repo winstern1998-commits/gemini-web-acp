@@ -5,7 +5,8 @@ use gemini_web_acp::acp::{
 use gemini_web_acp::cli::{parse_args, Command, LaunchChromeArgs};
 use gemini_web_acp::config::{
     is_local_port_free, load_persisted_config, pick_available_cdp_port, resolve_max_open_tabs,
-    save_persisted_cdp_url, DeliveryMode, ModelChoice, DEFAULT_MAX_OPEN_TABS,
+    save_persisted_cdp_url, tcp_table_has_local_listener, DeliveryMode, ModelChoice,
+    TcpListenerEntry, DEFAULT_MAX_OPEN_TABS,
 };
 use gemini_web_acp::gemini_web::run_launch_chrome;
 use gemini_web_acp::lock::FileLock;
@@ -71,8 +72,8 @@ fn parses_v02_flags_and_resolves_max_open_tabs_priority() {
 }
 
 #[test]
-fn port_checker_detects_loopback_and_wildcard_0_0_0_0_listeners() {
-    // 1. Loopback 127.0.0.1 listener
+fn port_checker_detects_loopback_and_synthetic_wildcard_listeners_without_firewall_bind() {
+    // 1. Real loopback 127.0.0.1 listener (never triggers Windows Defender Firewall popup)
     let occupied_v4 = TcpListener::bind("127.0.0.1:0").unwrap();
     let port_v4 = occupied_v4.local_addr().unwrap().port();
     assert!(!is_local_port_free(port_v4));
@@ -80,14 +81,35 @@ fn port_checker_detects_loopback_and_wildcard_0_0_0_0_listeners() {
     assert_ne!(picked, port_v4);
     assert!((9223..=9322).contains(&picked));
 
-    // 2. Wildcard 0.0.0.0 listener (crucial on Windows where binding 127.0.0.1 alone can falsely succeed)
-    let occupied_any = TcpListener::bind("0.0.0.0:0").unwrap();
-    let port_any = occupied_any.local_addr().unwrap().port();
-    assert!(
-        !is_local_port_free(port_any),
-        "0.0.0.0 listener on port {} must be detected as occupied",
-        port_any
-    );
+    // 2. Synthetic TCP table entries for IPv4 0.0.0.0, IPv6 [::], loopback 127.0.0.1 / [::1], and unrelated NIC IP
+    let entries = vec![
+        TcpListenerEntry {
+            addr: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            port: 9222,
+        },
+        TcpListenerEntry {
+            addr: std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            port: 9224,
+        },
+        TcpListenerEntry {
+            addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port: 9225,
+        },
+        TcpListenerEntry {
+            addr: std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            port: 9226,
+        },
+        TcpListenerEntry {
+            addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 50)),
+            port: 9227,
+        },
+    ];
+    assert!(tcp_table_has_local_listener(&entries, 9222));
+    assert!(!tcp_table_has_local_listener(&entries, 9223));
+    assert!(tcp_table_has_local_listener(&entries, 9224));
+    assert!(tcp_table_has_local_listener(&entries, 9225));
+    assert!(tcp_table_has_local_listener(&entries, 9226));
+    assert!(!tcp_table_has_local_listener(&entries, 9227));
 }
 
 #[test]

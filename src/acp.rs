@@ -2,7 +2,7 @@ use crate::config::{build_config_options, AppConfig, DeliveryMode, ModelChoice};
 use crate::gemini_web::{GeminiError, GeminiWebManager};
 use crate::selectors::SelectorsConfig;
 use crate::session::{now_secs, SessionStore, TurnRecord};
-use crate::skills_index::{discover_skills, DEFAULT_MAX_SKILLS};
+use crate::skills_index::{discover_skills_with_bot, DEFAULT_MAX_SKILLS};
 use crate::state_machine::CaptureEvent;
 use crate::workspace_context::{OrcaHostEnv, WorkspaceContextsConfig};
 use serde_json::{json, Value};
@@ -596,13 +596,26 @@ impl AcpServer {
             }
         };
 
-        let needs_first_turn_context = !rec.context_injected;
+        // Only attempt first-turn injection if context wasn't already injected AND either:
+        // - this is a brand-new session (empty history & no conversation_url), OR
+        // - a previous Turn 1 skipped host-env injection (e.g. slash command) and explicitly deferred it.
+        // Legacy pre-v0.3 resumed sessions (history non-empty or conversation_url set with context_deferred=false)
+        // will NOT receive a surprise Turn-1 injection.
+        let needs_first_turn_context = !rec.context_injected
+            && (rec.context_deferred
+                || (rec.history.is_empty() && rec.conversation_url.is_none()));
         let composed = match &self.workspace_contexts {
             Some(wc) => {
                 let skills_index = if needs_first_turn_context {
                     wc.resolve_for_cwd(&rec.cwd)
                         .filter(|r| r.inject_skills_index)
-                        .map(|_| discover_skills(Some(Path::new(&rec.cwd)), DEFAULT_MAX_SKILLS))
+                        .map(|r| {
+                            discover_skills_with_bot(
+                                Some(Path::new(&rec.cwd)),
+                                r.bot_mode,
+                                DEFAULT_MAX_SKILLS,
+                            )
+                        })
                 } else {
                     None
                 };
@@ -691,6 +704,10 @@ impl AcpServer {
                             let s = store.lock().await;
                             let _ = s.update(&sid, |r| {
                                 r.conversation_url = Some(new_url);
+                                if injected_first_turn_context {
+                                    r.context_injected = true;
+                                    r.context_deferred = false;
+                                }
                             });
                         });
                     },
@@ -728,6 +745,9 @@ impl AcpServer {
                     if let Err(e) = store.update(&session_id, |r| {
                         if injected_first_turn_context {
                             r.context_injected = true;
+                            r.context_deferred = false;
+                        } else if needs_first_turn_context {
+                            r.context_deferred = true;
                         }
                         if let Some(url) = result.conversation_url.clone() {
                             r.conversation_url = Some(url);

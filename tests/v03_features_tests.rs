@@ -45,6 +45,7 @@ fn workspace_contexts_matching_longest_prefix_case_insensitive_and_boundary_safe
                 ..Default::default()
             },
         ],
+        ..Default::default()
     };
 
     // Longest-prefix + case-insensitive + mixed slash separators

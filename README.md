@@ -19,8 +19,8 @@ gemini-web-acp.exe (Rust)
 
 ### 核心特性
 
-- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.4.0)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
-- **零手动启动（v0.2）**：若开启会话时 Chrome CDP 未运行，默认自动通过跨进程锁 (`chrome-launch.lock`) 在后台无任务栏拉起专属 Chrome（端口冲突自动从 `9223` 起递增并写入 `config.json`）；如遇 `401` 需登录自动唤出窗口。可通过 `--no-auto-launch` 或 `GEMINI_WEB_ACP_AUTO_LAUNCH=0` 关闭。
+- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.5.0)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **零手动启动与免防火墙弹窗（v0.2 / v0.5）**：若开启会话时 Chrome CDP 未运行，默认自动通过跨进程锁 (`chrome-launch.lock`) 在后台无任务栏拉起专属 Chrome（端口探测通过只读 Windows `GetExtendedTcpTable` + 仅回环检测完成，绝不绑定 `0.0.0.0`，彻底消除 Windows Defender 防火墙弹窗；冲突时自动从 `9223` 起递增并写入 `config.json`）；如遇 `401` 需登录自动唤出窗口。可通过 `--no-auto-launch` 或 `GEMINI_WEB_ACP_AUTO_LAUNCH=0` 关闭。
 - **图片附件与 `@file` 资源透传（v0.2 / v0.3）**：声明 `promptCapabilities.image = true` 与 `embeddedContext = true`，支持将 Orca 粘贴的 `image`（base64）或本地图片文件通过 CDP `DOM.setFileInputFiles` 上传到 Gemini Web；非图片 `resource_link`（`@file`）自动解码 Windows `file:///` 路径与百分号编码，嵌入式文本 `resource` 自动以安全反引号围栏透传。
 - **Orca 宿主上下文纠偏与每轮 Bridge 唤醒**：支持 `%LOCALAPPDATA%\gemini-web-acp\workspace-contexts.json`（参考仓库根目录 [workspace-contexts.example.json](workspace-contexts.example.json)）配置全局 `default` 兜底与按目录最长前缀覆盖：
   - **首轮动态宿主纠偏**：新建会话首轮自动注入极简 `## Orca host environment` 块（包含 `bridge_node`、`cwd`、严格白名单采集的非敏感 Orca 运行时变量，以及可选的本地 `.agents/skills` frontmatter 精简索引），引导云端模型通过 `Http Only Sandbox Bridge` 操作本地项目文件与 `[Referenced file: ...]`；
@@ -166,7 +166,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\test-acp-mock.ps1
 
 - **优先级**：具体路径最长前缀 `rules[]` > 通配规则 `path: "*"` > 全局 `default` > 环境变量基线。未在具体 `rule` 中设置的字段自动继承 `default`；显式设置为空字符串 `""`（例如 `"per_turn_prefix": ""`）表示在该目录关闭该项。
 - **模板变量**：`first_turn_prefix`（兼容旧键名 `prefix`）与 `per_turn_prefix` 均支持 `{cwd}` 与 `{bridge_node}` 占位符替换。
-- **最小化 `.agents/skills` 索引发现（v0.4）**：当 `inject_orca_host_env` 启用且 `inject_skills_index` 未关闭（默认为 `true`，远程节点规则可通过 `"inject_skills_index": false` 显式关闭）时，仅扫描标准 `<cwd>/.agents/skills/*/SKILL.md` 与 `~/.agents/skills/*/SKILL.md`（严格 1 层、跳过符号链接/重解析点、仅读取 YAML frontmatter 中的 `name` 与截断至 120 字符的单行 `description`，绝不读取正文；项目级同名覆盖全局级，上限 25 条），并在首轮 `## Orca host environment` 中附注其为本机路径（可经由本机 Bridge 或 `orca skills get <name>` 按需读取）。
+- **最小化 `.agents/skills` 索引发现（v0.4 / v0.5）**：当 `inject_orca_host_env` 启用且 `inject_skills_index` 未关闭（默认为 `true`，远程节点规则可通过 `"inject_skills_index": false` 显式关闭）时，扫描 `<cwd>/.agents/skills/*/SKILL.md` 与 `~/.agents/skills/*/SKILL.md`（Bot 模式下额外优先扫描 `<cwd>/skills/*/SKILL.md`；严格 1 层、跳过符号链接/重解析点、以 32 KiB 硬上限仅读取 YAML frontmatter 中的 `name` 与截断至 120 字符的单行 `description`，绝不读取正文；优先级 Bot > Project > Global，上限 25 条），并在首轮 `## Orca host environment` 中附注其为本机路径（可经由本机 Bridge 或 `orca skills get <name>` 按需读取）。
+- **自动 Orca Bot 模式（v0.5）**：当 `cwd` 命中 `\.orca\bots\<name>` 或目录同时存在 `bot.json` 与 `SOUL.md` 时自动启用 Bot 模式（可在 `default` 或 `rules` 中通过 `"bot_mode": false|true` 显式覆写）：首轮自动注入 Bot 宿主纠偏、指导模型通过本机 Bridge 执行 `SOUL.md`/`MEMORY.md`/`memory/`/`skills/` 及 `orca bot`/`orca orchestration`/`gh`/`orca linear` 命令、遵守 `NO_REPLY` 等协议，并自动索引 `<cwd>/skills/*/SKILL.md`。
+- **跨机开发模式（Bridge 版 `~/.ssh/config`，v0.5）**：支持在 `workspace-contexts.json` 顶层配置 `local_bridge_node` 与 `targets[]`（`alias`、`node_id`、`os`、`default_cwd`、`description` — 严禁存放 IP/密钥/密码），并在项目规则中配置 `target` 与 `remote_cwd`：首轮自动以双层结构清晰隔离 **Remote execution target**（提示长命令优先 `start_job`/`poll_job`，严禁把 Windows `C:\`/`D:\` 路径传给 Linux/WSL/K8s 节点）与 **Local Orca host**，并附带 `Available Bridge targets` 速查目录，方便在任意会话中直接用别名调度远端节点。
 - **边界保护**：
   - 用户原文已包含 `per_turn_prefix` 时自动去重，不重复前置；
   - 以 `/` 开头的斜杠控制命令跳过全部前置注入；

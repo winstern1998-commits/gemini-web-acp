@@ -241,6 +241,7 @@ fn default_fallback_path_override_wildcard_and_env_baselines() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     };
     assert_eq!(
         wildcard_cfg

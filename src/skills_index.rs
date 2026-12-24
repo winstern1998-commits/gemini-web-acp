@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_MAX_SKILLS: usize = 25;
@@ -9,6 +9,7 @@ const MAX_FRONTMATTER_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillScope {
+    Bot,
     Project,
     Global,
 }
@@ -16,6 +17,7 @@ pub enum SkillScope {
 impl SkillScope {
     pub fn as_str(&self) -> &'static str {
         match self {
+            SkillScope::Bot => "bot",
             SkillScope::Project => "project",
             SkillScope::Global => "global",
         }
@@ -89,15 +91,34 @@ pub fn default_global_skills_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".agents").join("skills"))
 }
 
-/// Discover skills from ONLY standard `.agents/skills` locations:
+/// Discover skills from standard `.agents/skills` locations:
 /// 1. `<cwd>/.agents/skills/*/SKILL.md` (project-level)
 /// 2. `~/.agents/skills/*/SKILL.md` (global-level)
 pub fn discover_skills(cwd: Option<&Path>, max_skills: usize) -> SkillsIndex {
-    let project_root = cwd
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.join(".agents").join("skills"));
+    discover_skills_with_bot(cwd, false, max_skills)
+}
+
+/// Discover skills, optionally including `<cwd>/skills/*/SKILL.md` for Orca Bot workspaces.
+/// Precedence: Bot (`<cwd>/skills`) > Project (`<cwd>/.agents/skills`) > Global (`~/.agents/skills`).
+pub fn discover_skills_with_bot(
+    cwd: Option<&Path>,
+    include_bot_skills: bool,
+    max_skills: usize,
+) -> SkillsIndex {
+    let valid_cwd = cwd.filter(|p| !p.as_os_str().is_empty());
+    let bot_root = if include_bot_skills {
+        valid_cwd.map(|p| p.join("skills"))
+    } else {
+        None
+    };
+    let project_root = valid_cwd.map(|p| p.join(".agents").join("skills"));
     let global_root = default_global_skills_dir();
-    discover_skills_in_roots(project_root.as_deref(), global_root.as_deref(), max_skills)
+    discover_skills_in_roots_with_bot(
+        bot_root.as_deref(),
+        project_root.as_deref(),
+        global_root.as_deref(),
+        max_skills,
+    )
 }
 
 /// Deterministic, hermetic discovery against explicit project and global `.agents/skills` roots.
@@ -106,6 +127,20 @@ pub fn discover_skills_in_roots(
     global_skills_dir: Option<&Path>,
     max_skills: usize,
 ) -> SkillsIndex {
+    discover_skills_in_roots_with_bot(None, project_skills_dir, global_skills_dir, max_skills)
+}
+
+/// Deterministic, hermetic discovery against explicit Bot (`skills/`), Project (`.agents/skills/`),
+/// and Global (`~/.agents/skills/`) roots.
+pub fn discover_skills_in_roots_with_bot(
+    bot_skills_dir: Option<&Path>,
+    project_skills_dir: Option<&Path>,
+    global_skills_dir: Option<&Path>,
+    max_skills: usize,
+) -> SkillsIndex {
+    let mut bot_entries = bot_skills_dir
+        .map(|d| scan_skills_dir(d, SkillScope::Bot))
+        .unwrap_or_default();
     let mut project_entries = project_skills_dir
         .map(|d| scan_skills_dir(d, SkillScope::Project))
         .unwrap_or_default();
@@ -113,13 +148,18 @@ pub fn discover_skills_in_roots(
         .map(|d| scan_skills_dir(d, SkillScope::Global))
         .unwrap_or_default();
 
+    sort_entries(&mut bot_entries);
     sort_entries(&mut project_entries);
     sort_entries(&mut global_entries);
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut combined: Vec<SkillEntry> = Vec::new();
 
-    for entry in project_entries.into_iter().chain(global_entries.into_iter()) {
+    for entry in bot_entries
+        .into_iter()
+        .chain(project_entries.into_iter())
+        .chain(global_entries.into_iter())
+    {
         let key = entry.name.to_ascii_lowercase();
         if seen.insert(key) {
             combined.push(entry);
@@ -234,9 +274,11 @@ fn make_absolute_path(path: &Path) -> PathBuf {
 
 /// Read ONLY the leading YAML frontmatter (`---` ... `---`) from `SKILL.md`,
 /// stopping immediately at the closing delimiter without ever reading the file body.
+/// Strictly capped at `MAX_FRONTMATTER_BYTES + 1` bytes via `Read::take` even for single-line files.
 fn read_skill_frontmatter(path: &Path, fallback_name: &str) -> Option<(String, String)> {
     let file = File::open(path).ok()?;
-    let mut reader = BufReader::new(file);
+    let limited = file.take((MAX_FRONTMATTER_BYTES + 1) as u64);
+    let mut reader = BufReader::new(limited);
     let mut bytes_read = 0usize;
     let mut buf = Vec::new();
 

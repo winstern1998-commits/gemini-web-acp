@@ -43,10 +43,28 @@ impl OrcaHostEnv {
     }
 }
 
+/// Multi-node Bridge target entry (analogous to an `~/.ssh/config` host alias).
+/// Contains ONLY non-sensitive routing metadata — never store IPs, keys, or credentials.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BridgeTarget {
+    pub alias: String,
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceContextDefaults {
     #[serde(default)]
     pub bridge_node: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub remote_cwd: Option<String>,
     #[serde(default)]
     pub per_turn_prefix: Option<String>,
     #[serde(default, alias = "prefix")]
@@ -57,6 +75,8 @@ pub struct WorkspaceContextDefaults {
     pub inject_skills_index: Option<bool>,
     #[serde(default)]
     pub include_cwd: Option<bool>,
+    #[serde(default)]
+    pub bot_mode: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -65,6 +85,10 @@ pub struct WorkspaceContextRule {
     #[serde(default)]
     pub bridge_node: Option<String>,
     #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub remote_cwd: Option<String>,
+    #[serde(default)]
     pub per_turn_prefix: Option<String>,
     #[serde(default, alias = "prefix")]
     pub first_turn_prefix: Option<String>,
@@ -74,10 +98,16 @@ pub struct WorkspaceContextRule {
     pub inject_skills_index: Option<bool>,
     #[serde(default)]
     pub include_cwd: Option<bool>,
+    #[serde(default)]
+    pub bot_mode: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceContextsConfig {
+    #[serde(default)]
+    pub local_bridge_node: Option<String>,
+    #[serde(default)]
+    pub targets: Vec<BridgeTarget>,
     #[serde(default)]
     pub default: Option<WorkspaceContextDefaults>,
     #[serde(default)]
@@ -88,11 +118,17 @@ pub struct WorkspaceContextsConfig {
 pub struct ResolvedWorkspaceContext {
     pub cwd: String,
     pub bridge_node: Option<String>,
+    pub local_bridge_node: Option<String>,
+    pub target_alias: Option<String>,
+    pub remote_cwd: Option<String>,
+    pub remote_os: Option<String>,
+    pub targets: Vec<BridgeTarget>,
     pub per_turn_prefix: Option<String>,
     pub first_turn_prefix: Option<String>,
     pub inject_orca_host_env: bool,
     pub inject_skills_index: bool,
     pub include_cwd: bool,
+    pub bot_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +136,27 @@ pub struct ComposedPrompt {
     pub effective_text: String,
     pub injected_first_turn_context: bool,
     pub injected_per_turn_prefix: bool,
+}
+
+/// Detect whether `cwd` is an Orca Bot workspace:
+/// 1. Path matches `/.orca/bots/<name>` (slash-normalized, case-insensitive on Windows), OR
+/// 2. Directory contains both `bot.json` and `SOUL.md` (read-only existence check; never reads secrets).
+pub fn is_orca_bot_workspace(cwd: &str) -> bool {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let norm = normalize_path_for_match(trimmed);
+    let lower = norm.to_ascii_lowercase();
+    if let Some(idx) = lower.find("/.orca/bots/") {
+        let rest = &lower[idx + "/.orca/bots/".len()..];
+        let bot_name = rest.split('/').next().unwrap_or("");
+        if !bot_name.is_empty() {
+            return true;
+        }
+    }
+    let dir = Path::new(trimmed);
+    dir.join("bot.json").is_file() && dir.join("SOUL.md").is_file()
 }
 
 impl WorkspaceContextsConfig {
@@ -141,7 +198,8 @@ impl WorkspaceContextsConfig {
             return Ok(Some((Self::default(), path)));
         }
 
-        // Accept either `{ "default": ..., "rules": [...] }` or a bare JSON array `[...]`
+        // Accept either `{ "local_bridge_node": ..., "targets": [...], "default": ..., "rules": [...] }`
+        // or a bare JSON array `[...]`
         let cfg = if raw.trim_start().starts_with('[') {
             let rules: Vec<WorkspaceContextRule> = serde_json::from_str(&raw).map_err(|e| {
                 format!(
@@ -151,6 +209,8 @@ impl WorkspaceContextsConfig {
                 )
             })?;
             Self {
+                local_bridge_node: None,
+                targets: Vec::new(),
                 default: None,
                 rules,
             }
@@ -198,6 +258,8 @@ impl WorkspaceContextsConfig {
             };
             Some(WorkspaceContextDefaults {
                 bridge_node: clean_node.clone(),
+                target: None,
+                remote_cwd: None,
                 per_turn_prefix: resolved_prefix,
                 first_turn_prefix: None,
                 inject_orca_host_env: if clean_node.is_some() {
@@ -211,6 +273,7 @@ impl WorkspaceContextsConfig {
                 } else {
                     None
                 },
+                bot_mode: None,
             })
         } else {
             None
@@ -230,6 +293,8 @@ impl WorkspaceContextsConfig {
                 if let Some(env_def) = env_defaults {
                     Ok(Some((
                         Self {
+                            local_bridge_node: clean_node,
+                            targets: Vec::new(),
                             default: Some(env_def),
                             rules: Vec::new(),
                         },
@@ -240,6 +305,17 @@ impl WorkspaceContextsConfig {
                 }
             }
         }
+    }
+
+    /// Find a configured Bridge target by alias (case-insensitive).
+    pub fn find_target(&self, alias: &str) -> Option<&BridgeTarget> {
+        let needle = alias.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.targets
+            .iter()
+            .find(|t| t.alias.trim().eq_ignore_ascii_case(needle))
     }
 
     /// Find the longest-prefix (or exact) concrete path rule matching `cwd`.
@@ -296,22 +372,71 @@ impl WorkspaceContextsConfig {
             acc = merge_rule_into_defaults(&acc, r);
         }
 
-        let bridge_node = non_empty_trimmed(acc.bridge_node.as_deref());
+        let explicit_local_node = non_empty_trimmed(self.local_bridge_node.as_deref());
+        let target_alias = non_empty_trimmed(acc.target.as_deref());
+        let resolved_target = target_alias
+            .as_deref()
+            .and_then(|alias| self.find_target(alias))
+            .cloned();
+
+        // Explicit bridge_node on the winning rule overrides target.node_id; otherwise target.node_id wins over inherited default.bridge_node
+        let rule_explicit_bridge_node = matched
+            .and_then(|r| r.bridge_node.as_deref())
+            .or_else(|| wildcard.and_then(|w| w.bridge_node.as_deref()));
+
+        let bridge_node = if let Some(explicit) = rule_explicit_bridge_node {
+            non_empty_trimmed(Some(explicit))
+        } else if let Some(t) = &resolved_target {
+            non_empty_trimmed(Some(&t.node_id))
+        } else {
+            non_empty_trimmed(acc.bridge_node.as_deref())
+        };
+
+        let remote_cwd = non_empty_trimmed(acc.remote_cwd.as_deref()).or_else(|| {
+            resolved_target
+                .as_ref()
+                .and_then(|t| non_empty_trimmed(t.default_cwd.as_deref()))
+        });
+        let remote_os = resolved_target
+            .as_ref()
+            .and_then(|t| non_empty_trimmed(t.os.as_deref()));
+
+        // Only fall back local_bridge_node to default.bridge_node when cross-machine target/remote_cwd is active
+        // so legacy v0.4 rule-level `bridge_node` overrides remain 100% backward compatible.
+        let local_bridge_node = explicit_local_node.or_else(|| {
+            if target_alias.is_some() || remote_cwd.is_some() {
+                self.default
+                    .as_ref()
+                    .and_then(|d| non_empty_trimmed(d.bridge_node.as_deref()))
+            } else {
+                None
+            }
+        });
+
         let per_turn_prefix = non_empty_trimmed(acc.per_turn_prefix.as_deref());
         let first_turn_prefix = non_empty_trimmed(acc.first_turn_prefix.as_deref());
         let inject_orca_host_env = acc.inject_orca_host_env.unwrap_or(false);
-        let inject_skills_index =
-            inject_orca_host_env && acc.inject_skills_index.unwrap_or(true);
+        let inject_skills_index = inject_orca_host_env && acc.inject_skills_index.unwrap_or(true);
         let include_cwd = acc.include_cwd.unwrap_or(inject_orca_host_env);
+        let trimmed_cwd = cwd.trim().to_string();
+        let bot_mode = acc
+            .bot_mode
+            .unwrap_or_else(|| is_orca_bot_workspace(&trimmed_cwd));
 
         Some(ResolvedWorkspaceContext {
-            cwd: cwd.trim().to_string(),
+            cwd: trimmed_cwd,
             bridge_node,
+            local_bridge_node,
+            target_alias: resolved_target.map(|t| t.alias).or(target_alias),
+            remote_cwd,
+            remote_os,
+            targets: self.targets.clone(),
             per_turn_prefix,
             first_turn_prefix,
             inject_orca_host_env,
             inject_skills_index,
             include_cwd,
+            bot_mode,
         })
     }
 
@@ -335,7 +460,7 @@ impl WorkspaceContextsConfig {
         self.compose_prompt_with_skills(cwd, payload_text, is_first_turn, has_images, orca_env, None)
     }
 
-    /// Compose the effective prompt text with an optional pre-discovered `.agents/skills` index.
+    /// Compose the effective prompt text with an optional pre-discovered skills index.
     pub fn compose_prompt_with_skills(
         &self,
         cwd: &str,
@@ -363,6 +488,19 @@ impl WorkspaceContextsConfig {
 }
 
 impl ResolvedWorkspaceContext {
+    pub fn is_cross_machine(&self) -> bool {
+        if self.target_alias.is_some() || self.remote_cwd.is_some() {
+            return true;
+        }
+        if let (Some(node), Some(local)) = (
+            self.bridge_node.as_deref(),
+            self.local_bridge_node.as_deref(),
+        ) {
+            return !node.eq_ignore_ascii_case(local);
+        }
+        false
+    }
+
     pub fn build_first_turn_context(
         &self,
         orca_env: &OrcaHostEnv,
@@ -373,54 +511,145 @@ impl ResolvedWorkspaceContext {
         if self.inject_orca_host_env {
             let mut lines: Vec<String> = Vec::new();
             lines.push("## Orca host environment".to_string());
-            lines.push(
-                "This session runs inside local Orca (project Worktree chat), bridged to Gemini Web via gemini-web-acp."
-                    .to_string(),
-            );
-            if let Some(node) = self.bridge_node.as_deref() {
-                lines.push(format!(
-                    "- Local execution bridge: use `Http Only Sandbox Bridge` on node `{}`.",
-                    node
-                ));
-            } else {
+
+            if self.bot_mode {
+                let host_node = self
+                    .local_bridge_node
+                    .as_deref()
+                    .or(self.bridge_node.as_deref());
                 lines.push(
-                    "- Local execution bridge: use `Http Only Sandbox Bridge`.".to_string(),
-                );
-            }
-            if self.include_cwd && !self.cwd.is_empty() {
-                lines.push(format!("- Workspace CWD: {}", self.cwd));
-            }
-            if let Some(sid) = orca_env.agent_session_id.as_deref() {
-                lines.push(format!("- Orca session ID: {}", sid));
-            }
-            if let Some(scratch) = orca_env.chat_scratch_dir.as_deref() {
-                lines.push(format!("- Orca scratch dir: {}", scratch));
-            }
-            if let Some(cli) = orca_env.cli_command.as_deref() {
-                lines.push(format!("- Orca CLI: {}", cli));
-            }
-            if let Some(node) = self.bridge_node.as_deref() {
-                lines.push(format!(
-                    "- Rules: For file inspection, `[Referenced file: ...]` paths, project conventions (`AGENTS.md`/`GEMINI.md`/`README.md`), or shell commands, operate on `{}` under Workspace CWD instead of claiming no local access.",
-                    node
-                ));
-            } else {
-                lines.push(
-                    "- Rules: For file inspection, `[Referenced file: ...]` paths, project conventions (`AGENTS.md`/`GEMINI.md`/`README.md`), or shell commands, use `Http Only Sandbox Bridge` under Workspace CWD instead of claiming no local access."
+                    "This session runs as an **Orca Bot** inside local Orca, bridged to Gemini Web via gemini-web-acp."
                         .to_string(),
                 );
+                if let Some(node) = host_node {
+                    lines.push(format!(
+                        "- Local host execution bridge: use `Http Only Sandbox Bridge` on node `{}`.",
+                        node
+                    ));
+                } else {
+                    lines.push(
+                        "- Local host execution bridge: use `Http Only Sandbox Bridge`."
+                            .to_string(),
+                    );
+                }
+                if self.include_cwd && !self.cwd.is_empty() {
+                    lines.push(format!("- Bot home (Workspace CWD): {}", self.cwd));
+                }
+                append_whitelisted_orca_env_lines(&mut lines, orca_env);
+                if let Some(node) = host_node {
+                    lines.push(format!(
+                        "- Bot execution rules: Any Bot-rule instructions to read/edit `SOUL.md`, `MEMORY.md`, `memory/`, `skills/`, or execute `orca bot ...`, `orca orchestration ...`, `gh ...`, or `orca linear ...` MUST be executed via `Http Only Sandbox Bridge` on node `{}` with `cwd = {}` instead of claiming no local access.",
+                        node,
+                        if self.cwd.is_empty() { "<Bot home>" } else { self.cwd.as_str() }
+                    ));
+                } else {
+                    lines.push(
+                        "- Bot execution rules: Any Bot-rule instructions to read/edit `SOUL.md`, `MEMORY.md`, `memory/`, `skills/`, or execute `orca bot ...`, `orca orchestration ...`, `gh ...`, or `orca linear ...` MUST be executed via `Http Only Sandbox Bridge` under Bot home instead of claiming no local access."
+                            .to_string(),
+                    );
+                }
+                lines.push(
+                    "- Bot protocol discipline: Strictly follow all Bot protocol conventions, including outputting exact `NO_REPLY` with no extra text whenever Bot rules require silence."
+                        .to_string(),
+                );
+            } else if self.is_cross_machine() {
+                lines.push(
+                    "This session runs inside local Orca (cross-machine project chat), bridged to Gemini Web via gemini-web-acp."
+                        .to_string(),
+                );
+                lines.push(String::new());
+                lines.push("### Remote execution target".to_string());
+                match (self.target_alias.as_deref(), self.bridge_node.as_deref()) {
+                    (Some(alias), Some(node)) => lines.push(format!(
+                        "- Remote Bridge target: `{}` -> node `{}` (via `Http Only Sandbox Bridge`).",
+                        alias, node
+                    )),
+                    (None, Some(node)) => lines.push(format!(
+                        "- Remote Bridge node: `{}` (via `Http Only Sandbox Bridge`).",
+                        node
+                    )),
+                    _ => lines.push(
+                        "- Remote Bridge target: use `Http Only Sandbox Bridge`.".to_string(),
+                    ),
+                }
+                if let Some(os) = self.remote_os.as_deref() {
+                    lines.push(format!("- Remote OS / shell: {}", os));
+                }
+                if let Some(rcwd) = self.remote_cwd.as_deref() {
+                    lines.push(format!("- Remote CWD: {}", rcwd));
+                }
+                lines.push(
+                    "- Remote execution rules: Run project builds, tests, git, and code inspection on the Remote Bridge node under Remote CWD. Prefer `start_job` / `poll_job` for long-running commands (builds, training, log tails). NEVER pass local Windows paths (`C:\\...`, `D:\\...`) to remote Linux/WSL/K8s Bridge nodes."
+                        .to_string(),
+                );
+
+                lines.push(String::new());
+                lines.push("### Local Orca host".to_string());
+                if let Some(local_node) = self.local_bridge_node.as_deref() {
+                    lines.push(format!(
+                        "- Local host Bridge node: `{}` (use ONLY for local host tasks such as `orca` CLI, local skills, or local-only files).",
+                        local_node
+                    ));
+                }
+                if self.include_cwd && !self.cwd.is_empty() {
+                    lines.push(format!("- Local Orca host CWD: {}", self.cwd));
+                }
+                append_whitelisted_orca_env_lines(&mut lines, orca_env);
+            } else {
+                lines.push(
+                    "This session runs inside local Orca (project Worktree chat), bridged to Gemini Web via gemini-web-acp."
+                        .to_string(),
+                );
+                if let Some(node) = self.bridge_node.as_deref() {
+                    lines.push(format!(
+                        "- Local execution bridge: use `Http Only Sandbox Bridge` on node `{}`.",
+                        node
+                    ));
+                } else {
+                    lines.push(
+                        "- Local execution bridge: use `Http Only Sandbox Bridge`.".to_string(),
+                    );
+                }
+                if self.include_cwd && !self.cwd.is_empty() {
+                    lines.push(format!("- Workspace CWD: {}", self.cwd));
+                }
+                append_whitelisted_orca_env_lines(&mut lines, orca_env);
+                if let Some(node) = self.bridge_node.as_deref() {
+                    lines.push(format!(
+                        "- Rules: For file inspection, `[Referenced file: ...]` paths, project conventions (`AGENTS.md`/`GEMINI.md`/`README.md`), or shell commands, operate on `{}` under Workspace CWD instead of claiming no local access.",
+                        node
+                    ));
+                } else {
+                    lines.push(
+                        "- Rules: For file inspection, `[Referenced file: ...]` paths, project conventions (`AGENTS.md`/`GEMINI.md`/`README.md`), or shell commands, use `Http Only Sandbox Bridge` under Workspace CWD instead of claiming no local access."
+                            .to_string(),
+                    );
+                }
             }
+
+            if let Some(targets_md) = format_bridge_targets_subsection(&self.targets) {
+                lines.push(String::new());
+                lines.push(targets_md);
+            }
+
             if self.inject_skills_index {
-                if let Some(skills_md) = skills_index.and_then(|idx| idx.format_markdown_subsection())
+                if let Some(skills_md) =
+                    skills_index.and_then(|idx| idx.format_markdown_subsection())
                 {
                     lines.push(String::new());
                     lines.push(skills_md);
                 }
             }
+
             blocks.push(lines.join("\n"));
 
             if let Some(custom) = self.first_turn_prefix.as_deref() {
-                let expanded = expand_template(custom, &self.cwd, self.bridge_node.as_deref());
+                let expanded = expand_template_full(
+                    custom,
+                    &self.cwd,
+                    self.bridge_node.as_deref(),
+                    self.remote_cwd.as_deref(),
+                );
                 let trimmed = expanded.trim();
                 if !trimmed.is_empty() {
                     blocks.push(trimmed.to_string());
@@ -429,7 +658,12 @@ impl ResolvedWorkspaceContext {
         } else {
             let mut legacy_lines: Vec<String> = Vec::new();
             if let Some(custom) = self.first_turn_prefix.as_deref() {
-                let expanded = expand_template(custom, &self.cwd, self.bridge_node.as_deref());
+                let expanded = expand_template_full(
+                    custom,
+                    &self.cwd,
+                    self.bridge_node.as_deref(),
+                    self.remote_cwd.as_deref(),
+                );
                 let trimmed = expanded.trim();
                 if !trimmed.is_empty() {
                     legacy_lines.push(trimmed.to_string());
@@ -495,7 +729,14 @@ impl ResolvedWorkspaceContext {
         let expanded_per_turn = self
             .per_turn_prefix
             .as_deref()
-            .map(|p| expand_template(p, &self.cwd, self.bridge_node.as_deref()))
+            .map(|p| {
+                expand_template_full(
+                    p,
+                    &self.cwd,
+                    self.bridge_node.as_deref(),
+                    self.remote_cwd.as_deref(),
+                )
+            })
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
@@ -505,7 +746,11 @@ impl ResolvedWorkspaceContext {
             let already_in_user = payload_text.to_ascii_lowercase().contains(&lower_prefix);
             let already_in_first = first_turn_ctx
                 .as_deref()
-                .map(|ctx| ctx.trim_start().to_ascii_lowercase().starts_with(&lower_prefix))
+                .map(|ctx| {
+                    ctx.trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with(&lower_prefix)
+                })
                 .unwrap_or(false);
             !already_in_user && !already_in_first
         });
@@ -537,6 +782,55 @@ impl ResolvedWorkspaceContext {
     }
 }
 
+fn append_whitelisted_orca_env_lines(lines: &mut Vec<String>, orca_env: &OrcaHostEnv) {
+    if let Some(sid) = orca_env.agent_session_id.as_deref() {
+        lines.push(format!("- Orca session ID: {}", sid));
+    }
+    if let Some(scratch) = orca_env.chat_scratch_dir.as_deref() {
+        lines.push(format!("- Orca scratch dir: {}", scratch));
+    }
+    if let Some(cli) = orca_env.cli_command.as_deref() {
+        lines.push(format!("- Orca CLI: {}", cli));
+    }
+}
+
+fn format_bridge_targets_subsection(targets: &[BridgeTarget]) -> Option<String> {
+    let valid: Vec<&BridgeTarget> = targets
+        .iter()
+        .filter(|t| !t.alias.trim().is_empty() && !t.node_id.trim().is_empty())
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+
+    let mut lines = Vec::with_capacity(valid.len() + 2);
+    lines.push("### Available Bridge targets".to_string());
+    lines.push(
+        "When the user references any target alias below, route commands/files to its `node_id` via `Http Only Sandbox Bridge` (prefer `start_job` / `poll_job` for long-running commands; never pass local Windows `C:\\`/`D:\\` paths to Linux/WSL/K8s nodes):"
+            .to_string(),
+    );
+    for t in valid {
+        let mut meta = Vec::new();
+        if let Some(os) = non_empty_trimmed(t.os.as_deref()) {
+            meta.push(os);
+        }
+        if let Some(dcwd) = non_empty_trimmed(t.default_cwd.as_deref()) {
+            meta.push(format!("default cwd: `{}`", dcwd));
+        }
+        let mut line = format!("- `{}` -> `{}`", t.alias.trim(), t.node_id.trim());
+        if !meta.is_empty() {
+            line.push_str(" | ");
+            line.push_str(&meta.join(" | "));
+        }
+        if let Some(desc) = non_empty_trimmed(t.description.as_deref()) {
+            line.push_str(" — ");
+            line.push_str(&desc);
+        }
+        lines.push(line);
+    }
+    Some(lines.join("\n"))
+}
+
 /// Apply optional first-turn workspace context prefix to prompt text.
 pub fn apply_workspace_prefix(prefix: &str, prompt_text: &str) -> String {
     let p = prefix.trim();
@@ -552,8 +846,18 @@ pub fn apply_workspace_prefix(prefix: &str, prompt_text: &str) -> String {
 /// Single-pass placeholder substitution so a `{cwd}` value containing `{bridge_node}`
 /// (or vice versa) is never double-substituted.
 pub fn expand_template(template: &str, cwd: &str, bridge_node: Option<&str>) -> String {
+    expand_template_full(template, cwd, bridge_node, None)
+}
+
+pub fn expand_template_full(
+    template: &str,
+    cwd: &str,
+    bridge_node: Option<&str>,
+    remote_cwd: Option<&str>,
+) -> String {
     let cwd_val = cwd.trim();
     let node_val = bridge_node.unwrap_or("");
+    let remote_val = remote_cwd.unwrap_or("");
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while !rest.is_empty() {
@@ -562,6 +866,9 @@ pub fn expand_template(template: &str, cwd: &str, bridge_node: Option<&str>) -> 
             rest = after;
         } else if let Some(after) = rest.strip_prefix("{bridge_node}") {
             out.push_str(node_val);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{remote_cwd}") {
+            out.push_str(remote_val);
             rest = after;
         } else if let Some(ch) = rest.chars().next() {
             out.push(ch);
@@ -591,6 +898,8 @@ fn merge_defaults(
     };
     WorkspaceContextDefaults {
         bridge_node: overlay.bridge_node.clone().or_else(|| base.bridge_node.clone()),
+        target: overlay.target.clone().or_else(|| base.target.clone()),
+        remote_cwd: overlay.remote_cwd.clone().or_else(|| base.remote_cwd.clone()),
         per_turn_prefix: overlay
             .per_turn_prefix
             .clone()
@@ -602,6 +911,7 @@ fn merge_defaults(
         inject_orca_host_env: overlay.inject_orca_host_env.or(base.inject_orca_host_env),
         inject_skills_index: overlay.inject_skills_index.or(base.inject_skills_index),
         include_cwd,
+        bot_mode: overlay.bot_mode.or(base.bot_mode),
     }
 }
 
@@ -616,6 +926,8 @@ fn merge_rule_into_defaults(
     };
     WorkspaceContextDefaults {
         bridge_node: rule.bridge_node.clone().or_else(|| base.bridge_node.clone()),
+        target: rule.target.clone().or_else(|| base.target.clone()),
+        remote_cwd: rule.remote_cwd.clone().or_else(|| base.remote_cwd.clone()),
         per_turn_prefix: rule
             .per_turn_prefix
             .clone()
@@ -627,6 +939,7 @@ fn merge_rule_into_defaults(
         inject_orca_host_env: rule.inject_orca_host_env.or(base.inject_orca_host_env),
         inject_skills_index: rule.inject_skills_index.or(base.inject_skills_index),
         include_cwd,
+        bot_mode: rule.bot_mode.or(base.bot_mode),
     }
 }
 

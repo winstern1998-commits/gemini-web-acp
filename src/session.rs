@@ -24,6 +24,8 @@ pub struct SessionRecord {
     #[serde(default)]
     pub context_injected: bool,
     #[serde(default)]
+    pub context_deferred: bool,
+    #[serde(default)]
     pub history: Vec<TurnRecord>,
     pub created_at_secs: u64,
     pub updated_at_secs: u64,
@@ -76,6 +78,7 @@ impl SessionStore {
             model,
             conversation_url: None,
             context_injected: false,
+            context_deferred: false,
             history: Vec::new(),
             created_at_secs: now,
             updated_at_secs: now,
@@ -206,6 +209,8 @@ fn merge_session_record(existing: &SessionRecord, incoming: &SessionRecord) -> S
         out.history = existing.history.clone();
     }
     out.context_injected = existing.context_injected || incoming.context_injected;
+    out.context_deferred =
+        !out.context_injected && (existing.context_deferred || incoming.context_deferred);
     out.created_at_secs = existing.created_at_secs.min(incoming.created_at_secs);
     out.updated_at_secs = existing.updated_at_secs.max(incoming.updated_at_secs);
     out

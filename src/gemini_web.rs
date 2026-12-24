@@ -1773,6 +1773,10 @@ pub fn inspect_doctor_workspace_and_skills(
     cwd: Option<&Path>,
     global_skills_dir: Option<&Path>,
 ) -> (String, String, Option<String>) {
+    let cwd_str = cwd.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let auto_bot = crate::workspace_context::is_orca_bot_workspace(&cwd_str);
+    let mut resolved_bot_mode = auto_bot;
+
     let (workspace_line, workspace_err) = if !args.workspace_context_enabled {
         (
             "Workspace: disabled (--no-workspace-context)".to_string(),
@@ -1786,22 +1790,45 @@ pub fn inspect_doctor_workspace_and_skills(
             args.env_bridge_node.as_deref(),
             args.env_per_turn_prefix.as_deref(),
         ) {
-            Ok(Some((wc, src))) => (
-                format!(
-                    "Workspace: {} (default={}, rules={})",
-                    src,
-                    wc.default.is_some(),
-                    wc.rules.len()
-                ),
-                None,
-            ),
-            Ok(None) => ("Workspace: none (optional)".to_string(), None),
+            Ok(Some((wc, src))) => {
+                if let Some(resolved) = wc.resolve_for_cwd(&cwd_str) {
+                    resolved_bot_mode = resolved.bot_mode;
+                }
+                let target_summary = if wc.targets.is_empty() {
+                    "targets=0".to_string()
+                } else {
+                    let aliases: Vec<&str> = wc.targets.iter().map(|t| t.alias.as_str()).collect();
+                    format!("targets={} [{}]", wc.targets.len(), aliases.join(", "))
+                };
+                let bot_tag = if resolved_bot_mode { ", bot_mode=true" } else { "" };
+                (
+                    format!(
+                        "Workspace: {} (default={}, rules={}, {}{})",
+                        src,
+                        wc.default.is_some(),
+                        wc.rules.len(),
+                        target_summary,
+                        bot_tag
+                    ),
+                    None,
+                )
+            }
+            Ok(None) => {
+                let bot_tag = if auto_bot { " [bot_mode=auto]" } else { "" };
+                (format!("Workspace: none (optional){}", bot_tag), None)
+            }
             Err(e) => (format!("Workspace: INVALID ({})", e), Some(e)),
         }
     };
 
+    let bot_skills_dir = if resolved_bot_mode {
+        cwd.map(|p| p.join("skills"))
+    } else {
+        None
+    };
     let project_skills_dir = cwd.map(|p| p.join(".agents").join("skills"));
-    let skills = crate::skills_index::discover_skills_in_roots(
+    let skills = crate::skills_index::discover_skills_in_roots_with_bot(
+        bot_skills_dir.as_deref(),
         project_skills_dir.as_deref(),
         global_skills_dir,
         crate::skills_index::DEFAULT_MAX_SKILLS,

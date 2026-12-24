@@ -2,7 +2,7 @@ use crate::lock::{atomic_replace_file, FileLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::ErrorKind;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
@@ -142,10 +142,37 @@ pub fn pick_available_cdp_port(preferred_port: u16) -> u16 {
     preferred_port
 }
 
-/// Check whether `port` is genuinely free on localhost (IPv4 `127.0.0.1`, wildcard `0.0.0.0`,
-/// and IPv6 `[::1]` when available). Avoids Windows `SO_REUSEADDR`/wildcard false positives
-/// where binding `127.0.0.1` alone can succeed despite an active `0.0.0.0` or `[::1]` listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpListenerEntry {
+    pub addr: IpAddr,
+    pub port: u16,
+}
+
+/// Pure helper: returns true if any listening socket entry occupies localhost on `port`
+/// (wildcard `0.0.0.0` / `[::]` or loopback `127.0.0.1` / `[::1]`).
+pub fn tcp_table_has_local_listener(entries: &[TcpListenerEntry], port: u16) -> bool {
+    entries.iter().any(|e| {
+        e.port == port
+            && match e.addr {
+                IpAddr::V4(ip) => ip.is_unspecified() || ip.is_loopback(),
+                IpAddr::V6(ip) => ip.is_unspecified() || ip.is_loopback(),
+            }
+    })
+}
+
+/// Check whether `port` is genuinely free on localhost (`127.0.0.1`, `[::1]`, and wildcard
+/// `0.0.0.0` / `[::]` listeners) WITHOUT ever binding a wildcard `0.0.0.0` socket
+/// (which triggers Windows Defender Firewall popups on freshly compiled binaries).
 pub fn is_local_port_free(port: u16) -> bool {
+    #[cfg(windows)]
+    {
+        if let Some(entries) = windows_tcp_listener_entries() {
+            if tcp_table_has_local_listener(&entries, port) {
+                return false;
+            }
+        }
+    }
+
     let probe_timeout = Duration::from_millis(80);
     let v4_loopback = SocketAddr::from(([127, 0, 0, 1], port));
     if TcpStream::connect_timeout(&v4_loopback, probe_timeout).is_ok() {
@@ -155,10 +182,8 @@ pub fn is_local_port_free(port: u16) -> bool {
     if TcpStream::connect_timeout(&v6_loopback, probe_timeout).is_ok() {
         return false;
     }
+    // Loopback-only binds never trigger Windows Defender Firewall popups
     if TcpListener::bind(("127.0.0.1", port)).is_err() {
-        return false;
-    }
-    if TcpListener::bind(("0.0.0.0", port)).is_err() {
         return false;
     }
     match TcpListener::bind(("::1", port)) {
@@ -167,6 +192,136 @@ pub fn is_local_port_free(port: u16) -> bool {
         Err(_) => {} // IPv6 disabled or unavailable on host
     }
     true
+}
+
+#[cfg(windows)]
+fn windows_tcp_listener_entries() -> Option<Vec<TcpListenerEntry>> {
+    const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
+    const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+    const NO_ERROR: u32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibTcpRowOwnerPid {
+        dw_state: u32,
+        dw_local_addr: u32,
+        dw_local_port: u32,
+        dw_remote_addr: u32,
+        dw_remote_port: u32,
+        dw_owning_pid: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibTcp6RowOwnerPid {
+        uc_local_addr: [u8; 16],
+        dw_local_scope_id: u32,
+        dw_local_port: u32,
+        uc_remote_addr: [u8; 16],
+        dw_remote_scope_id: u32,
+        dw_remote_port: u32,
+        dw_state: u32,
+        dw_owning_pid: u32,
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetExtendedTcpTable(
+            p_tcp_table: *mut u8,
+            pdw_size: *mut u32,
+            b_order: i32,
+            ul_af: u32,
+            table_class: u32,
+            reserved: u32,
+        ) -> u32;
+    }
+
+    fn query_table(af: u32) -> Option<Vec<u8>> {
+        let mut size: u32 = 0;
+        let first = unsafe {
+            GetExtendedTcpTable(
+                std::ptr::null_mut(),
+                &mut size,
+                0,
+                af,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if first != ERROR_INSUFFICIENT_BUFFER && first != NO_ERROR {
+            return None;
+        }
+        if size == 0 {
+            return Some(Vec::new());
+        }
+        for _ in 0..3 {
+            let mut buf = vec![0u8; size as usize];
+            let res = unsafe {
+                GetExtendedTcpTable(
+                    buf.as_mut_ptr(),
+                    &mut size,
+                    0,
+                    af,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            };
+            if res == NO_ERROR {
+                return Some(buf);
+            }
+            if res != ERROR_INSUFFICIENT_BUFFER {
+                return None;
+            }
+        }
+        None
+    }
+
+    let mut out = Vec::new();
+    let mut any_ok = false;
+
+    if let Some(buf) = query_table(AF_INET) {
+        any_ok = true;
+        if buf.len() >= 4 {
+            let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
+            let max_rows = (buf.len() - 4) / row_size;
+            for i in 0..count.min(max_rows) {
+                let offset = 4 + i * row_size;
+                let row = unsafe {
+                    std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const MibTcpRowOwnerPid)
+                };
+                let addr = IpAddr::V4(Ipv4Addr::from(row.dw_local_addr.to_ne_bytes()));
+                let port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
+                out.push(TcpListenerEntry { addr, port });
+            }
+        }
+    }
+
+    if let Some(buf) = query_table(AF_INET6) {
+        any_ok = true;
+        if buf.len() >= 4 {
+            let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            let row_size = std::mem::size_of::<MibTcp6RowOwnerPid>();
+            let max_rows = (buf.len() - 4) / row_size;
+            for i in 0..count.min(max_rows) {
+                let offset = 4 + i * row_size;
+                let row = unsafe {
+                    std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const MibTcp6RowOwnerPid)
+                };
+                let addr = IpAddr::V6(Ipv6Addr::from(row.uc_local_addr));
+                let port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
+                out.push(TcpListenerEntry { addr, port });
+            }
+        }
+    }
+
+    if any_ok {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

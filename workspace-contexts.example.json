@@ -1,28 +1,47 @@
 {
+  "local_bridge_node": "local-win-host",
+  "targets": [
+    {
+      "alias": "remote-vps",
+      "node_id": "remote-vps-node-01",
+      "os": "Linux (x86_64, bash)",
+      "default_cwd": "/root",
+      "description": "General-purpose remote Linux VPS"
+    },
+    {
+      "alias": "remote-gpu",
+      "node_id": "remote-gpu-node-01",
+      "os": "Linux (x86_64, bash)",
+      "default_cwd": "/workspace",
+      "description": "Remote GPU/NPU training & build host"
+    }
+  ],
   "default": {
-    "bridge_node": "DESKTOP-ULIO8G8-win",
+    "bridge_node": "local-win-host",
     "per_turn_prefix": "@Http Only Sandbox Bridge",
     "inject_orca_host_env": true,
     "inject_skills_index": true,
     "include_cwd": true,
+    "bot_mode": null,
     "first_turn_prefix": null
   },
   "rules": [
     {
-      "path": "D:\\Other\\projects\\gemini-web-acp",
-      "bridge_node": "DESKTOP-ULIO8G8-win",
+      "path": "D:\\Projects\\local-rust-app",
+      "bridge_node": "local-win-host",
       "per_turn_prefix": "@Http Only Sandbox Bridge",
-      "first_turn_prefix": "[Project: gemini-web-acp] Local Rust ACP v1 stdio agent on Windows ({cwd})."
+      "first_turn_prefix": "[Project: local-rust-app] Local Windows Rust workspace ({cwd})."
     },
     {
-      "path": "D:\\Projects\\remote-worker-repo",
-      "bridge_node": "remote-worker-node-01",
+      "path": "D:\\Projects\\remote-training-app",
+      "target": "remote-gpu",
+      "remote_cwd": "/workspace/remote-training-app",
       "per_turn_prefix": "@Http Only Sandbox Bridge",
       "inject_skills_index": false,
-      "first_turn_prefix": "[Project: remote-worker-repo] Remote Linux workspace on node {bridge_node}."
+      "first_turn_prefix": "[Project: remote-training-app] Remote workspace on {bridge_node} at {remote_cwd}."
     },
     {
-      "path": "D:\\Other\\notes_vault",
+      "path": "D:\\Notes\\pure-chat-vault",
       "per_turn_prefix": "",
       "inject_orca_host_env": false
     }
