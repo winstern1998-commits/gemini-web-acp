@@ -158,11 +158,146 @@ impl SnapshotActivitySignature {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct TurnBaseline {
-    turn_count: usize,
-    response_count: usize,
-    last_turn_id: Option<String>,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnBaseline {
+    pub turn_count: usize,
+    pub user_turn_count: usize,
+    pub response_count: usize,
+    pub last_turn_id: Option<String>,
+    pub stop_visible: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubmitProbeState {
+    pub turn_count: usize,
+    pub user_turn_count: usize,
+    pub response_count: usize,
+    pub last_turn_id: Option<String>,
+    pub stop_visible: bool,
+    pub is_generating: bool,
+    pub composer_text_non_empty: bool,
+    pub attachment_preview_count: usize,
+    pub send_enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubmitExpectation {
+    pub has_text: bool,
+    pub has_images: bool,
+}
+
+/// Scales attachment readiness wait with image count: 15s base + 5s per additional image, capped at 35s.
+pub fn upload_wait_timeout(image_count: usize) -> Duration {
+    let extra = image_count.saturating_sub(1) as u64;
+    Duration::from_secs((15 + extra.saturating_mul(5)).min(35))
+}
+
+/// Timeout waiting for the Send button to enable before submitting.
+pub fn send_button_wait_timeout(has_images: bool) -> Duration {
+    if has_images {
+        Duration::from_secs(20)
+    } else {
+        Duration::from_secs(5)
+    }
+}
+
+/// Pure decision helper determining whether a prompt submission has succeeded based on
+/// baseline vs. post-click DOM probe state.
+pub fn is_prompt_submitted(
+    baseline: &TurnBaseline,
+    probe: &SubmitProbeState,
+    expected: SubmitExpectation,
+) -> bool {
+    let turn_progressed = probe.user_turn_count > baseline.user_turn_count
+        || probe.turn_count > baseline.turn_count
+        || probe.response_count > baseline.response_count
+        || (probe.last_turn_id.is_some() && probe.last_turn_id != baseline.last_turn_id);
+
+    let generation_started = (probe.stop_visible || probe.is_generating) && !baseline.stop_visible;
+
+    let composer_cleared = match (expected.has_text, expected.has_images) {
+        (true, true) => !probe.composer_text_non_empty && probe.attachment_preview_count == 0,
+        (true, false) => !probe.composer_text_non_empty,
+        (false, true) => probe.attachment_preview_count == 0,
+        (false, false) => false,
+    };
+
+    turn_progressed || generation_started || composer_cleared
+}
+
+/// Strict double-submit guard: only allow retrying a submit click/Enter when the prompt
+/// has NOT been submitted, generation is NOT active, AND pending text/attachments are still
+/// sitting in the composer.
+pub fn should_retry_submit(
+    baseline: &TurnBaseline,
+    probe: &SubmitProbeState,
+    expected: SubmitExpectation,
+) -> bool {
+    if is_prompt_submitted(baseline, probe, expected) {
+        return false;
+    }
+    if probe.stop_visible || probe.is_generating {
+        return false;
+    }
+    (expected.has_text && probe.composer_text_non_empty)
+        || (expected.has_images && probe.attachment_preview_count > 0)
+}
+
+pub fn parse_submit_probe_value(val: &Value) -> SubmitProbeState {
+    SubmitProbeState {
+        turn_count: val.get("turnCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        user_turn_count: val
+            .get("userTurnCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        response_count: val
+            .get("responseCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        last_turn_id: val
+            .get("lastTurnId")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        stop_visible: val
+            .get("stopVisible")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        is_generating: val
+            .get("isGenerating")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        composer_text_non_empty: val
+            .get("composerTextNonEmpty")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        attachment_preview_count: val
+            .get("attachmentPreviewCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        send_enabled: val
+            .get("sendEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    }
+}
+
+async fn sleep_or_cancel(
+    duration: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), GeminiError> {
+    if *cancel_rx.borrow() {
+        return Err(GeminiError::Cancelled);
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => Ok(()),
+        res = cancel_rx.changed() => {
+            if res.is_ok() && *cancel_rx.borrow() {
+                Err(GeminiError::Cancelled)
+            } else {
+                Ok(())
+            }
+        }
+    }
 }
 
 struct BusyTabGuard {
@@ -392,9 +527,15 @@ impl GeminiWebManager {
                 .await?;
         }
 
-        // Submit prompt cleanly via Lexical-compatible standard input
-        self.submit_prompt(&mut conn, prompt_text, !image_paths.is_empty())
-            .await?;
+        // Submit prompt cleanly via Lexical-compatible standard input, with post-click verification & safe retry
+        self.submit_prompt(
+            &mut conn,
+            prompt_text,
+            !image_paths.is_empty(),
+            &baseline,
+            &mut cancel_rx,
+        )
+        .await?;
 
         // Release cross-process setup lock now that the turn is actively streaming!
         drop(setup_lock);
@@ -773,7 +914,7 @@ impl GeminiWebManager {
                 cfg = selectors_json
             );
             let _ = conn.evaluate_json(&open_menu_expr).await;
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            sleep_or_cancel(Duration::from_millis(400), cancel_rx).await?;
 
             for sel in &self.selectors.file_input {
                 if let Ok(true) = conn.set_file_input_files(sel, image_paths).await {
@@ -796,11 +937,20 @@ impl GeminiWebManager {
             ));
         }
 
-        // Wait up to 12s for attachment preview tile(s) and send button readiness
+        // Wait scaled by image count (15s base + 5s per extra image, capped at 35s)
+        // for attachment preview tile(s), upload spinners to clear, and send button readiness.
         let target_previews = initial_previews + image_paths.len();
+        let wait_timeout = upload_wait_timeout(image_paths.len());
         let ready_expr = format!(
             r#"(() => {{
                 const cfg = {cfg};
+                const isVisible = (el) => {{
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }};
                 let maxCount = 0;
                 for (const s of cfg.attachment_preview || []) {{
                     try {{
@@ -808,51 +958,92 @@ impl GeminiWebManager {
                         if (n > maxCount) maxCount = n;
                     }} catch (_) {{}}
                 }}
+                const uploadProgressSelectors = [
+                    "[data-testid='attachment-tile'] [role='progressbar']",
+                    "[data-testid='attachment-tile'] mat-progress-spinner",
+                    "[data-testid='attachment-tile'] mat-spinner",
+                    "[data-testid='attachment-tile'] .loading-spinner",
+                    "[data-testid='attachment-tile'][aria-busy='true']",
+                    "[data-testid='attachment-tile'][data-upload-status='uploading']",
+                    "[data-testid='attachment-tile'][data-status='uploading']",
+                    "[data-chat-composer-dock] [role='progressbar']",
+                    "[data-chat-composer-dock] mat-progress-spinner",
+                    "[data-chat-composer-dock] mat-spinner",
+                    "[data-chat-composer-dock] .loading-spinner",
+                    "[data-chat-composer-dock] [aria-busy='true']"
+                ];
+                let uploading = false;
+                for (const s of uploadProgressSelectors) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        for (const el of els) {{
+                            if (isVisible(el)) {{
+                                uploading = true;
+                                break;
+                            }}
+                        }}
+                        if (uploading) break;
+                    }} catch (_) {{}}
+                }}
                 let sendEnabled = false;
                 for (const s of cfg.send_button || []) {{
                     try {{
                         const el = document.querySelector(s);
-                        if (el && el.offsetParent !== null && !el.disabled && el.getAttribute('aria-disabled') !== 'true') {{
+                        if (
+                            el
+                            && isVisible(el)
+                            && !el.disabled
+                            && el.getAttribute('disabled') === null
+                            && (el.getAttribute('aria-disabled') || '').toLowerCase() !== 'true'
+                        ) {{
                             sendEnabled = true;
                             break;
                         }}
                     }} catch (_) {{}}
                 }}
-                return {{ previews: maxCount, sendEnabled }};
+                return {{ previews: maxCount, uploading, sendEnabled }};
             }})()"#,
             cfg = selectors_json
         );
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let deadline = tokio::time::Instant::now() + wait_timeout;
+        let mut last_previews = initial_previews;
+        let mut last_uploading = false;
+        let mut last_send_enabled = false;
         while tokio::time::Instant::now() < deadline {
             if *cancel_rx.borrow() {
                 return Err(GeminiError::Cancelled);
             }
             if let Ok(val) = conn.evaluate_json(&ready_expr).await {
                 let previews = val.get("previews").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let uploading = val
+                    .get("uploading")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let send_enabled = val
                     .get("sendEnabled")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if previews >= target_previews && send_enabled {
+                last_previews = previews;
+                last_uploading = uploading;
+                last_send_enabled = send_enabled;
+                if previews >= target_previews && !uploading && send_enabled {
                     // Brief settle so Gemini finishes thumbnail upload handoff
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    sleep_or_cancel(Duration::from_millis(300), cancel_rx).await?;
                     return Ok(());
                 }
             }
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-                res = cancel_rx.changed() => {
-                    if res.is_ok() && *cancel_rx.borrow() {
-                        return Err(GeminiError::Cancelled);
-                    }
-                }
-            }
+            sleep_or_cancel(Duration::from_millis(200), cancel_rx).await?;
         }
 
         eprintln!(
-            "[gemini-web-acp] warning: timed out waiting for attachment preview count {} (continuing to submit)",
-            target_previews
+            "[gemini-web-acp] warning: timed out after {}s waiting for {} attachment(s) readiness (previews={}/{}, uploading={}, send_enabled={}); continuing to submit",
+            wait_timeout.as_secs(),
+            image_paths.len(),
+            last_previews,
+            target_previews,
+            last_uploading,
+            last_send_enabled
         );
         Ok(())
     }
@@ -1397,6 +1588,13 @@ impl GeminiWebManager {
         let expr = format!(
             r#"(() => {{
                 const cfg = {cfg};
+                const isVisible = (el) => {{
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 || rect.height > 0;
+                }};
                 let turnCount = 0;
                 let lastTurnId = null;
                 for (const s of cfg.turn_containers || []) {{
@@ -1413,6 +1611,26 @@ impl GeminiWebManager {
                         }}
                     }} catch (_) {{}}
                 }}
+                const userTurnSelectors = [
+                    "user-query",
+                    "[data-test-id='user-query']",
+                    "[data-testid='user-query']",
+                    "section[data-test-id='user-message']",
+                    "section[data-testid='user-message']",
+                    "[data-test-id='user-turn']",
+                    "[data-testid='user-turn']",
+                    ".user-query-container"
+                ];
+                let userTurnCount = 0;
+                for (const s of userTurnSelectors) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        if (els.length > 0) {{
+                            userTurnCount = els.length;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
                 let responseCount = 0;
                 for (const s of cfg.response_containers || []) {{
                     try {{
@@ -1423,13 +1641,30 @@ impl GeminiWebManager {
                         }}
                     }} catch (_) {{}}
                 }}
-                return {{ turnCount, responseCount, lastTurnId }};
+                let stopVisible = false;
+                for (const s of cfg.stop_button || []) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        for (const el of els) {{
+                            if (isVisible(el)) {{
+                                stopVisible = true;
+                                break;
+                            }}
+                        }}
+                        if (stopVisible) break;
+                    }} catch (_) {{}}
+                }}
+                return {{ turnCount, userTurnCount, responseCount, lastTurnId, stopVisible }};
             }})()"#,
             cfg = selectors_json
         );
         let val = conn.evaluate_json(&expr).await?;
         Ok(TurnBaseline {
             turn_count: val.get("turnCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            user_turn_count: val
+                .get("userTurnCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
             response_count: val
                 .get("responseCount")
                 .and_then(|v| v.as_u64())
@@ -1438,7 +1673,206 @@ impl GeminiWebManager {
                 .get("lastTurnId")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
+            stop_visible: val
+                .get("stopVisible")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         })
+    }
+
+    async fn probe_submit_state(
+        &self,
+        conn: &mut CdpConnection,
+        selectors_json: &str,
+    ) -> Result<SubmitProbeState, String> {
+        let expr = format!(
+            r#"(() => {{
+                const cfg = {cfg};
+                const isVisible = (el) => {{
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 || rect.height > 0;
+                }};
+                const isVisibleBox = (el) => {{
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }};
+                let turnCount = 0;
+                let lastTurnId = null;
+                for (const s of cfg.turn_containers || []) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        if (els.length > 0) {{
+                            turnCount = els.length;
+                            const last = els[els.length - 1];
+                            const idHolder = last.querySelector('[data-model-response-turn-id]') || last;
+                            lastTurnId = idHolder.getAttribute('data-model-response-turn-id')
+                                || last.getAttribute('data-ve-uid')
+                                || null;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                const userTurnSelectors = [
+                    "user-query",
+                    "[data-test-id='user-query']",
+                    "[data-testid='user-query']",
+                    "section[data-test-id='user-message']",
+                    "section[data-testid='user-message']",
+                    "[data-test-id='user-turn']",
+                    "[data-testid='user-turn']",
+                    ".user-query-container"
+                ];
+                let userTurnCount = 0;
+                for (const s of userTurnSelectors) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        if (els.length > 0) {{
+                            userTurnCount = els.length;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                let responseCount = 0;
+                for (const s of cfg.response_containers || []) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        if (els.length > 0) {{
+                            responseCount = els.length;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                let stopVisible = false;
+                for (const s of cfg.stop_button || []) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        for (const el of els) {{
+                            if (isVisible(el)) {{
+                                stopVisible = true;
+                                break;
+                            }}
+                        }}
+                        if (stopVisible) break;
+                    }} catch (_) {{}}
+                }}
+                let streamVisible = false;
+                for (const s of cfg.streaming_indicators || []) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        for (const el of els) {{
+                            if (isVisible(el)) {{
+                                streamVisible = true;
+                                break;
+                            }}
+                        }}
+                        if (streamVisible) break;
+                    }} catch (_) {{}}
+                }}
+                let composerTextNonEmpty = false;
+                for (const s of cfg.prompt_input || []) {{
+                    try {{
+                        const el = document.querySelector(s);
+                        if (el) {{
+                            const raw = el.tagName === 'TEXTAREA'
+                                ? (el.value || '')
+                                : (el.innerText || el.textContent || '');
+                            composerTextNonEmpty = raw.replace(/[​ ]/g, ' ').trim().length > 0;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                let attachmentPreviewCount = 0;
+                for (const s of cfg.attachment_preview || []) {{
+                    try {{
+                        const n = document.querySelectorAll(s).length;
+                        if (n > attachmentPreviewCount) attachmentPreviewCount = n;
+                    }} catch (_) {{}}
+                }}
+                let sendEnabled = false;
+                for (const s of cfg.send_button || []) {{
+                    try {{
+                        const el = document.querySelector(s);
+                        if (
+                            el
+                            && isVisibleBox(el)
+                            && !el.disabled
+                            && el.getAttribute('disabled') === null
+                            && (el.getAttribute('aria-disabled') || '').toLowerCase() !== 'true'
+                        ) {{
+                            sendEnabled = true;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                return {{
+                    turnCount,
+                    userTurnCount,
+                    responseCount,
+                    lastTurnId,
+                    stopVisible,
+                    isGenerating: !!(stopVisible || streamVisible),
+                    composerTextNonEmpty,
+                    attachmentPreviewCount,
+                    sendEnabled
+                }};
+            }})()"#,
+            cfg = selectors_json
+        );
+        let val = conn.evaluate_json(&expr).await?;
+        Ok(parse_submit_probe_value(&val))
+    }
+
+    async fn verify_prompt_submitted(
+        &self,
+        conn: &mut CdpConnection,
+        selectors_json: &str,
+        baseline: &TurnBaseline,
+        expected: SubmitExpectation,
+        window: Duration,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<(bool, Option<SubmitProbeState>), GeminiError> {
+        let deadline = tokio::time::Instant::now() + window;
+        let mut last_probe: Option<SubmitProbeState> = None;
+        loop {
+            sleep_or_cancel(Duration::from_millis(150), cancel_rx).await?;
+            if let Ok(probe) = self.probe_submit_state(conn, selectors_json).await {
+                if is_prompt_submitted(baseline, &probe, expected) {
+                    return Ok((true, Some(probe)));
+                }
+                last_probe = Some(probe);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok((false, last_probe));
+            }
+        }
+    }
+
+    async fn refocus_and_press_enter(
+        &self,
+        conn: &mut CdpConnection,
+        selectors_json: &str,
+    ) -> Result<(), GeminiError> {
+        let refocus_expr = format!(
+            r#"(() => {{
+                const cfg = {cfg};
+                for (const s of cfg.prompt_input || []) {{
+                    try {{
+                        const el = document.querySelector(s);
+                        if (el) {{ el.focus(); return true; }}
+                    }} catch (_) {{}}
+                }}
+                return false;
+            }})()"#,
+            cfg = selectors_json
+        );
+        let _ = conn.evaluate_json(&refocus_expr).await;
+        conn.press_enter().await.map_err(GeminiError::Transport)
     }
 
     async fn submit_prompt(
@@ -1446,11 +1880,22 @@ impl GeminiWebManager {
         conn: &mut CdpConnection,
         prompt_text: &str,
         has_images: bool,
+        baseline: &TurnBaseline,
+        cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<(), GeminiError> {
+        if *cancel_rx.borrow() {
+            return Err(GeminiError::Cancelled);
+        }
+
         let selectors_json = serde_json::to_string(&self.selectors)
             .map_err(|e| GeminiError::Internal(e.to_string()))?;
+        let has_text = !prompt_text.trim().is_empty();
+        let expected = SubmitExpectation {
+            has_text,
+            has_images,
+        };
 
-        if !prompt_text.trim().is_empty() || !has_images {
+        if has_text || !has_images {
             let focus_expr = format!(
                 r#"(() => {{
                     const cfg = {cfg};
@@ -1487,17 +1932,16 @@ impl GeminiWebManager {
                 .unwrap_or(false)
             {
                 let _ = conn.select_all_and_delete().await;
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                sleep_or_cancel(Duration::from_millis(80), cancel_rx).await?;
             }
 
-            if !prompt_text.trim().is_empty() {
+            if has_text {
                 conn.insert_text(prompt_text)
                     .await
                     .map_err(GeminiError::Transport)?;
             }
         }
 
-        // Wait up to 3s for Send button to appear & enable
         let click_send_expr = format!(
             r#"(() => {{
                 const cfg = {cfg};
@@ -1511,7 +1955,13 @@ impl GeminiWebManager {
                 for (const s of cfg.send_button || []) {{
                     try {{
                         const el = document.querySelector(s);
-                        if (el && isVisible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true') {{
+                        if (
+                            el
+                            && isVisible(el)
+                            && !el.disabled
+                            && el.getAttribute('disabled') === null
+                            && (el.getAttribute('aria-disabled') || '').toLowerCase() !== 'true'
+                        ) {{
                             el.click();
                             return {{ clicked: true, selector: s }};
                         }}
@@ -1522,44 +1972,135 @@ impl GeminiWebManager {
             cfg = selectors_json
         );
 
-        let send_deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
-        let mut clicked = false;
-        while tokio::time::Instant::now() < send_deadline {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let res = conn
-                .evaluate_json(&click_send_expr)
-                .await
-                .map_err(GeminiError::Transport)?;
-            if res
-                .get("clicked")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                clicked = true;
-                break;
+        const MAX_SUBMIT_ATTEMPTS: usize = 3;
+        const VERIFY_WINDOW: Duration = Duration::from_millis(1800);
+
+        for attempt in 1..=MAX_SUBMIT_ATTEMPTS {
+            if *cancel_rx.borrow() {
+                return Err(GeminiError::Cancelled);
             }
+
+            let wait_timeout = if attempt == 1 {
+                send_button_wait_timeout(has_images)
+            } else if has_images {
+                Duration::from_secs(8)
+            } else {
+                Duration::from_secs(4)
+            };
+
+            let send_deadline = tokio::time::Instant::now() + wait_timeout;
+            let mut clicked = false;
+            while tokio::time::Instant::now() < send_deadline {
+                sleep_or_cancel(Duration::from_millis(120), cancel_rx).await?;
+                let res = conn
+                    .evaluate_json(&click_send_expr)
+                    .await
+                    .map_err(GeminiError::Transport)?;
+                if res
+                    .get("clicked")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    clicked = true;
+                    break;
+                }
+                // On retry attempts, check if the previous click settled late so we never double-submit
+                if attempt > 1 {
+                    if let Ok(probe) = self.probe_submit_state(conn, &selectors_json).await {
+                        if is_prompt_submitted(baseline, &probe, expected)
+                            || !should_retry_submit(baseline, &probe, expected)
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+
+            if !clicked {
+                // Re-check before Enter fallback so we never double-submit a late-settling click
+                if let Ok(probe) = self.probe_submit_state(conn, &selectors_json).await {
+                    if is_prompt_submitted(baseline, &probe, expected)
+                        || !should_retry_submit(baseline, &probe, expected)
+                    {
+                        return Ok(());
+                    }
+                }
+                self.refocus_and_press_enter(conn, &selectors_json).await?;
+            }
+
+            let (submitted, last_probe) = self
+                .verify_prompt_submitted(
+                    conn,
+                    &selectors_json,
+                    baseline,
+                    expected,
+                    VERIFY_WINDOW,
+                    cancel_rx,
+                )
+                .await?;
+            if submitted {
+                return Ok(());
+            }
+
+            let Some(probe) = last_probe else {
+                return Err(GeminiError::Transport(
+                    "Failed to verify prompt submission in Gemini Web".to_string(),
+                ));
+            };
+
+            if !should_retry_submit(baseline, &probe, expected) {
+                return Ok(());
+            }
+
+            if attempt < MAX_SUBMIT_ATTEMPTS {
+                eprintln!(
+                    "[gemini-web-acp] warning: prompt still in composer after submit attempt {}/{} (composer_non_empty={}, previews={}, send_enabled={}); retrying...",
+                    attempt,
+                    MAX_SUBMIT_ATTEMPTS,
+                    probe.composer_text_non_empty,
+                    probe.attachment_preview_count,
+                    probe.send_enabled
+                );
+                continue;
+            }
+
+            // Final attempt: if we clicked send_button and it was swallowed, try Enter fallback once
+            if clicked {
+                eprintln!(
+                    "[gemini-web-acp] warning: send button click did not submit on final attempt {}/{}; trying Enter fallback...",
+                    attempt, MAX_SUBMIT_ATTEMPTS
+                );
+                self.refocus_and_press_enter(conn, &selectors_json).await?;
+                let (enter_submitted, enter_probe) = self
+                    .verify_prompt_submitted(
+                        conn,
+                        &selectors_json,
+                        baseline,
+                        expected,
+                        Duration::from_millis(1500),
+                        cancel_rx,
+                    )
+                    .await?;
+                if enter_submitted
+                    || enter_probe
+                        .as_ref()
+                        .map(|p| !should_retry_submit(baseline, p, expected))
+                        .unwrap_or(false)
+                {
+                    return Ok(());
+                }
+            }
+
+            return Err(GeminiError::Transport(
+                "Failed to submit prompt to Gemini Web: message remained in composer after retries"
+                    .to_string(),
+            ));
         }
 
-        if !clicked {
-            // Ensure prompt_input has focus before Enter fallback (important for image-only prompts)
-            let refocus_expr = format!(
-                r#"(() => {{
-                    const cfg = {cfg};
-                    for (const s of cfg.prompt_input || []) {{
-                        try {{
-                            const el = document.querySelector(s);
-                            if (el) {{ el.focus(); return true; }}
-                        }} catch (_) {{}}
-                    }}
-                    return false;
-                }})()"#,
-                cfg = selectors_json
-            );
-            let _ = conn.evaluate_json(&refocus_expr).await;
-            conn.press_enter().await.map_err(GeminiError::Transport)?;
-        }
-
-        Ok(())
+        Err(GeminiError::Transport(
+            "Failed to submit prompt to Gemini Web: message remained in composer after retries"
+                .to_string(),
+        ))
     }
 
     async fn click_stop_button(&self, conn: &mut CdpConnection) -> Result<(), String> {
