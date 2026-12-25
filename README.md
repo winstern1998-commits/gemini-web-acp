@@ -1,4 +1,4 @@
-﻿# gemini-web-acp
+# gemini-web-acp
 
 将 **Gemini Web (`https://gemini.google.com`)** 封装为标准的 **ACP v1 (Agent Client Protocol) stdio JSON-RPC 2.0 Agent**（Rust 编写），让 **Orca** 可以通过内置的 `Gemini` Agent 槽位直接启动和使用 Gemini Web，就像使用 Codex 或 Antigravity 一样自然。
 
@@ -19,7 +19,8 @@ gemini-web-acp.exe (Rust)
 
 ### 核心特性
 
-- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.9.1)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.9.2)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **防后台节流与流式尾块截断保护（v0.9.2）**：将隐藏标签页稳定轮询窗口提升至跨越 Chromium 1000ms 后台节流周期（DEFAULT_STABLE_POLLS = 10），新增有界尾部半截特征宽限保护（未闭合括号/反引号/加粗或末尾连接符），并在专属 Chrome 启动参数中加入 --disable-background-timer-throttling、--disable-backgrounding-occluded-windows、--disable-renderer-backgrounding，避免长回复末尾被提前截断。
 - **MCP 3 按钮确认卡片 `allow_always` 透传与跨轮同卡去重修复（v0.9.1）**：完整支持 Gemini Web 3 按钮 MCP 确认卡片（`Cancel` / `Allow once` / `Always allow`）的 ACP `allow_always` 选项透传与网页端按钮点击，同时修复同一会话跨轮弹出相同确认卡片被误判重复跳过的问题。
 - **Gemini Web 侧边栏同步删除与 Orca 存储对账（v0.9.0）**：支持 ACP `session/delete` 反向同步删除对应 Gemini Web 对话（3 步侧边栏操作：打开菜单 → 点击删除 → 确认对话框），并提供 `gemini-web-acp sync-deletes [--dry-run] [--json] [--grace-secs <SECS>]` 子命令对 Orca 已删除会话进行安全对账清理；默认开启 `auto_sync_deletes`（可通过 `--no-auto-sync-deletes`、`GEMINI_WEB_ACP_AUTO_SYNC_DELETES=0` 或 `config.json` 中 `auto_sync_deletes: false` 关闭）。
 - **多图上传按量就绪等待与提交后防重校验重试（v0.8.6）**：针对多图附件上传，按图片数量动态扩展附件就绪等待窗口；点击发送后执行提交状态验证与防双重提交（double-submit guard）的安全重试机制，防止图片尚未就绪或首次点击丢失导致消息未发出。
