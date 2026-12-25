@@ -609,3 +609,106 @@ fn cancelled_first_turn_does_not_mark_context_injected_and_retry_still_injects()
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn orca_bridge_session_env_injection_whitelist_bot_mode_and_unset_safety() {
+    let cfg = sample_handoff_config();
+
+    // 1. Both ORCA_AGENT_SESSION_ID and ORCA_TERMINAL_HANDLE set, plus sensitive tokens that MUST be filtered
+    let mut env_map = HashMap::new();
+    env_map.insert("ORCA_AGENT_SESSION_ID", "  9682bdfd-e2d3-4a8a-8d87-54634f66c068  ");
+    env_map.insert("ORCA_TERMINAL_HANDLE", "term_abc123");
+    env_map.insert("ORCA_CLI_COMMAND", r"D:\Applications\orca\app\resources\bin\orca.exe");
+    env_map.insert("ORCA_AGENT_SESSION_SPAWN_TOKEN", "SECRET_SPAWN_TOKEN_XYZ");
+    env_map.insert("ORCA_AGENT_SESSION_TOOL_TOKEN", "SECRET_TOOL_TOKEN_XYZ");
+    env_map.insert("ORCA_AGENT_LAUNCH_TOKEN", "SECRET_LAUNCH_TOKEN_XYZ");
+    env_map.insert("ANTHROPIC_API_KEY", "sk-ant-secret");
+
+    let orca_env = OrcaHostEnv::from_lookup(|k| env_map.get(k).map(|v| (*v).to_string()));
+    assert_eq!(
+        orca_env.agent_session_id.as_deref(),
+        Some("9682bdfd-e2d3-4a8a-8d87-54634f66c068")
+    );
+    assert_eq!(orca_env.terminal_handle.as_deref(), Some("term_abc123"));
+
+    // Verify in standard worktree mode
+    let worktree_t1 = cfg.compose_prompt(
+        r"D:\Other\projects\gemini-web-acp",
+        "回复协同消息",
+        true,
+        false,
+        &orca_env,
+    );
+    assert!(worktree_t1.effective_text.contains(
+        "- Orca session ID: 9682bdfd-e2d3-4a8a-8d87-54634f66c068 (exact env var: `ORCA_AGENT_SESSION_ID`)"
+    ));
+    assert!(worktree_t1.effective_text.contains(
+        "- Orca terminal handle: term_abc123 (exact env var: `ORCA_TERMINAL_HANDLE`)"
+    ));
+    assert!(worktree_t1.effective_text.contains(
+        r#"$env:ORCA_AGENT_SESSION_ID = "9682bdfd-e2d3-4a8a-8d87-54634f66c068"; $env:ORCA_TERMINAL_HANDLE = "term_abc123"; orca ..."#
+    ));
+    assert!(worktree_t1.effective_text.contains(
+        r#"ORCA_AGENT_SESSION_ID="9682bdfd-e2d3-4a8a-8d87-54634f66c068" ORCA_TERMINAL_HANDLE="term_abc123" orca ..."#
+    ));
+    assert!(worktree_t1.effective_text.contains("NOT `ORCA_SESSION_ID`"));
+    assert!(worktree_t1
+        .effective_text
+        .contains("NEVER persist it globally"));
+    assert!(!worktree_t1.effective_text.contains("SECRET_SPAWN_TOKEN_XYZ"));
+    assert!(!worktree_t1.effective_text.contains("SECRET_TOOL_TOKEN_XYZ"));
+    assert!(!worktree_t1.effective_text.contains("SECRET_LAUNCH_TOKEN_XYZ"));
+    assert!(!worktree_t1.effective_text.contains("sk-ant-secret"));
+
+    // 2. Bot workspace with ONLY ORCA_AGENT_SESSION_ID (no ORCA_TERMINAL_HANDLE)
+    let mut bot_env_map = HashMap::new();
+    bot_env_map.insert("ORCA_AGENT_SESSION_ID", "c878d82e-133d-4734-8a6e-0c60136f231e");
+    bot_env_map.insert("ORCA_AGENT_SESSION_SPAWN_TOKEN", "BOT_SECRET_TOKEN");
+    let bot_orca_env = OrcaHostEnv::from_lookup(|k| bot_env_map.get(k).map(|v| (*v).to_string()));
+    assert_eq!(bot_orca_env.terminal_handle, None);
+
+    let bot_t1 = cfg.compose_prompt(
+        r"C:\Users\Lee\.orca\bots\siying-assistant",
+        "回复协作方",
+        true,
+        false,
+        &bot_orca_env,
+    );
+    assert!(bot_t1.effective_text.contains("**Orca Bot**"));
+    assert!(bot_t1.effective_text.contains(
+        "- Orca session ID: c878d82e-133d-4734-8a6e-0c60136f231e (exact env var: `ORCA_AGENT_SESSION_ID`)"
+    ));
+    assert!(bot_t1.effective_text.contains(
+        r#"$env:ORCA_AGENT_SESSION_ID = "c878d82e-133d-4734-8a6e-0c60136f231e"; orca ..."#
+    ));
+    assert!(bot_t1.effective_text.contains(
+        r#"ORCA_AGENT_SESSION_ID="c878d82e-133d-4734-8a6e-0c60136f231e" orca ..."#
+    ));
+    assert!(!bot_t1.effective_text.contains("ORCA_TERMINAL_HANDLE"));
+    assert!(!bot_t1.effective_text.contains("BOT_SECRET_TOKEN"));
+
+    // 3. Unset or whitespace-only ORCA_AGENT_SESSION_ID / ORCA_TERMINAL_HANDLE emits NO empty values or misleading guidance
+    let mut empty_env_map = HashMap::new();
+    empty_env_map.insert("ORCA_AGENT_SESSION_ID", "   ");
+    empty_env_map.insert("ORCA_TERMINAL_HANDLE", "");
+    empty_env_map.insert("ORCA_CLI_COMMAND", r"D:\Applications\orca\orca.exe");
+    let empty_orca_env =
+        OrcaHostEnv::from_lookup(|k| empty_env_map.get(k).map(|v| (*v).to_string()));
+    assert_eq!(empty_orca_env.agent_session_id, None);
+    assert_eq!(empty_orca_env.terminal_handle, None);
+
+    let unset_t1 = cfg.compose_prompt(
+        r"D:\Other\projects\gemini-web-acp",
+        "普通提问",
+        true,
+        false,
+        &empty_orca_env,
+    );
+    assert!(!unset_t1.effective_text.contains("- Orca session ID:"));
+    assert!(!unset_t1.effective_text.contains("- Orca terminal handle:"));
+    assert!(!unset_t1.effective_text.contains("Orca CLI env via Bridge"));
+    assert!(!unset_t1.effective_text.contains("ORCA_AGENT_SESSION_ID"));
+    assert!(unset_t1
+        .effective_text
+        .contains(r"- Orca CLI: D:\Applications\orca\orca.exe"));
+}

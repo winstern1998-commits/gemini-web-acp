@@ -232,4 +232,4 @@ orca plugin install D:\Other\projects\gemini-web-acp\orca-plugin
   - 以 `/` 开头的斜杠控制命令跳过全部前置注入；
   - 纯图片无文本消息不注入多余文字；
   - `sessions.json` 与 `session/load` 回放的 `user_message_chunk` 仅保留用户原始输入，避免污染 Orca 对话历史。
-- **安全边界**：`inject_orca_host_env` 仅通过严格白名单采集非敏感定位信息（`ORCA_AGENT_SESSION_ID`、`ORCA_CHAT_SCRATCH_DIR`、`ORCA_CLI_COMMAND`），**严禁**将 `ORCA_AGENT_SESSION_SPAWN_TOKEN`、Project Settings Secrets 或其他任意进程环境变量拼入发往云端的 Prompt。
+- **安全边界与 Bridge 会话身份透传**：`inject_orca_host_env` 仅通过严格白名单采集非敏感定位与会话身份信息（`ORCA_AGENT_SESSION_ID`、`ORCA_TERMINAL_HANDLE`、`ORCA_CHAT_SCRATCH_DIR`、`ORCA_CLI_COMMAND`），并在首轮上下文中明确给出在外部 Bridge shell（如 `Http Only Sandbox Bridge`）执行 `orca orchestration ...` / `orca bot ...` 时的按命令环境变量注入指引（避免多会话串台或误用 `ORCA_SESSION_ID`）；**严禁**将 `ORCA_AGENT_SESSION_SPAWN_TOKEN`、`ORCA_AGENT_SESSION_TOOL_TOKEN`、`ORCA_AGENT_LAUNCH_TOKEN`、Project Settings Secrets 或其他任意进程环境变量拼入发往云端的 Prompt。
