@@ -6,10 +6,12 @@ pub const DEFAULT_PER_TURN_PREFIX: &str = "@Http Only Sandbox Bridge";
 
 /// Strict allowlist of non-sensitive Orca host process environment variables.
 /// NEVER reads arbitrary `std::env::vars()`, `ORCA_AGENT_SESSION_SPAWN_TOKEN`,
+/// `ORCA_AGENT_SESSION_TOOL_TOKEN`, `ORCA_AGENT_LAUNCH_TOKEN`,
 /// or any Project Settings secrets / API keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OrcaHostEnv {
     pub agent_session_id: Option<String>,
+    pub terminal_handle: Option<String>,
     pub chat_scratch_dir: Option<String>,
     pub cli_command: Option<String>,
     pub structured_session: bool,
@@ -36,6 +38,7 @@ impl OrcaHostEnv {
 
         Self {
             agent_session_id: clean("ORCA_AGENT_SESSION_ID"),
+            terminal_handle: clean("ORCA_TERMINAL_HANDLE"),
             chat_scratch_dir: clean("ORCA_CHAT_SCRATCH_DIR"),
             cli_command: clean("ORCA_CLI_COMMAND"),
             structured_session,
@@ -811,13 +814,40 @@ impl ResolvedWorkspaceContext {
 
 fn append_whitelisted_orca_env_lines(lines: &mut Vec<String>, orca_env: &OrcaHostEnv) {
     if let Some(sid) = orca_env.agent_session_id.as_deref() {
-        lines.push(format!("- Orca session ID: {}", sid));
+        lines.push(format!(
+            "- Orca session ID: {} (exact env var: `ORCA_AGENT_SESSION_ID`)",
+            sid
+        ));
+    }
+    if let Some(handle) = orca_env.terminal_handle.as_deref() {
+        lines.push(format!(
+            "- Orca terminal handle: {} (exact env var: `ORCA_TERMINAL_HANDLE`)",
+            handle
+        ));
     }
     if let Some(scratch) = orca_env.chat_scratch_dir.as_deref() {
         lines.push(format!("- Orca scratch dir: {}", scratch));
     }
     if let Some(cli) = orca_env.cli_command.as_deref() {
         lines.push(format!("- Orca CLI: {}", cli));
+    }
+
+    let mut ps_assignments: Vec<String> = Vec::new();
+    let mut sh_assignments: Vec<String> = Vec::new();
+    if let Some(sid) = orca_env.agent_session_id.as_deref() {
+        ps_assignments.push(format!("$env:ORCA_AGENT_SESSION_ID = \"{}\"", sid));
+        sh_assignments.push(format!("ORCA_AGENT_SESSION_ID=\"{}\"", sid));
+    }
+    if let Some(handle) = orca_env.terminal_handle.as_deref() {
+        ps_assignments.push(format!("$env:ORCA_TERMINAL_HANDLE = \"{}\"", handle));
+        sh_assignments.push(format!("ORCA_TERMINAL_HANDLE=\"{}\"", handle));
+    }
+    if !ps_assignments.is_empty() {
+        lines.push(format!(
+            "- Orca CLI env via Bridge: External Bridge shells do NOT inherit Orca session env vars. Before running `orca orchestration ...` / `orca bot ...` via `Http Only Sandbox Bridge`, inject per command — PowerShell: `{}; orca ...` | bash/WSL: `{} orca ...`. Use exact `ORCA_AGENT_SESSION_ID` (NOT `ORCA_SESSION_ID`), and NEVER persist it globally to avoid cross-session contamination.",
+            ps_assignments.join("; "),
+            sh_assignments.join(" "),
+        ));
     }
 }
 
