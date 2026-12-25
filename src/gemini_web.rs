@@ -50,6 +50,14 @@ pub struct PromptRunResult {
     pub conversation_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteConversationOutcome {
+    /// Conversation was deleted via Gemini Web sidebar and confirmed absent.
+    Deleted,
+    /// Sidebar loaded cleanly and conversation was already absent.
+    NotFoundInSidebar,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnTimeoutKind {
     Idle { idle_timeout_secs: u64 },
@@ -2943,16 +2951,668 @@ pub fn parse_confirmation_card_value(val: &Value) -> Option<ConfirmationCard> {
     ))
 }
 
-pub fn is_conversation_url(url: &str) -> bool {
+impl GeminiWebManager {
+    /// Close any idle managed tabs associated with `session_id` or `chat_id` (never closing busy tabs
+    /// and never closing the last remaining Chrome page tab).
+    pub async fn close_managed_tabs_for_session(
+        &self,
+        session_id: &str,
+        chat_id: Option<&str>,
+    ) -> Result<usize, GeminiError> {
+        let cur_url = self.current_cdp_url().await;
+        let cdp = CdpClient::new(cur_url);
+        if cdp.version().await.is_err() {
+            return Ok(0);
+        }
+        let targets = cdp.list_targets().await.map_err(GeminiError::Transport)?;
+        let live_pages: Vec<_> = targets.iter().filter(|t| t.target_type == "page").collect();
+        let mut remaining_pages = live_pages.len();
+        let live_ids: HashSet<String> = live_pages.iter().map(|t| t.id.clone()).collect();
+
+        let managed = self.tab_store.list();
+        let mut to_close: Vec<String> = Vec::new();
+        for tab in &managed {
+            if !live_ids.contains(&tab.target_id) || tab.busy {
+                continue;
+            }
+            let matches_session = tab.session_id == session_id;
+            let matches_chat = chat_id
+                .map(|cid| extract_gemini_chat_id(&tab.url).as_deref() == Some(cid))
+                .unwrap_or(false);
+            if (matches_session || matches_chat) && remaining_pages > 1 {
+                to_close.push(tab.target_id.clone());
+                remaining_pages -= 1;
+            }
+        }
+
+        for tid in &to_close {
+            let _ = cdp.close_tab(tid).await;
+        }
+        let _ = self.tab_store.remove_targets(&to_close);
+        {
+            let mut map = self.session_tabs.lock().await;
+            map.remove(session_id);
+        }
+        Ok(to_close.len())
+    }
+
+    /// Delete a specific Gemini Web conversation (`/app/<chat_id>`) using the 3-step sidebar flow:
+    /// 1. Locate exact `/app/<chat_id>` row (never by title alone) & click its row-scoped `actions-menu-button`.
+    /// 2. Open menu panel & click Delete via multi-signal matching (test ID -> Material icon -> multi-language text).
+    /// 3. Confirm `Delete chat?` dialog (excluding Cancel) & verify `<chat_id>` disappears from sidebar.
+    ///
+    /// Never auto-launches Chrome and never touches busy tabs or unrelated user chats.
+    pub async fn delete_conversation(
+        &self,
+        session_id: &str,
+        conversation_url: &str,
+    ) -> Result<DeleteConversationOutcome, GeminiError> {
+        let Some(chat_id) = extract_gemini_chat_id(conversation_url) else {
+            return Err(GeminiError::Internal(format!(
+                "Refusing to delete invalid Gemini Web conversation URL '{}'",
+                conversation_url
+            )));
+        };
+
+        let cur_url = self.current_cdp_url().await;
+        let cdp = CdpClient::new(cur_url.clone());
+        if let Err(e) = cdp.version().await {
+            return Err(GeminiError::Transport(format!(
+                "Chrome CDP unreachable at {} while deleting chat '{}': {}",
+                cur_url, chat_id, e
+            )));
+        }
+
+        let setup_lock_path = self.data_dir.join("cdp-setup.lock");
+        let _setup_lock = tokio::task::spawn_blocking(move || {
+            FileLock::acquire(setup_lock_path, Duration::from_secs(30))
+        })
+        .await
+        .map_err(|e| GeminiError::Internal(format!("Setup lock join error: {}", e)))?
+        .map_err(GeminiError::Transport)?;
+
+        let targets = cdp.list_targets().await.map_err(GeminiError::Transport)?;
+        let managed = self.tab_store.list();
+        let busy_targets: HashSet<String> = managed
+            .iter()
+            .filter(|t| t.busy)
+            .map(|t| t.target_id.clone())
+            .collect();
+
+        if managed.iter().any(|t| {
+            t.busy
+                && (t.session_id == session_id
+                    || extract_gemini_chat_id(&t.url).as_deref() == Some(chat_id.as_str()))
+        }) {
+            return Err(GeminiError::Internal(format!(
+                "Refusing to delete chat '{}': session '{}' has a busy tab",
+                chat_id, session_id
+            )));
+        }
+
+        let gemini_pages: Vec<_> = targets
+            .iter()
+            .filter(|t| {
+                t.target_type == "page"
+                    && t.url.contains("gemini.google.com/app")
+                    && !busy_targets.contains(&t.id)
+            })
+            .collect();
+
+        let preferred_tab = gemini_pages
+            .iter()
+            .find(|t| extract_gemini_chat_id(&t.url).as_deref() != Some(chat_id.as_str()))
+            .or_else(|| gemini_pages.first())
+            .map(|t| t.id.clone());
+
+        let (work_tid, created_temp_tab) = match preferred_tab {
+            Some(tid) => (tid, false),
+            None => {
+                let tid = cdp
+                    .create_tab(GEMINI_APP_URL)
+                    .await
+                    .map_err(GeminiError::Transport)?;
+                (tid, true)
+            }
+        };
+
+        let result = self
+            .delete_conversation_on_tab(&cdp, &work_tid, &chat_id, created_temp_tab)
+            .await;
+
+        if created_temp_tab {
+            if let Ok(after_targets) = cdp.list_targets().await {
+                let page_count = after_targets
+                    .iter()
+                    .filter(|t| t.target_type == "page")
+                    .count();
+                if page_count > 1 {
+                    let _ = cdp.close_tab(&work_tid).await;
+                }
+            }
+        }
+
+        let outcome = result?;
+        let _ = self
+            .close_managed_tabs_for_session(session_id, Some(&chat_id))
+            .await;
+        Ok(outcome)
+    }
+
+    async fn delete_conversation_on_tab(
+        &self,
+        cdp: &CdpClient,
+        target_id: &str,
+        chat_id: &str,
+        is_fresh_tab: bool,
+    ) -> Result<DeleteConversationOutcome, GeminiError> {
+        let mut conn = cdp
+            .connect_to_target(target_id)
+            .await
+            .map_err(GeminiError::Transport)?;
+
+        if is_fresh_tab {
+            let (_tx, mut cancel_rx) = watch::channel(false);
+            self.wait_for_ready_or_auth(&mut conn, &mut cancel_rx, true)
+                .await?;
+        }
+
+        let selectors_json = serde_json::to_string(&self.selectors)
+            .map_err(|e| GeminiError::Internal(e.to_string()))?;
+        let chat_id_json = serde_json::to_string(chat_id)
+            .map_err(|e| GeminiError::Internal(e.to_string()))?;
+
+        let ensure_sidebar_expr = format!(
+            r#"(() => {{
+                const cfg = {cfg};
+                const isVis = (el) => {{
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    const cs = window.getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+                }};
+                const links = Array.from(document.querySelectorAll('a[href*="/app/"]')).filter(isVis);
+                if (links.length > 0) {{
+                    return {{ expanded: true, visibleLinks: links.length, clicked: false }};
+                }}
+                for (const sel of cfg.sidebar_open_button || []) {{
+                    try {{
+                        const btn = document.querySelector(sel);
+                        if (btn && isVis(btn)) {{
+                            btn.click();
+                            return {{ expanded: false, visibleLinks: 0, clicked: true }};
+                        }}
+                    }} catch (_) {{}}
+                }}
+                return {{ expanded: false, visibleLinks: 0, clicked: false }};
+            }})()"#,
+            cfg = selectors_json
+        );
+
+        let mut sidebar_ready = false;
+        let mut clicked_open = false;
+        for _ in 0..15 {
+            let res = conn
+                .evaluate_json(&ensure_sidebar_expr)
+                .await
+                .map_err(GeminiError::Transport)?;
+            if res
+                .get("expanded")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                sidebar_ready = true;
+                break;
+            }
+            if res
+                .get("clicked")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                clicked_open = true;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if !sidebar_ready {
+            return Err(GeminiError::Internal(format!(
+                "Sidebar conversation list did not become visible (clicked_open={})",
+                clicked_open
+            )));
+        }
+
+        let step1_find_and_open_menu_expr = format!(
+            r#"(() => {{
+                const cfg = {cfg};
+                const chatId = {cid};
+                const esc = chatId.replace(/[.*+?^${{}}()|[\]\\]/g, '\\$&');
+                const hrefRe = new RegExp('/app/' + esc + '(?:$|[/?#])');
+                const isVis = (el) => {{
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    const cs = window.getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+                }};
+                const allLinks = Array.from(document.querySelectorAll('a[href*="/app/"]'));
+                const matchLink = allLinks.find(a => hrefRe.test(a.getAttribute('href') || ''));
+                if (!matchLink) {{
+                    let scrolled = false;
+                    for (const sel of cfg.sidebar_scroll_containers || []) {{
+                        try {{
+                            const els = Array.from(document.querySelectorAll(sel));
+                            for (const c of els) {{
+                                if (c.scrollHeight > c.clientHeight + 20) {{
+                                    const before = c.scrollTop;
+                                    c.scrollTop = before + Math.max(400, Math.floor(c.clientHeight * 0.8));
+                                    if (c.scrollTop > before) {{
+                                        scrolled = true;
+                                        break;
+                                    }}
+                                }}
+                            }}
+                            if (scrolled) break;
+                        }} catch (_) {{}}
+                    }}
+                    return {{ status: 'not_found', totalLinks: allLinks.length, scrolled }};
+                }}
+
+                let row = null;
+                for (const sel of cfg.sidebar_conversation_rows || []) {{
+                    try {{
+                        const cand = matchLink.closest(sel);
+                        if (cand && cand.querySelectorAll('a[href*="/app/"]').length === 1) {{
+                            row = cand;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                if (!row && matchLink.parentElement && matchLink.parentElement.querySelectorAll('a[href*="/app/"]').length === 1) {{
+                    row = matchLink.parentElement;
+                }}
+                if (!row) {{
+                    return {{ status: 'row_scope_ambiguous', totalLinks: allLinks.length }};
+                }}
+
+                row.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+                for (const evType of ['mouseenter', 'mouseover', 'mousemove']) {{
+                    row.dispatchEvent(new MouseEvent(evType, {{ bubbles: true, cancelable: true }}));
+                    matchLink.dispatchEvent(new MouseEvent(evType, {{ bubbles: true, cancelable: true }}));
+                }}
+
+                let menuBtn = null;
+                for (const sel of cfg.sidebar_actions_menu_button || []) {{
+                    try {{
+                        const b = row.querySelector(sel);
+                        if (b) {{
+                            menuBtn = b;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                if (!menuBtn) {{
+                    return {{ status: 'no_menu_button', totalLinks: allLinks.length }};
+                }}
+                menuBtn.click();
+                return {{
+                    status: 'menu_clicked',
+                    ariaLabel: menuBtn.getAttribute('aria-label') || '',
+                    totalLinks: allLinks.length,
+                    visible: isVis(menuBtn)
+                }};
+            }})()"#,
+            cfg = selectors_json,
+            cid = chat_id_json
+        );
+
+        let mut menu_clicked = false;
+        let mut stale_scrolls = 0u32;
+        let mut last_total_links = 0u64;
+        for _ in 0..14 {
+            let res = conn
+                .evaluate_json(&step1_find_and_open_menu_expr)
+                .await
+                .map_err(GeminiError::Transport)?;
+            let status = res
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            last_total_links = res
+                .get("totalLinks")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(last_total_links);
+            match status {
+                "menu_clicked" => {
+                    menu_clicked = true;
+                    break;
+                }
+                "row_scope_ambiguous" => {
+                    return Err(GeminiError::Internal(format!(
+                        "Refusing to delete '{}': could not isolate single conversation row in sidebar",
+                        chat_id
+                    )));
+                }
+                "no_menu_button" => {
+                    return Err(GeminiError::Internal(format!(
+                        "Conversation '{}' row has no actions menu button (may be busy/streaming)",
+                        chat_id
+                    )));
+                }
+                "not_found" => {
+                    let scrolled = res
+                        .get("scrolled")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if !scrolled {
+                        stale_scrolls += 1;
+                        if stale_scrolls >= 2 {
+                            break;
+                        }
+                    } else {
+                        stale_scrolls = 0;
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                other => {
+                    return Err(GeminiError::Internal(format!(
+                        "Unexpected sidebar step 1 status '{}' for '{}'",
+                        other, chat_id
+                    )));
+                }
+            }
+        }
+
+        if !menu_clicked {
+            if last_total_links > 0 {
+                return Ok(DeleteConversationOutcome::NotFoundInSidebar);
+            }
+            return Err(GeminiError::Internal(format!(
+                "Could not locate '{}' and sidebar contained 0 links",
+                chat_id
+            )));
+        }
+
+        let step2_click_delete_expr = format!(
+            r#"(() => {{
+                const cfg = {cfg};
+                const isVis = (el) => {{
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    const cs = window.getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+                }};
+                let panels = [];
+                for (const sel of cfg.sidebar_menu_panels || []) {{
+                    try {{
+                        for (const p of document.querySelectorAll(sel)) {{
+                            if (isVis(p) && !panels.includes(p)) panels.push(p);
+                        }}
+                    }} catch (_) {{}}
+                }}
+                if (panels.length === 0) {{
+                    return {{ status: 'waiting_menu' }};
+                }}
+                const panel = panels[panels.length - 1];
+
+                for (const sel of cfg.sidebar_delete_menu_items || []) {{
+                    try {{
+                        const el = panel.querySelector(sel);
+                        if (el && isVis(el)) {{
+                            el.click();
+                            return {{ status: 'clicked', signal: 'test_id', text: (el.innerText || '').trim() }};
+                        }}
+                    }} catch (_) {{}}
+                }}
+
+                const items = Array.from(panel.querySelectorAll('[role="menuitem"], button, a')).filter(isVis);
+                const iconNames = (cfg.sidebar_delete_icon_names || []).map(s => s.trim().toLowerCase());
+                const deleteLabels = (cfg.sidebar_delete_labels || []).map(s => s.trim().toLowerCase());
+
+                for (const item of items) {{
+                    const icons = Array.from(item.querySelectorAll('mat-icon, .material-symbols-outlined, .google-symbols, span'));
+                    for (const ic of icons) {{
+                        const name = (
+                            ic.getAttribute('fonticon') ||
+                            ic.getAttribute('data-mat-icon-name') ||
+                            ic.textContent || ''
+                        ).trim().toLowerCase();
+                        if (iconNames.includes(name)) {{
+                            item.click();
+                            return {{ status: 'clicked', signal: 'icon', icon: name, text: (item.innerText || '').trim() }};
+                        }}
+                    }}
+                }}
+
+                for (const item of items) {{
+                    const aria = (item.getAttribute('aria-label') || '').trim().toLowerCase();
+                    const lines = (item.innerText || item.textContent || '')
+                        .split(/\r?\n/)
+                        .map(s => s.trim().toLowerCase())
+                        .filter(Boolean);
+                    const matched = deleteLabels.some(lbl =>
+                        lbl && (aria === lbl || aria.startsWith(lbl + ' ') || lines.some(ln => ln === lbl || ln.startsWith(lbl + ' ')))
+                    );
+                    if (matched) {{
+                        item.click();
+                        return {{ status: 'clicked', signal: 'label', text: (item.innerText || '').trim() }};
+                    }}
+                }}
+
+                return {{
+                    status: 'delete_item_not_found',
+                    items: items.map(i => ({{
+                        dt: i.getAttribute('data-test-id') || i.getAttribute('data-testid'),
+                        aria: i.getAttribute('aria-label'),
+                        text: (i.innerText || '').trim().slice(0, 60)
+                    }}))
+                }};
+            }})()"#,
+            cfg = selectors_json
+        );
+
+        let mut delete_clicked = false;
+        let mut last_step2 = Value::Null;
+        for _ in 0..15 {
+            let res = conn
+                .evaluate_json(&step2_click_delete_expr)
+                .await
+                .map_err(GeminiError::Transport)?;
+            let status = res
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            last_step2 = res;
+            if status == "clicked" {
+                delete_clicked = true;
+                break;
+            }
+            if status == "delete_item_not_found" {
+                let _ = conn
+                    .evaluate_json("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+                    .await;
+                return Err(GeminiError::Internal(format!(
+                    "Delete menu item not found for '{}': {}",
+                    chat_id, last_step2
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if !delete_clicked {
+            let _ = conn
+                .evaluate_json("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+                .await;
+            return Err(GeminiError::Internal(format!(
+                "Actions menu panel did not appear for '{}': {}",
+                chat_id, last_step2
+            )));
+        }
+
+        let step3_confirm_expr = format!(
+            r#"(() => {{
+                const cfg = {cfg};
+                const isVis = (el) => {{
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    const cs = window.getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+                }};
+                let dialogs = [];
+                for (const sel of cfg.sidebar_confirm_dialogs || []) {{
+                    try {{
+                        for (const d of document.querySelectorAll(sel)) {{
+                            if (isVis(d) && !dialogs.includes(d)) dialogs.push(d);
+                        }}
+                    }} catch (_) {{}}
+                }}
+                if (dialogs.length === 0) {{
+                    return {{ status: 'waiting_dialog' }};
+                }}
+                const dialog = dialogs[dialogs.length - 1];
+                const cancelLabels = (cfg.sidebar_delete_cancel_labels || []).map(s => s.trim().toLowerCase());
+                const deleteLabels = (cfg.sidebar_delete_labels || []).map(s => s.trim().toLowerCase());
+                const isCancel = (btn) => {{
+                    const txt = ((btn.innerText || btn.textContent || '') + ' ' + (btn.getAttribute('aria-label') || '')).trim().toLowerCase();
+                    return cancelLabels.some(c => c && (txt === c || txt.includes(c)));
+                }};
+
+                for (const sel of cfg.sidebar_delete_confirm_buttons || []) {{
+                    try {{
+                        const btn = dialog.querySelector(sel);
+                        if (btn && isVis(btn) && !btn.disabled && !isCancel(btn)) {{
+                            btn.click();
+                            return {{ status: 'confirmed', signal: 'test_id', text: (btn.innerText || '').trim() }};
+                        }}
+                    }} catch (_) {{}}
+                }}
+
+                const buttons = Array.from(dialog.querySelectorAll('button')).filter(b => isVis(b) && !b.disabled);
+                for (const btn of buttons) {{
+                    if (isCancel(btn)) continue;
+                    const txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
+                    const aria = (btn.getAttribute('aria-label') || '').trim().toLowerCase();
+                    const matched = deleteLabels.some(lbl =>
+                        lbl && (txt === lbl || txt.startsWith(lbl + ' ') || aria === lbl || aria.startsWith(lbl + ' '))
+                    );
+                    if (matched) {{
+                        btn.click();
+                        return {{ status: 'confirmed', signal: 'label', text: (btn.innerText || '').trim() }};
+                    }}
+                }}
+
+                return {{
+                    status: 'confirm_button_not_found',
+                    buttons: buttons.map(b => ({{
+                        dt: b.getAttribute('data-test-id') || b.getAttribute('data-testid'),
+                        aria: b.getAttribute('aria-label'),
+                        text: (b.innerText || '').trim().slice(0, 60)
+                    }}))
+                }};
+            }})()"#,
+            cfg = selectors_json
+        );
+
+        let mut confirmed = false;
+        let mut last_step3 = Value::Null;
+        for _ in 0..15 {
+            let res = conn
+                .evaluate_json(&step3_confirm_expr)
+                .await
+                .map_err(GeminiError::Transport)?;
+            let status = res
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            last_step3 = res;
+            if status == "confirmed" {
+                confirmed = true;
+                break;
+            }
+            if status == "confirm_button_not_found" {
+                let _ = conn
+                    .evaluate_json("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+                    .await;
+                return Err(GeminiError::Internal(format!(
+                    "Delete confirm button not found for '{}': {}",
+                    chat_id, last_step3
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if !confirmed {
+            return Err(GeminiError::Internal(format!(
+                "Delete confirmation dialog did not appear for '{}': {}",
+                chat_id, last_step3
+            )));
+        }
+
+        let verify_gone_expr = format!(
+            r#"(() => {{
+                const cfg = {cfg};
+                const chatId = {cid};
+                const esc = chatId.replace(/[.*+?^${{}}()|[\]\\]/g, '\\$&');
+                const hrefRe = new RegExp('/app/' + esc + '(?:$|[/?#])');
+                const isVis = (el) => {{
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    const cs = window.getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+                }};
+                const dialogOpen = (cfg.sidebar_confirm_dialogs || []).some(sel => {{
+                    try {{ return Array.from(document.querySelectorAll(sel)).some(isVis); }} catch (_) {{ return false; }}
+                }});
+                const stillPresent = Array.from(document.querySelectorAll('a[href*="/app/"]'))
+                    .some(a => hrefRe.test(a.getAttribute('href') || ''));
+                return {{ dialogOpen, stillPresent }};
+            }})()"#,
+            cfg = selectors_json,
+            cid = chat_id_json
+        );
+
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let res = conn
+                .evaluate_json(&verify_gone_expr)
+                .await
+                .map_err(GeminiError::Transport)?;
+            let dialog_open = res
+                .get("dialogOpen")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let still_present = res
+                .get("stillPresent")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if !dialog_open && !still_present {
+                return Ok(DeleteConversationOutcome::Deleted);
+            }
+        }
+
+        Err(GeminiError::Internal(format!(
+            "Timed out waiting for chat '{}' to disappear from Gemini Web sidebar after confirm",
+            chat_id
+        )))
+    }
+}
+
+pub fn extract_gemini_chat_id(url: &str) -> Option<String> {
     if !url.contains("gemini.google.com") {
-        return false;
+        return None;
     }
-    if let Some(idx) = url.find("/app/") {
-        let rest = &url[idx + 5..];
-        let seg = rest.split(['?', '#', '/']).next().unwrap_or("");
-        return !seg.is_empty();
+    let idx = url.find("/app/")?;
+    let rest = &url[idx + 5..];
+    let seg = rest.split(['?', '#', '/']).next().unwrap_or("").trim();
+    if seg.is_empty()
+        || !seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
     }
-    false
+    Some(seg.to_string())
+}
+
+pub fn is_conversation_url(url: &str) -> bool {
+    extract_gemini_chat_id(url).is_some()
 }
 
 pub fn auth_required_error(url: &str, reason: &str) -> GeminiError {
