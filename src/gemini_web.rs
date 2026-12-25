@@ -2803,18 +2803,3 @@ pub fn inspect_doctor_workspace_and_skills(
 
     (workspace_line, skills_line, workspace_err)
 }
-
-/// Prepends extra confirmation-card markdown notes before `full_markdown` while
-/// preserving forward chronological order and skipping notes already present.
-pub fn prepend_extra_markdown_notes(extra_notes: &[String], full_markdown: String) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for note in extra_notes {
-        if !full_markdown.contains(note) && !parts.iter().any(|p| p == note) {
-            parts.push(note.clone());
-        }
-    }
-    if !full_markdown.is_empty() {
-        parts.push(full_markdown);
-    }
-    parts.join("\n\n")
-}

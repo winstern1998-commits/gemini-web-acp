@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use uuid::Uuid;
 
@@ -353,6 +353,7 @@ pub struct AcpServer {
     web: Option<Arc<GeminiWebManager>>,
     active_cancels: Arc<Mutex<ActiveCancelRegistry>>,
     pending_responses: Arc<Mutex<PendingResponseRegistry>>,
+    background_tasks: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
     next_outbound_id: AtomicU64,
     out_tx: mpsc::UnboundedSender<String>,
 }
@@ -422,21 +423,26 @@ pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
     };
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (writer_closed_tx, mut writer_closed_rx) = watch::channel(false);
 
-    // Dedicated stdout writer task: guarantees strictly serialized newline-delimited JSON-RPC 2.0
-    let writer_handle = tokio::spawn(async move {
+    // Dedicated stdout writer task: guarantees strictly serialized newline-delimited JSON-RPC 2.0.
+    // Signals `writer_closed_tx` on write/flush failure (e.g. BrokenPipe) so the stdin loop exits promptly.
+    let mut writer_handle = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(line) = out_rx.recv().await {
             if let Err(e) = stdout.write_all(line.as_bytes()).await {
                 eprintln!("[gemini-web-acp] stdout write error: {}", e);
+                let _ = writer_closed_tx.send(true);
                 break;
             }
             if let Err(e) = stdout.write_all(b"\n").await {
                 eprintln!("[gemini-web-acp] stdout newline write error: {}", e);
+                let _ = writer_closed_tx.send(true);
                 break;
             }
             if let Err(e) = stdout.flush().await {
                 eprintln!("[gemini-web-acp] stdout flush error: {}", e);
+                let _ = writer_closed_tx.send(true);
                 break;
             }
         }
@@ -450,14 +456,61 @@ pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
         web,
         active_cancels: Arc::new(Mutex::new(ActiveCancelRegistry::default())),
         pending_responses: Arc::new(Mutex::new(PendingResponseRegistry::default())),
+        background_tasks: Arc::new(Mutex::new(Vec::new())),
         next_outbound_id: AtomicU64::new(1),
         out_tx,
     });
 
-    let stdin = tokio::io::stdin();
-    let mut lines = BufReader::new(stdin).lines();
+    // Use a dedicated OS thread for blocking stdin reads instead of `tokio::io::stdin()`,
+    // because Tokio's stdin uses `spawn_blocking` which cannot be cancelled on Windows
+    // and would hang Tokio runtime shutdown if stdout breaks before stdin closes.
+    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<std::io::Result<String>>();
+    std::thread::Builder::new()
+        .name("acp-stdin-reader".to_string())
+        .spawn(move || {
+            use std::io::BufRead;
+            let stdin = std::io::stdin();
+            let mut reader = std::io::BufReader::new(stdin.lock());
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break, // EOF
+                    Ok(_) => {
+                        if in_tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = in_tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("Failed to spawn stdin reader thread: {}", e))?;
 
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        let maybe_line = tokio::select! {
+            biased;
+            res = writer_closed_rx.changed() => {
+                if res.is_err() || *writer_closed_rx.borrow() {
+                    eprintln!("[gemini-web-acp] stdout writer closed; shutting down ACP server");
+                    break;
+                }
+                continue;
+            }
+            item = in_rx.recv() => item,
+        };
+
+        let line = match maybe_line {
+            Some(Ok(line)) => line,
+            Some(Err(e)) => {
+                eprintln!("[gemini-web-acp] stdin read error: {}", e);
+                break;
+            }
+            None => break, // stdin EOF
+        };
+
         let trimmed = line.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() {
             continue;
@@ -474,7 +527,8 @@ pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
         server.handle_message(msg).await;
     }
 
-    // Cancel any in-flight tasks and unblock pending client requests on stdin EOF
+    // Cancel any in-flight tasks, abort tracked background tasks (releasing any cloned `out_tx`),
+    // and unblock pending client requests on stdin EOF or broken stdout pipe.
     {
         let cancels = server.active_cancels.lock().await;
         cancels.cancel_all();
@@ -483,13 +537,36 @@ pub async fn run_acp_stdio(config: AppConfig) -> Result<(), String> {
         let mut pending = server.pending_responses.lock().await;
         pending.clear();
     }
+    {
+        let mut tasks = server.background_tasks.lock().await;
+        for handle in tasks.drain(..) {
+            handle.abort();
+        }
+    }
 
     drop(server);
-    let _ = writer_handle.await;
+
+    const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1500);
+    if tokio::time::timeout(WRITER_SHUTDOWN_TIMEOUT, &mut writer_handle)
+        .await
+        .is_err()
+    {
+        eprintln!(
+            "[gemini-web-acp] stdout writer did not finish within {}ms; aborting writer task",
+            WRITER_SHUTDOWN_TIMEOUT.as_millis()
+        );
+        writer_handle.abort();
+    }
     Ok(())
 }
 
 impl AcpServer {
+    async fn track_background_task(&self, handle: tokio::task::AbortHandle) {
+        let mut tasks = self.background_tasks.lock().await;
+        tasks.retain(|h| !h.is_finished());
+        tasks.push(handle);
+    }
+
     async fn handle_message(self: &Arc<Self>, msg: Value) {
         let id = msg.get("id").cloned();
         let method = match msg.get("method").and_then(|m| m.as_str()) {
@@ -567,7 +644,7 @@ impl AcpServer {
                 if let Some(web) = &self.web {
                     if self.config.auto_launch {
                         let web_bg = Arc::clone(web);
-                        tokio::spawn(async move {
+                        let handle = tokio::spawn(async move {
                             if let Err(e) = web_bg.ensure_cdp_ready().await {
                                 eprintln!(
                                     "[gemini-web-acp] background auto-launch during session/new: {}",
@@ -575,6 +652,7 @@ impl AcpServer {
                                 );
                             }
                         });
+                        self.track_background_task(handle.abort_handle()).await;
                     }
                 }
 
@@ -806,9 +884,10 @@ impl AcpServer {
                 }
 
                 let server = Arc::clone(self);
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     server.handle_prompt(req_id, session_id, payload).await;
                 });
+                self.track_background_task(handle.abort_handle()).await;
             }
             other => {
                 eprintln!("[gemini-web-acp] unsupported method: {}", other);
@@ -2120,6 +2199,7 @@ mod v081_permission_tests {
             web: None,
             active_cancels: Arc::new(Mutex::new(ActiveCancelRegistry::default())),
             pending_responses: Arc::new(Mutex::new(PendingResponseRegistry::default())),
+            background_tasks: Arc::new(Mutex::new(Vec::new())),
             next_outbound_id: AtomicU64::new(1),
             out_tx,
         };

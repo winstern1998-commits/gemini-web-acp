@@ -19,6 +19,8 @@ Write-Host "2. Running ACP v1 stdio smoke test (--mock)..." -ForegroundColor Cya
 $tempDir = Join-Path $env:TEMP ("gemini-web-acp-smoke-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
 
+$proc = $null
+$stderrTask = $null
 try {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $BinaryPath
@@ -31,6 +33,8 @@ try {
     $psi.EnvironmentVariables["GEMINI_WEB_ACP_MOCK_DELAY_MS"] = "15"
 
     $proc = [System.Diagnostics.Process]::Start($psi)
+    # Drain stderr asynchronously so the Windows pipe buffer can never fill and deadlock
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
 
     function Send-Rpc($obj) {
         $json = $obj | ConvertTo-Json -Depth 10 -Compress
@@ -87,11 +91,32 @@ try {
     Write-Host "   session/load OK (replayed=$($loadRes.Notifications.Count) notifications, model=$($loadRes.Response.result.configOptions[0].currentValue))"
 
     $proc.StandardInput.Close()
-    $proc.WaitForExit(5000) | Out-Null
+    if (-not $proc.WaitForExit(5000)) {
+        throw "Process (PID=$($proc.Id)) did not exit within 5000ms after closing stdin!"
+    }
+    if ($proc.ExitCode -ne 0) {
+        $stderrText = if ($null -ne $stderrTask) { $stderrTask.GetAwaiter().GetResult() } else { "" }
+        throw "Process exited with non-zero code $($proc.ExitCode). Stderr:`n$stderrText"
+    }
 
+    Write-Host "   stdin EOF clean exit OK (exitCode=$($proc.ExitCode))"
     Write-Host ""
     Write-Host "ACP v1 mock smoke test PASSED!" -ForegroundColor Green
 }
 finally {
+    if ($null -ne $proc) {
+        try {
+            if (-not $proc.HasExited) {
+                $proc.Kill()
+                $proc.WaitForExit(3000) | Out-Null
+            }
+        }
+        catch {
+            # Best-effort cleanup so no zombie process can linger
+        }
+        finally {
+            $proc.Dispose()
+        }
+    }
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tempDir
 }
