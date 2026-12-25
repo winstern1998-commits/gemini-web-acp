@@ -9,7 +9,7 @@ Orca (ACP v1 stdio JSON-RPC 2.0)
   │  --acp --approval-mode default
   ▼
 gemini-web-acp.exe (Rust)
-  ├─ ACP v1 Server        : initialize / session/new / session/set_config_option / session/load / session/prompt / session/cancel
+  ├─ ACP v1 Server        : initialize / session/new / session/set_config_option / session/load / session/prompt / session/cancel / session/delete
   ├─ Persistent Store     : %LOCALAPPDATA%\gemini-web-acp\sessions\<sessionId>.json (保存会话 URL、模型选择与历史回放)
   ├─ Two-Phase Capture    :
   │    Phase 1 (Thinking) : 监听思考时间线与工具徽章（如 Http Only Sandbox Bridge）→ 增量输出 agent_thought_chunk
@@ -19,7 +19,8 @@ gemini-web-acp.exe (Rust)
 
 ### 核心特性
 
-- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.8.6)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.9.0)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **Gemini Web 侧边栏同步删除与 Orca 存储对账（v0.9.0）**：支持 ACP `session/delete` 反向同步删除对应 Gemini Web 对话（3 步侧边栏操作：打开菜单 → 点击删除 → 确认对话框），并提供 `gemini-web-acp sync-deletes [--dry-run] [--json] [--grace-secs <SECS>]` 子命令对 Orca 已删除会话进行安全对账清理；默认开启 `auto_sync_deletes`（可通过 `--no-auto-sync-deletes`、`GEMINI_WEB_ACP_AUTO_SYNC_DELETES=0` 或 `config.json` 中 `auto_sync_deletes: false` 关闭）。
 - **多图上传按量就绪等待与提交后防重校验重试（v0.8.6）**：针对多图附件上传，按图片数量动态扩展附件就绪等待窗口；点击发送后执行提交状态验证与防双重提交（double-submit guard）的安全重试机制，防止图片尚未就绪或首次点击丢失导致消息未发出。
 - **Windows ACP 确定性 EOF / 断管退出与防僵尸进程加固（v0.8.5）**：在 Windows 上实现 `stdin` EOF 及 `stdout` 管道断开时的确定性退出（立即取消进行中的 prompt 并进行有界清理），防止父进程关闭后残留僵尸 `gemini-web-acp.exe` 进程；同步加固 `scripts/test-acp-mock.ps1` 的进程清理逻辑。
 - **Phase 2 确认卡片排除与回答后迟到思考块抑制（v0.8.4）**：在 Phase 2 DOM-to-Markdown 提取中自动排除交互式确认操作卡片，防止工具确认文本泄漏到最终回答；在最终回答开始输出后抑制迟到的 `agent_thought_chunk` 切分，同时在确认后新一轮工具调用时自动解除抑制，不阻塞后续思考周期。
@@ -118,6 +119,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\launch-chrome.ps1
 | `--turn-timeout-secs <N>` | `GEMINI_WEB_ACP_TURN_TIMEOUT_SECS` | `3600`（60 分钟，也可在 `config.json` 设置 `turn_timeout_secs`） | 单轮硬性总时长上限，适配超长 Task 模式多步编码 / 构建 / E2E 工作流 |
 | `--turn-idle-timeout-secs <N>` | `GEMINI_WEB_ACP_TURN_IDLE_TIMEOUT_SECS` | `600`（10 分钟，`0` 禁用，也可在 `config.json` 设置 `turn_idle_timeout_secs`） | 基于活跃度的空闲超时：只要网页持续产生新思考/工具/正文或等待用户确认即自动续期，无新进展达上限则中止并返回 `-32603` |
 | `--max-open-tabs <N>` | `GEMINI_WEB_ACP_MAX_OPEN_TABS` | `6`（也可在 `config.json` 设置 `max_open_tabs`） | 受管标签页 LRU 上限，超出时仅关闭最旧空闲受管标签 |
+| `--auto-sync-deletes` / `--no-auto-sync-deletes` | `GEMINI_WEB_ACP_AUTO_SYNC_DELETES` | 默认启用（也可在 `config.json` 设置 `auto_sync_deletes`） | 会话启动/退出时自动将 Orca 中已删除的会话同步清理到 Gemini Web 侧边栏 |
 | `--mock` | — | 关闭 | 无需 Chrome 的本地模拟自测模式 |
 
 ## 冒烟测试与连通性检查
@@ -144,7 +146,17 @@ powershell -ExecutionPolicy Bypass -File .\scripts\test-acp-mock.ps1
 - 登录 / 验证状态（仅只读检测，不会绕过鉴权）与模型选择器识别情况；
 - 当前生效的 `selectors.json` 来源路径。
 
-### 3. 查询 Gemini Web 用量 (`usage`)
+### 3. 同步删除已移除的 Orca 会话 (`sync-deletes`)
+
+```powershell
+# 只读演练：查看待同步删除的孤立会话（不会修改 Gemini Web 或本地存储）
+.\target\release\gemini-web-acp.exe sync-deletes --dry-run --json
+
+# 执行同步删除（可附带 --grace-secs <N> 调整宽限期）
+.\target\release\gemini-web-acp.exe sync-deletes --json
+```
+
+### 4. 查询 Gemini Web 用量 (`usage`)
 
 ```powershell
 # 实时抓取 https://gemini.google.com/usage（默认人类可读摘要）
@@ -159,7 +171,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\test-acp-mock.ps1
 
 > `usage` 子命令使用独立的 `%LOCALAPPDATA%\gemini-web-acp\usage.lock` 跨进程锁与原子写入 `usage.json`，抓取完成后无条件关闭临时标签页，绝不写入 `managed-tabs.json`，也绝不会自动拉起 Chrome。
 
-### 4. 安装 Orca 状态栏用量插件 (`orca-plugin`)
+### 5. 安装 Orca 状态栏用量插件 (`orca-plugin`)
 
 仓库内置了面向 Orca Manifest v2 的官方风格 `trusted-worker` 插件 [orca-plugin/](orca-plugin/)，可在 Orca 状态栏左下角紧邻内置用量指标展示 Gemini Web 5 小时/每周用量：
 

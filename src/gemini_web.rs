@@ -1769,11 +1769,13 @@ impl GeminiWebManager {
                         if (stopVisible) break;
                     }} catch (_) {{}}
                 }}
+                const composerExcludeSelector = "[data-chat-composer-dock], [data-testid='attachment-tile'], [data-test-id='attachment-tile'], input-area-v2, rich-textarea, .input-area-container, .text-input-field";
                 let streamVisible = false;
                 for (const s of cfg.streaming_indicators || []) {{
                     try {{
                         const els = document.querySelectorAll(s);
                         for (const el of els) {{
+                            if (el.closest && el.closest(composerExcludeSelector)) continue;
                             if (isVisible(el)) {{
                                 streamVisible = true;
                                 break;
@@ -1790,7 +1792,7 @@ impl GeminiWebManager {
                             const raw = el.tagName === 'TEXTAREA'
                                 ? (el.value || '')
                                 : (el.innerText || el.textContent || '');
-                            composerTextNonEmpty = raw.replace(/[​ ]/g, ' ').trim().length > 0;
+                            composerTextNonEmpty = raw.replace(/[\u200B\u00A0]/g, ' ').trim().length > 0;
                             break;
                         }}
                     }} catch (_) {{}}
