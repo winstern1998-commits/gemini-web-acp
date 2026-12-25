@@ -3121,35 +3121,9 @@ impl GeminiWebManager {
 
         let selectors_json = serde_json::to_string(&self.selectors)
             .map_err(|e| GeminiError::Internal(e.to_string()))?;
-        let chat_id_json = serde_json::to_string(chat_id)
-            .map_err(|e| GeminiError::Internal(e.to_string()))?;
 
-        let ensure_sidebar_expr = format!(
-            r#"(() => {{
-                const cfg = {cfg};
-                const isVis = (el) => {{
-                    if (!el) return false;
-                    const r = el.getBoundingClientRect();
-                    const cs = window.getComputedStyle(el);
-                    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
-                }};
-                const links = Array.from(document.querySelectorAll('a[href*="/app/"]')).filter(isVis);
-                if (links.length > 0) {{
-                    return {{ expanded: true, visibleLinks: links.length, clicked: false }};
-                }}
-                for (const sel of cfg.sidebar_open_button || []) {{
-                    try {{
-                        const btn = document.querySelector(sel);
-                        if (btn && isVis(btn)) {{
-                            btn.click();
-                            return {{ expanded: false, visibleLinks: 0, clicked: true }};
-                        }}
-                    }} catch (_) {{}}
-                }}
-                return {{ expanded: false, visibleLinks: 0, clicked: false }};
-            }})()"#,
-            cfg = selectors_json
-        );
+        let ensure_sidebar_expr = build_ensure_sidebar_expr(&self.selectors)
+            .map_err(GeminiError::Internal)?;
 
         let mut sidebar_ready = false;
         let mut clicked_open = false;
@@ -3182,88 +3156,9 @@ impl GeminiWebManager {
             )));
         }
 
-        let step1_find_and_open_menu_expr = format!(
-            r#"(() => {{
-                const cfg = {cfg};
-                const chatId = {cid};
-                const esc = chatId.replace(/[.*+?^${{}}()|[\]\\]/g, '\\$&');
-                const hrefRe = new RegExp('/app/' + esc + '(?:$|[/?#])');
-                const isVis = (el) => {{
-                    if (!el) return false;
-                    const r = el.getBoundingClientRect();
-                    const cs = window.getComputedStyle(el);
-                    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
-                }};
-                const allLinks = Array.from(document.querySelectorAll('a[href*="/app/"]'));
-                const matchLink = allLinks.find(a => hrefRe.test(a.getAttribute('href') || ''));
-                if (!matchLink) {{
-                    let scrolled = false;
-                    for (const sel of cfg.sidebar_scroll_containers || []) {{
-                        try {{
-                            const els = Array.from(document.querySelectorAll(sel));
-                            for (const c of els) {{
-                                if (c.scrollHeight > c.clientHeight + 20) {{
-                                    const before = c.scrollTop;
-                                    c.scrollTop = before + Math.max(400, Math.floor(c.clientHeight * 0.8));
-                                    if (c.scrollTop > before) {{
-                                        scrolled = true;
-                                        break;
-                                    }}
-                                }}
-                            }}
-                            if (scrolled) break;
-                        }} catch (_) {{}}
-                    }}
-                    return {{ status: 'not_found', totalLinks: allLinks.length, scrolled }};
-                }}
-
-                let row = null;
-                for (const sel of cfg.sidebar_conversation_rows || []) {{
-                    try {{
-                        const cand = matchLink.closest(sel);
-                        if (cand && cand.querySelectorAll('a[href*="/app/"]').length === 1) {{
-                            row = cand;
-                            break;
-                        }}
-                    }} catch (_) {{}}
-                }}
-                if (!row && matchLink.parentElement && matchLink.parentElement.querySelectorAll('a[href*="/app/"]').length === 1) {{
-                    row = matchLink.parentElement;
-                }}
-                if (!row) {{
-                    return {{ status: 'row_scope_ambiguous', totalLinks: allLinks.length }};
-                }}
-
-                row.scrollIntoView({{ block: 'center', behavior: 'instant' }});
-                for (const evType of ['mouseenter', 'mouseover', 'mousemove']) {{
-                    row.dispatchEvent(new MouseEvent(evType, {{ bubbles: true, cancelable: true }}));
-                    matchLink.dispatchEvent(new MouseEvent(evType, {{ bubbles: true, cancelable: true }}));
-                }}
-
-                let menuBtn = null;
-                for (const sel of cfg.sidebar_actions_menu_button || []) {{
-                    try {{
-                        const b = row.querySelector(sel);
-                        if (b) {{
-                            menuBtn = b;
-                            break;
-                        }}
-                    }} catch (_) {{}}
-                }}
-                if (!menuBtn) {{
-                    return {{ status: 'no_menu_button', totalLinks: allLinks.length }};
-                }}
-                menuBtn.click();
-                return {{
-                    status: 'menu_clicked',
-                    ariaLabel: menuBtn.getAttribute('aria-label') || '',
-                    totalLinks: allLinks.length,
-                    visible: isVis(menuBtn)
-                }};
-            }})()"#,
-            cfg = selectors_json,
-            cid = chat_id_json
-        );
+        let step1_find_and_open_menu_expr =
+            build_step1_find_and_open_menu_expr(&self.selectors, chat_id)
+                .map_err(GeminiError::Internal)?;
 
         let mut menu_clicked = false;
         let mut stale_scrolls = 0u32;
@@ -3547,28 +3442,8 @@ impl GeminiWebManager {
             )));
         }
 
-        let verify_gone_expr = format!(
-            r#"(() => {{
-                const cfg = {cfg};
-                const chatId = {cid};
-                const esc = chatId.replace(/[.*+?^${{}}()|[\]\\]/g, '\\$&');
-                const hrefRe = new RegExp('/app/' + esc + '(?:$|[/?#])');
-                const isVis = (el) => {{
-                    if (!el) return false;
-                    const r = el.getBoundingClientRect();
-                    const cs = window.getComputedStyle(el);
-                    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
-                }};
-                const dialogOpen = (cfg.sidebar_confirm_dialogs || []).some(sel => {{
-                    try {{ return Array.from(document.querySelectorAll(sel)).some(isVis); }} catch (_) {{ return false; }}
-                }});
-                const stillPresent = Array.from(document.querySelectorAll('a[href*="/app/"]'))
-                    .some(a => hrefRe.test(a.getAttribute('href') || ''));
-                return {{ dialogOpen, stillPresent }};
-            }})()"#,
-            cfg = selectors_json,
-            cid = chat_id_json
-        );
+        let verify_gone_expr = build_verify_gone_expr(&self.selectors, chat_id)
+            .map_err(GeminiError::Internal)?;
 
         for _ in 0..25 {
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3594,6 +3469,194 @@ impl GeminiWebManager {
             chat_id
         )))
     }
+}
+
+const SIDEBAR_LINKS_HELPER_JS: &str = r#"
+                const getSidebarRoots = () => {
+                    const roots = [];
+                    const sels = (cfg.sidebar_containers && cfg.sidebar_containers.length > 0)
+                        ? cfg.sidebar_containers
+                        : (cfg.sidebar_scroll_containers || []);
+                    for (const sel of sels) {
+                        try {
+                            const matched = Array.from(document.querySelectorAll(sel));
+                            for (const el of matched) {
+                                if (!roots.includes(el)) roots.push(el);
+                            }
+                            if (roots.length > 0) break;
+                        } catch (_) {}
+                    }
+                    return roots;
+                };
+                const getSidebarLinks = () => {
+                    const out = [];
+                    const seen = new Set();
+                    for (const root of getSidebarRoots()) {
+                        for (const a of root.querySelectorAll('a[href*="/app/"]')) {
+                            if (!seen.has(a)) {
+                                seen.add(a);
+                                out.push(a);
+                            }
+                        }
+                    }
+                    return out;
+                };
+"#;
+
+pub fn build_ensure_sidebar_expr(selectors: &SelectorsConfig) -> Result<String, String> {
+    let selectors_json = serde_json::to_string(selectors).map_err(|e| e.to_string())?;
+    Ok(format!(
+        r#"(() => {{
+                const cfg = {cfg};
+                const isVis = (el) => {{
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    const cs = window.getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+                }};
+                {helper}
+                const links = getSidebarLinks().filter(isVis);
+                if (links.length > 0) {{
+                    return {{ expanded: true, visibleLinks: links.length, clicked: false }};
+                }}
+                for (const sel of cfg.sidebar_open_button || []) {{
+                    try {{
+                        const btn = document.querySelector(sel);
+                        if (btn && isVis(btn)) {{
+                            btn.click();
+                            return {{ expanded: false, visibleLinks: 0, clicked: true }};
+                        }}
+                    }} catch (_) {{}}
+                }}
+                return {{ expanded: false, visibleLinks: 0, clicked: false }};
+            }})()"#,
+        cfg = selectors_json,
+        helper = SIDEBAR_LINKS_HELPER_JS
+    ))
+}
+
+pub fn build_step1_find_and_open_menu_expr(
+    selectors: &SelectorsConfig,
+    chat_id: &str,
+) -> Result<String, String> {
+    let selectors_json = serde_json::to_string(selectors).map_err(|e| e.to_string())?;
+    let chat_id_json = serde_json::to_string(chat_id).map_err(|e| e.to_string())?;
+    Ok(format!(
+        r#"(() => {{
+                const cfg = {cfg};
+                const chatId = {cid};
+                const esc = chatId.replace(/[.*+?^${{}}()|[\]\\]/g, '\\$&');
+                const hrefRe = new RegExp('/app/' + esc + '(?:$|[/?#])');
+                const isVis = (el) => {{
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    const cs = window.getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+                }};
+                {helper}
+                const allLinks = getSidebarLinks();
+                const matchLink = allLinks.find(a => hrefRe.test(a.getAttribute('href') || ''));
+                if (!matchLink) {{
+                    let scrolled = false;
+                    for (const sel of cfg.sidebar_scroll_containers || []) {{
+                        try {{
+                            const els = Array.from(document.querySelectorAll(sel));
+                            for (const c of els) {{
+                                if (c.scrollHeight > c.clientHeight + 20) {{
+                                    const before = c.scrollTop;
+                                    c.scrollTop = before + Math.max(400, Math.floor(c.clientHeight * 0.8));
+                                    if (c.scrollTop > before) {{
+                                        scrolled = true;
+                                        break;
+                                    }}
+                                }}
+                            }}
+                            if (scrolled) break;
+                        }} catch (_) {{}}
+                    }}
+                    return {{ status: 'not_found', totalLinks: allLinks.length, scrolled }};
+                }}
+
+                let row = null;
+                for (const sel of cfg.sidebar_conversation_rows || []) {{
+                    try {{
+                        const cand = matchLink.closest(sel);
+                        if (cand && cand.querySelectorAll('a[href*="/app/"]').length === 1) {{
+                            row = cand;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                if (!row && matchLink.parentElement && matchLink.parentElement.querySelectorAll('a[href*="/app/"]').length === 1) {{
+                    row = matchLink.parentElement;
+                }}
+                if (!row) {{
+                    return {{ status: 'row_scope_ambiguous', totalLinks: allLinks.length }};
+                }}
+
+                row.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+                for (const evType of ['mouseenter', 'mouseover', 'mousemove']) {{
+                    row.dispatchEvent(new MouseEvent(evType, {{ bubbles: true, cancelable: true }}));
+                    matchLink.dispatchEvent(new MouseEvent(evType, {{ bubbles: true, cancelable: true }}));
+                }}
+
+                let menuBtn = null;
+                for (const sel of cfg.sidebar_actions_menu_button || []) {{
+                    try {{
+                        const b = row.querySelector(sel);
+                        if (b) {{
+                            menuBtn = b;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                if (!menuBtn) {{
+                    return {{ status: 'no_menu_button', totalLinks: allLinks.length }};
+                }}
+                menuBtn.click();
+                return {{
+                    status: 'menu_clicked',
+                    ariaLabel: menuBtn.getAttribute('aria-label') || '',
+                    totalLinks: allLinks.length,
+                    visible: isVis(menuBtn)
+                }};
+            }})()"#,
+        cfg = selectors_json,
+        cid = chat_id_json,
+        helper = SIDEBAR_LINKS_HELPER_JS
+    ))
+}
+
+pub fn build_verify_gone_expr(
+    selectors: &SelectorsConfig,
+    chat_id: &str,
+) -> Result<String, String> {
+    let selectors_json = serde_json::to_string(selectors).map_err(|e| e.to_string())?;
+    let chat_id_json = serde_json::to_string(chat_id).map_err(|e| e.to_string())?;
+    Ok(format!(
+        r#"(() => {{
+                const cfg = {cfg};
+                const chatId = {cid};
+                const esc = chatId.replace(/[.*+?^${{}}()|[\]\\]/g, '\\$&');
+                const hrefRe = new RegExp('/app/' + esc + '(?:$|[/?#])');
+                const isVis = (el) => {{
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    const cs = window.getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+                }};
+                {helper}
+                const dialogOpen = (cfg.sidebar_confirm_dialogs || []).some(sel => {{
+                    try {{ return Array.from(document.querySelectorAll(sel)).some(isVis); }} catch (_) {{ return false; }}
+                }});
+                const stillPresent = getSidebarLinks()
+                    .some(a => hrefRe.test(a.getAttribute('href') || ''));
+                return {{ dialogOpen, stillPresent }};
+            }})()"#,
+        cfg = selectors_json,
+        cid = chat_id_json,
+        helper = SIDEBAR_LINKS_HELPER_JS
+    ))
 }
 
 pub fn extract_gemini_chat_id(url: &str) -> Option<String> {

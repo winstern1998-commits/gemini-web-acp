@@ -985,6 +985,8 @@ impl AcpServer {
             store.load(&session_id)
         };
 
+        let mut preserve_local_mapping_for_retry = false;
+        let mut mark_confirmed_present = false;
         if let Ok(Some(rec)) = loaded {
             if !self.config.mock {
                 if let Some(web) = &self.web {
@@ -999,9 +1001,13 @@ impl AcpServer {
                                 }
                                 Err(e) => {
                                     eprintln!(
-                                        "[gemini-web-acp] warning: session/delete '{}' failed deleting Gemini Web chat ({}): {}",
+                                        "[gemini-web-acp] warning: session/delete '{}' failed deleting Gemini Web chat ({}): {}; preserving local session mapping for retry/sync-deletes",
                                         session_id, url, e
                                     );
+                                    preserve_local_mapping_for_retry = true;
+                                    if rec.orca_session_id.is_some() && !rec.orca_confirmed_present {
+                                        mark_confirmed_present = true;
+                                    }
                                     let cid = extract_gemini_chat_id(url);
                                     let _ = web
                                         .close_managed_tabs_for_session(&session_id, cid.as_deref())
@@ -1018,7 +1024,14 @@ impl AcpServer {
             }
         }
 
-        {
+        if preserve_local_mapping_for_retry {
+            if mark_confirmed_present {
+                let store = self.store.lock().await;
+                let _ = store.update(&session_id, |r| {
+                    r.orca_confirmed_present = true;
+                });
+            }
+        } else {
             let store = self.store.lock().await;
             if let Err(e) = store.delete(&session_id) {
                 eprintln!(

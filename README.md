@@ -119,7 +119,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\launch-chrome.ps1
 | `--turn-timeout-secs <N>` | `GEMINI_WEB_ACP_TURN_TIMEOUT_SECS` | `3600`（60 分钟，也可在 `config.json` 设置 `turn_timeout_secs`） | 单轮硬性总时长上限，适配超长 Task 模式多步编码 / 构建 / E2E 工作流 |
 | `--turn-idle-timeout-secs <N>` | `GEMINI_WEB_ACP_TURN_IDLE_TIMEOUT_SECS` | `600`（10 分钟，`0` 禁用，也可在 `config.json` 设置 `turn_idle_timeout_secs`） | 基于活跃度的空闲超时：只要网页持续产生新思考/工具/正文或等待用户确认即自动续期，无新进展达上限则中止并返回 `-32603` |
 | `--max-open-tabs <N>` | `GEMINI_WEB_ACP_MAX_OPEN_TABS` | `6`（也可在 `config.json` 设置 `max_open_tabs`） | 受管标签页 LRU 上限，超出时仅关闭最旧空闲受管标签 |
-| `--auto-sync-deletes` / `--no-auto-sync-deletes` | `GEMINI_WEB_ACP_AUTO_SYNC_DELETES` | 默认启用（也可在 `config.json` 设置 `auto_sync_deletes`） | 会话启动/退出时自动将 Orca 中已删除的会话同步清理到 Gemini Web 侧边栏 |
+| `--auto-sync-deletes` / `--no-auto-sync-deletes` | `GEMINI_WEB_ACP_AUTO_SYNC_DELETES` | 默认启用（也可在 `config.json` 设置 `auto_sync_deletes`） | 在 `session/new` 与每轮 `session/prompt` 完成后按 5 分钟跨进程节流在后台异步对账，将 Orca 中已删除的会话同步清理到 Gemini Web 侧边栏（永不自动拉起 Chrome） |
 | `--mock` | — | 关闭 | 无需 Chrome 的本地模拟自测模式 |
 
 ## 冒烟测试与连通性检查

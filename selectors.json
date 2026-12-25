@@ -284,6 +284,15 @@
     "button[aria-label*='展开']",
     "button[aria-label*='菜单']"
   ],
+  "sidebar_containers": [
+    "bard-sidenav",
+    "side-navigation-v2",
+    "mat-sidenav",
+    ".conversation-items-container",
+    "bard-sidenav nav",
+    "side-navigation-v2 nav",
+    "nav"
+  ],
   "sidebar_scroll_containers": [
     "bard-sidenav nav",
     "side-navigation-v2 nav",

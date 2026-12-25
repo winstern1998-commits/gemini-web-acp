@@ -192,6 +192,18 @@ fn default_sidebar_open_button() -> Vec<String> {
     ]
 }
 
+fn default_sidebar_containers() -> Vec<String> {
+    vec![
+        "bard-sidenav".to_string(),
+        "side-navigation-v2".to_string(),
+        "mat-sidenav".to_string(),
+        ".conversation-items-container".to_string(),
+        "bard-sidenav nav".to_string(),
+        "side-navigation-v2 nav".to_string(),
+        "nav".to_string(),
+    ]
+}
+
 fn default_sidebar_scroll_containers() -> Vec<String> {
     vec![
         "bard-sidenav nav".to_string(),
@@ -433,6 +445,8 @@ pub struct SelectorsConfig {
     pub confirmation_cancel_labels: Vec<String>,
     #[serde(default = "default_sidebar_open_button")]
     pub sidebar_open_button: Vec<String>,
+    #[serde(default = "default_sidebar_containers")]
+    pub sidebar_containers: Vec<String>,
     #[serde(default = "default_sidebar_scroll_containers")]
     pub sidebar_scroll_containers: Vec<String>,
     #[serde(default = "default_sidebar_conversation_rows")]

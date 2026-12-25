@@ -1,5 +1,5 @@
 use crate::cli::SyncDeletesArgs;
-use crate::config::{DeliveryMode, ModelChoice, SessionMode};
+use crate::config::DeliveryMode;
 use crate::gemini_web::{
     extract_gemini_chat_id, DeleteConversationOutcome, GeminiWebManager,
 };
@@ -38,6 +38,7 @@ pub struct SyncDeletesPlan {
     pub skipped_still_in_orca: usize,
     pub skipped_busy: usize,
     pub skipped_within_grace: usize,
+    pub skipped_unconfirmed_present: usize,
     pub skipped_shared_chat_id: usize,
     pub aborted_reason: Option<String>,
 }
@@ -75,6 +76,7 @@ pub struct SyncDeletesReport {
     pub skipped_still_in_orca: usize,
     pub skipped_busy: usize,
     pub skipped_within_grace: usize,
+    pub skipped_unconfirmed_present: usize,
     pub skipped_shared_chat_id: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aborted_reason: Option<String>,
@@ -94,8 +96,10 @@ struct SyncDeletesState {
 ///    Gemini Web conversation URL (`/app/<chat_id>`).
 /// 3. Never deletes any session whose `session_id` is in `busy_session_ids`.
 /// 4. Never deletes any session younger than `grace_secs` (measured from `max(created_at, updated_at)`).
-/// 5. Never deletes a `chat_id` that is also referenced by any protected record
-///    (present in Orca, non-Orca, or busy).
+/// 5. Fail-closed confirmation guard: never deletes any session unless `orca_confirmed_present`
+///    was previously observed as `true` (confirming the `orca_session_id` actually existed in Orca's DB).
+/// 6. Never deletes a `chat_id` that is also referenced by any protected record
+///    (present in Orca, non-Orca, unconfirmed, or busy).
 pub fn plan_sync_deletes(
     sessions: &[SessionRecord],
     orca_session_ids: &HashSet<String>,
@@ -136,7 +140,8 @@ pub fn plan_sync_deletes(
             .map(|id| orca_session_ids.contains(id))
             .unwrap_or(false);
         let is_busy = busy_session_ids.contains(&rec.session_id);
-        if is_non_orca || is_present_in_orca || is_busy {
+        let is_unconfirmed = !rec.orca_confirmed_present;
+        if is_non_orca || is_present_in_orca || is_busy || is_unconfirmed {
             protected_chat_ids.insert(chat_id);
         }
     }
@@ -178,6 +183,11 @@ pub fn plan_sync_deletes(
         let last_activity = rec.updated_at_secs.max(rec.created_at_secs);
         if now.saturating_sub(last_activity) < grace_secs {
             plan.skipped_within_grace += 1;
+            continue;
+        }
+
+        if !rec.orca_confirmed_present {
+            plan.skipped_unconfirmed_present += 1;
             continue;
         }
 
@@ -570,6 +580,7 @@ pub async fn execute_sync_deletes(
         skipped_still_in_orca: plan.skipped_still_in_orca,
         skipped_busy: plan.skipped_busy,
         skipped_within_grace: plan.skipped_within_grace,
+        skipped_unconfirmed_present: plan.skipped_unconfirmed_present,
         skipped_shared_chat_id: plan.skipped_shared_chat_id,
         aborted_reason: plan.aborted_reason.clone(),
     };
@@ -646,12 +657,13 @@ pub async fn run_sync_deletes_cli(args: &SyncDeletesArgs) -> Result<(), String> 
     println!("Local sessions  : {}", report.total_local_sessions);
     println!("Candidates      : {}", report.candidates.len());
     println!(
-        "Skipped         : no_orca_id={}, no_url={}, still_in_orca={}, busy={}, grace={}, shared_chat={}",
+        "Skipped         : no_orca_id={}, no_url={}, still_in_orca={}, busy={}, grace={}, unconfirmed={}, shared_chat={}",
         report.skipped_no_orca_id,
         report.skipped_no_conversation_url,
         report.skipped_still_in_orca,
         report.skipped_busy,
         report.skipped_within_grace,
+        report.skipped_unconfirmed_present,
         report.skipped_shared_chat_id
     );
     if let Some(reason) = &report.aborted_reason {
@@ -768,6 +780,3 @@ pub fn try_claim_sync_slot(data_dir: &Path, now: u64, min_interval_secs: u64) ->
     true
 }
 
-// Keep unused imports silenced if needed
-#[allow(dead_code)]
-fn _keep_types(_: ModelChoice, _: SessionMode) {}

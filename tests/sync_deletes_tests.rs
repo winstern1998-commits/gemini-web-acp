@@ -388,3 +388,133 @@ fn acp_mock_session_delete_persists_orca_id_and_deletes_cleanly() {
     let status = child.wait().expect("wait child");
     assert!(status.success());
 }
+
+
+#[test]
+fn plan_sync_deletes_enforces_orca_confirmed_present_guard() {
+    let now = 3000u64;
+    let grace = 300u64;
+
+    // (a) orca_confirmed_present == false + absent from Orca DB + past grace_secs -> strictly skipped, 0 candidates
+    let unconfirmed_absent = vec![make_record(
+        "s-unconfirmed-absent",
+        Some("orca-never-seen"),
+        Some("https://gemini.google.com/app/chat_unconf_1"),
+        1000,
+        1000,
+        false,
+    )];
+    let orca_ids: HashSet<String> = ["orca-other-alive".to_string()].into_iter().collect();
+    let busy: HashSet<String> = HashSet::new();
+    let plan_a = plan_sync_deletes(&unconfirmed_absent, &orca_ids, &busy, now, grace);
+    assert!(plan_a.aborted_reason.is_none());
+    assert!(plan_a.candidates.is_empty());
+    assert_eq!(plan_a.skipped_unconfirmed_present, 1);
+
+    // (b) orca_confirmed_present == false + present in Orca DB -> promoted to true, 0 candidates
+    let dir = tempdir().unwrap();
+    let store = SessionStore::new(dir.path()).unwrap();
+    let created = store
+        .create_with_mode_and_orca_id(
+            "D:\\repo".to_string(),
+            ModelChoice::Neon,
+            SessionMode::Task,
+            Some("orca-present-1".to_string()),
+        )
+        .unwrap();
+    store
+        .update(&created.session_id, |r| {
+            r.conversation_url = Some("https://gemini.google.com/app/chat_confirm_1".to_string());
+            r.created_at_secs = 1000;
+            r.updated_at_secs = 1000;
+        })
+        .unwrap();
+    let loaded_before = store.load(&created.session_id).unwrap().unwrap();
+    assert!(!loaded_before.orca_confirmed_present);
+
+    let orca_ids_b: HashSet<String> = ["orca-present-1".to_string()].into_iter().collect();
+    let plan_b = plan_sync_deletes(&[loaded_before], &orca_ids_b, &busy, now, grace);
+    assert!(plan_b.aborted_reason.is_none());
+    assert!(plan_b.candidates.is_empty());
+    assert_eq!(plan_b.skipped_still_in_orca, 1);
+    assert_eq!(plan_b.confirm_present_session_ids, vec![created.session_id.clone()]);
+
+    // Simulate non-dry-run persistence of promotion
+    for sid in &plan_b.confirm_present_session_ids {
+        store
+            .update(sid, |r| {
+                r.orca_confirmed_present = true;
+            })
+            .unwrap();
+    }
+    let loaded_after = store.load(&created.session_id).unwrap().unwrap();
+    assert!(loaded_after.orca_confirmed_present);
+
+    // (c) orca_confirmed_present == true + absent from Orca DB + past grace_secs -> emitted as DeleteCandidate
+    let now_after = loaded_after.updated_at_secs + grace + 1;
+    let plan_c = plan_sync_deletes(&[loaded_after], &orca_ids, &busy, now_after, grace);
+    assert!(plan_c.aborted_reason.is_none());
+    assert_eq!(plan_c.skipped_unconfirmed_present, 0);
+    assert_eq!(plan_c.candidates.len(), 1);
+    assert_eq!(plan_c.candidates[0].session_id, created.session_id);
+    assert_eq!(plan_c.candidates[0].chat_id, "chat_confirm_1");
+    assert!(plan_c.candidates[0].orca_confirmed_present);
+}
+
+#[test]
+fn sidebar_delete_js_expressions_scope_queries_to_sidebar_container() {
+    let cfg = SelectorsConfig::embedded_default().expect("embedded selectors");
+    assert!(
+        cfg.sidebar_containers.iter().any(|s| s.contains("bard-sidenav")),
+        "sidebar_containers should include bard-sidenav"
+    );
+    assert!(
+        cfg.sidebar_containers
+            .iter()
+            .any(|s| s.contains("side-navigation-v2")),
+        "sidebar_containers should include side-navigation-v2"
+    );
+
+    let ensure_expr =
+        gemini_web_acp::gemini_web::build_ensure_sidebar_expr(&cfg).expect("ensure_sidebar_expr");
+    let step1_expr = gemini_web_acp::gemini_web::build_step1_find_and_open_menu_expr(
+        &cfg,
+        "5e0c222224222bbb",
+    )
+    .expect("step1_find_and_open_menu_expr");
+    let verify_expr =
+        gemini_web_acp::gemini_web::build_verify_gone_expr(&cfg, "5e0c222224222bbb")
+            .expect("verify_gone_expr");
+
+    for (name, expr) in [
+        ("ensure_sidebar_expr", ensure_expr),
+        ("step1_find_and_open_menu_expr", step1_expr),
+        ("verify_gone_expr", verify_expr),
+    ] {
+        assert!(
+            !expr.contains("document.querySelectorAll('a[href*=\"/app/\"]')"),
+            "{} must not query document globally for /app/ links",
+            name
+        );
+        assert!(
+            !expr.contains("document.querySelectorAll(\"a[href*='/app/']\")"),
+            "{} must not query document globally for /app/ links",
+            name
+        );
+        assert!(
+            expr.contains("cfg.sidebar_containers"),
+            "{} must scope queries using cfg.sidebar_containers",
+            name
+        );
+        assert!(
+            expr.contains("root.querySelectorAll('a[href*=\"/app/\"]')"),
+            "{} must query /app/ links inside sidebar root container",
+            name
+        );
+        assert!(
+            expr.contains("bard-sidenav") && expr.contains("side-navigation-v2"),
+            "{} must embed sidebar container selectors from selectors.json",
+            name
+        );
+    }
+}
