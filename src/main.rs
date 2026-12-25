@@ -93,13 +93,18 @@ async fn main() -> ExitCode {
             if !app_cfg.mock {
                 persist_current_exe_path(&app_cfg.data_dir);
             }
-            match run_acp_stdio(app_cfg).await {
-                Ok(()) => ExitCode::SUCCESS,
+            let code = match run_acp_stdio(app_cfg).await {
+                Ok(()) => 0,
                 Err(e) => {
                     eprintln!("[gemini-web-acp] fatal error: {}", e);
-                    ExitCode::from(1)
+                    1
                 }
-            }
+            };
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+            // Exit deterministically so no detached stdin reader thread or lingering
+            // blocking syscall can stall Tokio runtime shutdown on Windows.
+            std::process::exit(code);
         }
     }
 }

@@ -476,3 +476,160 @@ fn session_load_replays_history_with_google_wrapped_links_unwrapped() {
 
     client.shutdown();
 }
+fn wait_for_exit_within(child: &mut Child, timeout: std::time::Duration) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait child") {
+            return status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "gemini-web-acp failed to exit within {:?} (killed to prevent zombie leak)",
+                timeout
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn acp_exits_cleanly_within_3s_on_stdin_eof() {
+    let tmp = TempDir::new().unwrap();
+    let mut client = RpcClient::spawn(tmp.path(), &[], 10);
+
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": 1 }
+    }));
+    let (_, init_resp) = client.read_until_id(1);
+    assert_eq!(init_resp["result"]["protocolVersion"], 1);
+
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": { "cwd": ".", "mcpServers": [] }
+    }));
+    let (_, new_resp) = client.read_until_id(2);
+    let session_id = new_resp["result"]["sessionId"].as_str().unwrap().to_string();
+
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "EOF lifecycle test" }]
+        }
+    }));
+    let (_, prompt_resp) = client.read_until_id(3);
+    assert_eq!(prompt_resp["result"]["stopReason"], "end_turn");
+
+    let RpcClient {
+        mut child,
+        stdin,
+        stdout: _stdout,
+    } = client;
+    drop(stdin);
+
+    let status = wait_for_exit_within(&mut child, std::time::Duration::from_secs(3));
+    assert!(
+        status.success(),
+        "expected clean exit on stdin EOF, got {:?}",
+        status
+    );
+}
+
+#[test]
+fn acp_exits_cleanly_within_3s_on_stdin_eof_during_inflight_prompt() {
+    let tmp = TempDir::new().unwrap();
+    // Long mock delay so the prompt task is actively in-flight holding Arc<AcpServer>
+    let mut client = RpcClient::spawn(tmp.path(), &[], 5000);
+
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "session/new",
+        "params": { "cwd": ".", "mcpServers": [] }
+    }));
+    let (_, new_resp) = client.read_until_id(1);
+    let session_id = new_resp["result"]["sessionId"].as_str().unwrap().to_string();
+
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "In-flight prompt when stdin closes" }]
+        }
+    }));
+
+    // Wait for first thought chunk so the spawned prompt task is definitely running
+    let first = client.read_msg();
+    assert_eq!(first["method"], "session/update");
+
+    let RpcClient {
+        mut child,
+        stdin,
+        stdout: _stdout,
+    } = client;
+    drop(stdin);
+
+    let status = wait_for_exit_within(&mut child, std::time::Duration::from_secs(3));
+    assert!(
+        status.success(),
+        "expected clean exit on stdin EOF during in-flight prompt, got {:?}",
+        status
+    );
+}
+
+#[test]
+fn acp_exits_cleanly_within_3s_when_stdout_breaks_while_stdin_stays_open() {
+    let tmp = TempDir::new().unwrap();
+    let mut client = RpcClient::spawn(tmp.path(), &[], 10);
+
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": 1 }
+    }));
+    let (_, init_resp) = client.read_until_id(1);
+    assert_eq!(init_resp["result"]["protocolVersion"], 1);
+
+    // Close stdout while deliberately keeping stdin OPEN
+    let RpcClient {
+        mut child,
+        mut stdin,
+        stdout,
+    } = client;
+    drop(stdout);
+
+    // Trigger a response write to the broken stdout pipe
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": { "protocolVersion": 1 }
+        })
+    )
+    .expect("write to open stdin");
+    stdin.flush().expect("flush open stdin");
+
+    // Process must exit promptly even though `stdin` is still held open
+    let status = wait_for_exit_within(&mut child, std::time::Duration::from_secs(3));
+    drop(stdin);
+    assert!(
+        status.success(),
+        "expected clean exit on broken stdout pipe, got {:?}",
+        status
+    );
+}

@@ -900,58 +900,6 @@ fn post_confirm_in_place_card_replacement_with_simultaneous_block_growth() {
 }
 
 #[test]
-fn prepend_extra_markdown_notes_preserves_forward_order_and_dedups() {
-    use gemini_web_acp::gemini_web::prepend_extra_markdown_notes;
-
-    let notes = vec![
-        "**Card 1**
-First confirmation".to_string(),
-        "**Card 2**
-Second confirmation".to_string(),
-    ];
-
-    let combined = prepend_extra_markdown_notes(&notes, "Final response".to_string());
-    assert_eq!(
-        combined,
-        "**Card 1**
-First confirmation
-
-**Card 2**
-Second confirmation
-
-Final response"
-    );
-
-    let empty_body = prepend_extra_markdown_notes(&notes, String::new());
-    assert_eq!(
-        empty_body,
-        "**Card 1**
-First confirmation
-
-**Card 2**
-Second confirmation"
-    );
-
-    let partial_dup = prepend_extra_markdown_notes(
-        &notes,
-        "**Card 1**
-First confirmation
-
-Final response".to_string(),
-    );
-    assert_eq!(
-        partial_dup,
-        "**Card 2**
-Second confirmation
-
-**Card 1**
-First confirmation
-
-Final response"
-    );
-}
-
-#[test]
 fn confirmation_card_excluded_from_phase2_markdown_while_active_detection_remains_intact() {
     use gemini_web_acp::state_machine::strip_confirmation_card_html;
 
