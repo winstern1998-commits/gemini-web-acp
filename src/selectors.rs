@@ -90,6 +90,7 @@ fn default_response_exclude_selectors() -> Vec<String> {
         "[data-test-id='confirmation-action-card']".to_string(),
         "[data-testid='confirmation-action-card']".to_string(),
         "[data-card-style='permission']".to_string(),
+        "[data-card-style='draftApproval']".to_string(),
         "[data-test-id='confirmation-buttons-row']".to_string(),
         "[data-testid='confirmation-buttons-row']".to_string(),
         "[aria-hidden='true']".to_string(),
@@ -105,6 +106,7 @@ fn default_confirmation_card_containers() -> Vec<String> {
         "[data-test-id='confirmation-action-card']".to_string(),
         "[data-testid='confirmation-action-card']".to_string(),
         "[data-card-style='permission']".to_string(),
+        "[data-card-style='draftApproval']".to_string(),
     ]
 }
 
@@ -119,6 +121,15 @@ fn default_confirmation_confirm_buttons() -> Vec<String> {
     vec![
         "button[data-test-id^='confirmation-primary-button']".to_string(),
         "button[data-testid^='confirmation-primary-button']".to_string(),
+    ]
+}
+
+fn default_confirmation_allow_always_buttons() -> Vec<String> {
+    vec![
+        "button[data-test-id*='always-allow']".to_string(),
+        "button[data-testid*='always-allow']".to_string(),
+        "button[data-test-id*='allow-always']".to_string(),
+        "button[data-testid*='allow-always']".to_string(),
     ]
 }
 
@@ -143,6 +154,8 @@ fn default_confirmation_card_bodies() -> Vec<String> {
     vec![
         "[data-test-id='confirmation-body']".to_string(),
         "[data-testid='confirmation-body']".to_string(),
+        "[data-test-id='confirmation-body-disclosure']".to_string(),
+        "[data-testid='confirmation-body-disclosure']".to_string(),
     ]
 }
 
@@ -159,6 +172,8 @@ fn default_confirmation_exclude_containers() -> Vec<String> {
 
 fn default_confirmation_confirm_labels() -> Vec<String> {
     vec![
+        "Allow once".to_string(),
+        "允许一次".to_string(),
         "Confirm".to_string(),
         "Approve".to_string(),
         "Allow".to_string(),
@@ -169,8 +184,21 @@ fn default_confirmation_confirm_labels() -> Vec<String> {
     ]
 }
 
+fn default_confirmation_allow_always_labels() -> Vec<String> {
+    vec![
+        "Always allow".to_string(),
+        "Allow always".to_string(),
+        "始终允许".to_string(),
+        "总是允许".to_string(),
+    ]
+}
+
 fn default_confirmation_cancel_labels() -> Vec<String> {
     vec![
+        "Don't allow".to_string(),
+        "Do not allow".to_string(),
+        "Deny".to_string(),
+        "不允许".to_string(),
         "Cancel".to_string(),
         "Decline".to_string(),
         "Reject".to_string(),
@@ -431,6 +459,8 @@ pub struct SelectorsConfig {
     pub confirmation_buttons_rows: Vec<String>,
     #[serde(default = "default_confirmation_confirm_buttons")]
     pub confirmation_confirm_buttons: Vec<String>,
+    #[serde(default = "default_confirmation_allow_always_buttons")]
+    pub confirmation_allow_always_buttons: Vec<String>,
     #[serde(default = "default_confirmation_cancel_buttons")]
     pub confirmation_cancel_buttons: Vec<String>,
     #[serde(default = "default_confirmation_card_titles")]
@@ -441,6 +471,8 @@ pub struct SelectorsConfig {
     pub confirmation_exclude_containers: Vec<String>,
     #[serde(default = "default_confirmation_confirm_labels")]
     pub confirmation_confirm_labels: Vec<String>,
+    #[serde(default = "default_confirmation_allow_always_labels")]
+    pub confirmation_allow_always_labels: Vec<String>,
     #[serde(default = "default_confirmation_cancel_labels")]
     pub confirmation_cancel_labels: Vec<String>,
     #[serde(default = "default_sidebar_open_button")]

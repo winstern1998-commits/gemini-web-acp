@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use uuid::Uuid;
 
 pub const PERM_OPTION_CONFIRM: &str = "confirm";
+pub const PERM_OPTION_ALLOW_ALWAYS: &str = "allow_always";
 pub const PERM_OPTION_CANCEL: &str = "cancel";
 pub const PERM_OPTION_SHOW_CHROME: &str = "show_chrome";
 /// Safety timeout (10 minutes) when awaiting a client response to `session/request_permission`.
@@ -262,6 +263,7 @@ pub fn parse_permission_outcome(result: &Value) -> PermissionDecision {
     match outcome_kind {
         "selected" => match outcome_obj.get("optionId").and_then(|v| v.as_str()) {
             Some(PERM_OPTION_CONFIRM) => PermissionDecision::Confirm,
+            Some(PERM_OPTION_ALLOW_ALWAYS) => PermissionDecision::AllowAlways,
             Some(PERM_OPTION_CANCEL) => PermissionDecision::Cancel,
             Some(PERM_OPTION_SHOW_CHROME) => PermissionDecision::ShowChrome,
             _ => PermissionDecision::Cancel,
@@ -329,10 +331,62 @@ pub fn build_request_permission_params(
             }
         ]);
     }
-    json!({
-        "sessionId": session_id,
-        "toolCall": tool_call,
-        "options": [
+    let options = if let Some(always_lbl) = card
+        .allow_always_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let confirm_name = if card.confirm_label == "允许一次"
+            || card.confirm_label.eq_ignore_ascii_case("allow once")
+        {
+            "允许一次 (Allow once)".to_string()
+        } else if card.confirm_label.trim().is_empty() {
+            "允许一次 (Allow once)".to_string()
+        } else {
+            card.confirm_label.clone()
+        };
+        let always_name = if always_lbl == "始终允许"
+            || always_lbl.eq_ignore_ascii_case("always allow")
+            || always_lbl.eq_ignore_ascii_case("allow always")
+        {
+            "始终允许 (Always allow)".to_string()
+        } else {
+            always_lbl.to_string()
+        };
+        let cancel_name = if card.cancel_label == "不允许"
+            || card.cancel_label.eq_ignore_ascii_case("don't allow")
+            || card.cancel_label.eq_ignore_ascii_case("do not allow")
+            || card.cancel_label.eq_ignore_ascii_case("deny")
+        {
+            "不允许 (Don't allow)".to_string()
+        } else {
+            "取消 (Cancel)".to_string()
+        };
+        json!([
+            {
+                "optionId": PERM_OPTION_CONFIRM,
+                "name": confirm_name,
+                "kind": "allow_once"
+            },
+            {
+                "optionId": PERM_OPTION_ALLOW_ALWAYS,
+                "name": always_name,
+                "kind": "allow_always"
+            },
+            {
+                "optionId": PERM_OPTION_CANCEL,
+                "name": cancel_name,
+                "kind": "reject_once"
+            },
+            {
+                "optionId": PERM_OPTION_SHOW_CHROME,
+                "name": "呼出 Chrome 手动处理",
+                "kind": "reject_once"
+            }
+        ])
+    } else {
+        json!([
             {
                 "optionId": PERM_OPTION_CONFIRM,
                 "name": "确认执行 (Confirm)",
@@ -348,7 +402,12 @@ pub fn build_request_permission_params(
                 "name": "呼出 Chrome 手动处理",
                 "kind": "reject_once"
             }
-        ]
+        ])
+    };
+    json!({
+        "sessionId": session_id,
+        "toolCall": tool_call,
+        "options": options
     })
 }
 
@@ -1240,6 +1299,22 @@ impl AcpServer {
                                     let mut calls = active_calls.lock().await;
                                     calls.push((tool_call_id, card.title.clone()));
                                 }
+                                PermissionDecision::AllowAlways => {
+                                    srv.send_tool_call_update(
+                                        &sid,
+                                        &tool_call_id,
+                                        &card.title,
+                                        "in_progress",
+                                        Some("已始终允许，等待 Gemini 网页端执行..."),
+                                    );
+                                    srv.send_session_update(
+                                        &sid,
+                                        "agent_thought_chunk",
+                                        "已始终允许，等待 Gemini 网页端执行...\n",
+                                    );
+                                    let mut calls = active_calls.lock().await;
+                                    calls.push((tool_call_id, card.title.clone()));
+                                }
                                 PermissionDecision::Cancel => {
                                     srv.send_tool_call_update(
                                         &sid,
@@ -1417,14 +1492,22 @@ impl AcpServer {
             ));
         }
 
-        let trigger_mock_confirm = payload.text.contains("[mock-confirm]")
+        let trigger_mock_confirm_3btn = payload.text.contains("[mock-confirm-3btn]");
+        let trigger_mock_confirm = trigger_mock_confirm_3btn
+            || payload.text.contains("[mock-confirm]")
             || std::env::var("GEMINI_WEB_ACP_MOCK_CONFIRM")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
 
         if trigger_mock_confirm {
             return self
-                .run_mock_confirmation_prompt(session_id, model, delay_ms, cancel_rx)
+                .run_mock_confirmation_prompt(
+                    session_id,
+                    model,
+                    delay_ms,
+                    trigger_mock_confirm_3btn,
+                    cancel_rx,
+                )
                 .await;
         }
 
@@ -1507,6 +1590,7 @@ impl AcpServer {
         session_id: &str,
         model: ModelChoice,
         delay_ms: u64,
+        three_button: bool,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<crate::gemini_web::PromptRunResult, GeminiError> {
         let mut thoughts = vec![format!(
@@ -1526,14 +1610,29 @@ impl AcpServer {
         let plan_md = "### Suggested edits to shared document (changes attributed to you)\n\n1. 补充核心架构说明\n2. 新增第六节 Orca 接入指南";
         self.send_session_update(session_id, "agent_message_chunk", plan_md);
 
-        let card = ConfirmationCard::new(
-            "Suggested edits to shared document (changes attributed to you)",
-            "Gemini 桥接自治模式标准化操作流程（SOP）\n1. 补充核心架构说明\n2. 新增第六节 Orca 接入指南",
-            "Confirm",
-            "Cancel",
-            Some("confirmation-primary-button-0".to_string()),
-            Some("confirmation-secondary-button-0".to_string()),
-        );
+        let card = if three_button {
+            ConfirmationCard::new(
+                "Goofish Mcp",
+                "要允许 Gemini 使用“**parse xianyu item**”吗？",
+                "允许一次",
+                "不允许",
+                Some("confirmation-secondary-button-1".to_string()),
+                Some("confirmation-secondary-button-0".to_string()),
+            )
+            .with_allow_always(
+                Some("始终允许".to_string()),
+                Some("confirmation-primary-button-0".to_string()),
+            )
+        } else {
+            ConfirmationCard::new(
+                "Suggested edits to shared document (changes attributed to you)",
+                "Gemini 桥接自治模式标准化操作流程（SOP）\n1. 补充核心架构说明\n2. 新增第六节 Orca 接入指南",
+                "Confirm",
+                "Cancel",
+                Some("confirmation-primary-button-0".to_string()),
+                Some("confirmation-secondary-button-0".to_string()),
+            )
+        };
         let tool_call_id = format!("confirm-{}", Uuid::new_v4().simple());
         self.send_tool_call(session_id, &tool_call_id, &card);
 
@@ -1545,15 +1644,19 @@ impl AcpServer {
         let mock_url = Some(format!("https://gemini.google.com/app/mock-{}", short_id));
 
         match decision {
-            PermissionDecision::Confirm => {
+            PermissionDecision::Confirm | PermissionDecision::AllowAlways => {
+                let confirm_thought = if decision == PermissionDecision::AllowAlways {
+                    "已始终允许，等待 Gemini 网页端执行..."
+                } else {
+                    "已确认，等待 Gemini 网页端执行..."
+                };
                 self.send_tool_call_update(
                     session_id,
                     &tool_call_id,
                     &card.title,
                     "in_progress",
-                    Some("已确认，等待 Gemini 网页端执行..."),
+                    Some(confirm_thought),
                 );
-                let confirm_thought = "已确认，等待 Gemini 网页端执行...";
                 thoughts.push(confirm_thought.to_string());
                 self.send_session_update(
                     session_id,
@@ -2358,8 +2461,11 @@ mod v081_permission_tests {
             summary: "echo hello".to_string(),
             confirm_label: "Confirm".to_string(),
             cancel_label: "Cancel".to_string(),
+            allow_always_label: None,
             confirm_test_id: Some("confirm-btn".to_string()),
             cancel_test_id: Some("cancel-btn".to_string()),
+            allow_always_test_id: None,
+            card_index: None,
         }
     }
 

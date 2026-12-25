@@ -51,6 +51,13 @@ pub struct PromptRunResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmationButtonAction {
+    Confirm,
+    AllowAlways,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteConversationOutcome {
     /// Conversation was deleted via Gemini Web sidebar and confirmed absent.
     Deleted,
@@ -146,6 +153,7 @@ struct SnapshotActivitySignature {
     response_html: String,
     response_blocks_html: Vec<String>,
     confirmation_card_fp: Option<String>,
+    confirmation_card_index: Option<usize>,
 }
 
 impl SnapshotActivitySignature {
@@ -162,6 +170,7 @@ impl SnapshotActivitySignature {
                 .active_confirmation_card
                 .as_ref()
                 .map(|c| c.fingerprint.clone()),
+            confirmation_card_index: s.active_confirmation_card.as_ref().and_then(|c| c.card_index),
         }
     }
 }
@@ -621,28 +630,54 @@ impl GeminiWebManager {
                     timeout_tracker.record_user_wait(wait_started.elapsed(), std::time::Instant::now());
 
                     match decision {
-                        PermissionDecision::Confirm => {
+                        PermissionDecision::Confirm | PermissionDecision::AllowAlways => {
+                            let action = if decision == PermissionDecision::AllowAlways {
+                                ConfirmationButtonAction::AllowAlways
+                            } else {
+                                ConfirmationButtonAction::Confirm
+                            };
+                            let action_name = if action == ConfirmationButtonAction::AllowAlways {
+                                "Always Allow"
+                            } else {
+                                "Confirm"
+                            };
+                            let action_label = if action == ConfirmationButtonAction::AllowAlways {
+                                card.allow_always_label
+                                    .as_deref()
+                                    .unwrap_or(&card.confirm_label)
+                            } else {
+                                card.confirm_label.as_str()
+                            };
                             if *cancel_rx.borrow() {
-                                let _ = self.click_confirmation_button(&mut conn, &card, false).await;
+                                let _ = self
+                                    .click_confirmation_button(
+                                        &mut conn,
+                                        &card,
+                                        ConfirmationButtonAction::Cancel,
+                                    )
+                                    .await;
                                 return Err(GeminiError::Cancelled);
                             }
-                            match self.click_confirmation_button(&mut conn, &card, true).await {
+                            match self
+                                .click_confirmation_button(&mut conn, &card, action)
+                                .await
+                            {
                                 Ok(true) => {
                                     eprintln!(
-                                        "[gemini-web-acp] clicked Confirm ('{}') on hidden Chrome tab for card '{}'",
-                                        card.confirm_label, card.title
+                                        "[gemini-web-acp] clicked {} ('{}') on hidden Chrome tab for card '{}'",
+                                        action_name, action_label, card.title
                                     );
                                 }
                                 Ok(false) => {
                                     eprintln!(
-                                        "[gemini-web-acp] warning: active Confirm button not found when confirming card '{}'",
-                                        card.title
+                                        "[gemini-web-acp] warning: active {} button not found when confirming card '{}'",
+                                        action_name, card.title
                                     );
                                 }
                                 Err(e) => {
                                     eprintln!(
-                                        "[gemini-web-acp] warning: failed clicking Confirm on card '{}': {}",
-                                        card.title, e
+                                        "[gemini-web-acp] warning: failed clicking {} on card '{}': {}",
+                                        action_name, card.title, e
                                     );
                                 }
                             }
@@ -659,7 +694,13 @@ impl GeminiWebManager {
                             continue;
                         }
                         PermissionDecision::Cancel => {
-                            let _ = self.click_confirmation_button(&mut conn, &card, false).await;
+                            let _ = self
+                                .click_confirmation_button(
+                                    &mut conn,
+                                    &card,
+                                    ConfirmationButtonAction::Cancel,
+                                )
+                                .await;
                             tokio::time::sleep(Duration::from_millis(200)).await;
                             return Ok(PromptRunResult {
                                 full_markdown: machine.full_markdown(),
@@ -668,7 +709,13 @@ impl GeminiWebManager {
                             });
                         }
                         PermissionDecision::Cancelled => {
-                            let _ = self.click_confirmation_button(&mut conn, &card, false).await;
+                            let _ = self
+                                .click_confirmation_button(
+                                    &mut conn,
+                                    &card,
+                                    ConfirmationButtonAction::Cancel,
+                                )
+                                .await;
                             return Err(GeminiError::Cancelled);
                         }
                         PermissionDecision::ShowChrome => {
@@ -2146,171 +2193,9 @@ impl GeminiWebManager {
         &self,
         conn: &mut CdpConnection,
         card: &ConfirmationCard,
-        is_confirm: bool,
+        action: ConfirmationButtonAction,
     ) -> Result<bool, String> {
-        let selectors_json = serde_json::to_string(&self.selectors).map_err(|e| e.to_string())?;
-        let target_test_id = if is_confirm {
-            &card.confirm_test_id
-        } else {
-            &card.cancel_test_id
-        };
-        let target_test_id_json =
-            serde_json::to_string(target_test_id).map_err(|e| e.to_string())?;
-        let target_label_json = serde_json::to_string(if is_confirm {
-            &card.confirm_label
-        } else {
-            &card.cancel_label
-        })
-        .map_err(|e| e.to_string())?;
-        let is_confirm_js = if is_confirm { "true" } else { "false" };
-
-        let expr = format!(
-            r#"(() => {{
-                const cfg = {cfg};
-                const targetTestId = {target_test_id};
-                const targetLabel = ({target_label} || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                const wantConfirm = {is_confirm};
-
-                const isVisible = (el) => {{
-                    if (!el) return false;
-                    const style = window.getComputedStyle(el);
-                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-                    const rect = el.getBoundingClientRect();
-                    return rect.width > 0 && rect.height > 0;
-                }};
-                const isEnabledVisible = (btn) => {{
-                    if (!btn || !isVisible(btn)) return false;
-                    if (btn.disabled) return false;
-                    if (btn.getAttribute('disabled') !== null) return false;
-                    if ((btn.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return false;
-                    const dataDis = btn.getAttribute('data-disabled');
-                    if (dataDis !== null && dataDis.toLowerCase() !== 'false') return false;
-                    return true;
-                }};
-                const cleanText = (el) => {{
-                    if (!el) return '';
-                    const clone = el.cloneNode(true);
-                    clone.querySelectorAll("[aria-hidden='true'], mat-icon, svg").forEach(n => n.remove());
-                    return (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
-                }};
-                const isExcluded = (el) => {{
-                    if (!el) return true;
-                    for (const s of cfg.confirmation_exclude_containers || []) {{
-                        try {{ if (el.closest(s)) return true; }} catch (_) {{}}
-                    }}
-                    for (const s of cfg.thinking_container || []) {{
-                        try {{ if (el.closest(s)) return true; }} catch (_) {{}}
-                    }}
-                    return false;
-                }};
-                const matchesLabel = (text, labels) => {{
-                    const cleaned = (text || '').replace(/\s+/g, ' ').trim();
-                    if (!cleaned || cleaned.length > 32) return false;
-                    const lower = cleaned.toLowerCase();
-                    for (const raw of labels || []) {{
-                        const label = (raw || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                        if (!label) continue;
-                        if (lower === label) return true;
-                        if (/^[\x00-\x7f]+$/.test(label)) {{
-                            if (lower.startsWith(label)) {{
-                                const ch = lower.charAt(label.length);
-                                if (ch === ' ' || ch === '(' || ch === '-') return true;
-                            }}
-                        }} else if (lower.startsWith(label) && cleaned.length <= 12) {{
-                            return true;
-                        }}
-                    }}
-                    return false;
-                }};
-
-                let latestTurn = null;
-                for (const s of cfg.turn_containers || []) {{
-                    try {{
-                        const els = document.querySelectorAll(s);
-                        if (els.length > 0) {{
-                            latestTurn = els[els.length - 1];
-                            break;
-                        }}
-                    }} catch (_) {{}}
-                }}
-                if (!latestTurn) return false;
-
-                const clickBtn = (btn) => {{
-                    try {{ btn.scrollIntoView({{ block: 'nearest' }}); }} catch (_) {{}}
-                    btn.click();
-                    return true;
-                }};
-
-                // Pass 1: Explicit confirmation card containers (newest first)
-                for (const s of cfg.confirmation_card_containers || []) {{
-                    try {{
-                        const cards = Array.from(latestTurn.querySelectorAll(s)).reverse();
-                        for (const cardEl of cards) {{
-                            if (isExcluded(cardEl) || !isVisible(cardEl)) continue;
-                            const btns = Array.from(cardEl.querySelectorAll('button')).filter(isEnabledVisible);
-                            let confirmBtn = null;
-                            let cancelBtn = null;
-                            for (const b of btns) {{
-                                const txt = cleanText(b);
-                                const tid = b.getAttribute('data-test-id') || b.getAttribute('data-testid') || '';
-                                const isC = matchesLabel(txt, cfg.confirmation_confirm_labels)
-                                    || ((cfg.confirmation_confirm_buttons || []).some(sel => {{ try {{ return b.matches(sel); }} catch (_) {{ return false; }} }})
-                                        && !matchesLabel(txt, cfg.confirmation_cancel_labels));
-                                const isX = matchesLabel(txt, cfg.confirmation_cancel_labels)
-                                    || ((cfg.confirmation_cancel_buttons || []).some(sel => {{ try {{ return b.matches(sel); }} catch (_) {{ return false; }} }})
-                                        && !matchesLabel(txt, cfg.confirmation_confirm_labels));
-                                if (!confirmBtn && isC) confirmBtn = b;
-                                else if (!cancelBtn && isX) cancelBtn = b;
-                                if (targetTestId && tid === targetTestId) {{
-                                    if (wantConfirm) confirmBtn = b;
-                                    else cancelBtn = b;
-                                }}
-                            }}
-                            if (confirmBtn && cancelBtn && confirmBtn !== cancelBtn) {{
-                                return clickBtn(wantConfirm ? confirmBtn : cancelBtn);
-                            }}
-                        }}
-                    }} catch (_) {{}}
-                }}
-
-                // Pass 2: Generic container fallback requiring BOTH active confirm & cancel buttons
-                const allBtns = Array.from(latestTurn.querySelectorAll('button')).filter(b => !isExcluded(b) && isEnabledVisible(b));
-                const confirms = allBtns.filter(b => matchesLabel(cleanText(b), cfg.confirmation_confirm_labels));
-                const cancels = allBtns.filter(b => matchesLabel(cleanText(b), cfg.confirmation_cancel_labels));
-                let fallbackBtn = null;
-                for (let ci = confirms.length - 1; ci >= 0; ci--) {{
-                    const cb = confirms[ci];
-                    for (let xi = cancels.length - 1; xi >= 0; xi--) {{
-                        const xb = cancels[xi];
-                        if (cb === xb) continue;
-                        let p = cb.parentElement;
-                        let matched = false;
-                        for (let depth = 0; depth < 4 && p && p !== latestTurn; depth++) {{
-                            if (p.contains(xb)) {{ matched = true; break; }}
-                            p = p.parentElement;
-                        }}
-                        if (matched) {{
-                            const chosen = wantConfirm ? cb : xb;
-                            if (!targetLabel || cleanText(chosen).toLowerCase() === targetLabel) {{
-                                return clickBtn(chosen);
-                            }}
-                            if (!fallbackBtn) {{
-                                fallbackBtn = chosen;
-                            }}
-                        }}
-                    }}
-                }}
-                if (fallbackBtn) {{
-                    return clickBtn(fallbackBtn);
-                }}
-                return false;
-            }})()"#,
-            cfg = selectors_json,
-            target_test_id = target_test_id_json,
-            target_label = target_label_json,
-            is_confirm = is_confirm_js,
-        );
-
+        let expr = build_click_confirmation_button_expr(&self.selectors, card, action)?;
         let val = conn.evaluate_json(&expr).await?;
         Ok(val.as_bool().unwrap_or(false))
     }
@@ -2542,6 +2427,7 @@ impl GeminiWebManager {
                     "[data-test-id='confirmation-action-card']",
                     "[data-testid='confirmation-action-card']",
                     "[data-card-style='permission']",
+                    "[data-card-style='draftApproval']",
                     "[data-test-id='confirmation-buttons-row']",
                     "[data-testid='confirmation-buttons-row']"
                 ];
@@ -2696,7 +2582,10 @@ impl GeminiWebManager {
                     }}
                     return false;
                 }};
-                const buildCardPayload = (container, confirmBtn, cancelBtn) => {{
+                const matchesButtonSelectors = (btn, list) => (list || []).some(sel => {{
+                    try {{ return btn.matches(sel); }} catch (_) {{ return false; }}
+                }});
+                const buildCardPayload = (container, confirmBtn, cancelBtn, allowAlwaysBtn, cardIndex) => {{
                     let title = '';
                     for (const s of cfg.confirmation_card_titles || []) {{
                         try {{
@@ -2715,8 +2604,10 @@ impl GeminiWebManager {
                         try {{
                             const b = container.querySelector(s);
                             if (b) {{
-                                summaryHtml = b.innerHTML || '';
-                                summaryText = (b.innerText || b.textContent || '').trim();
+                                const bodyClone = b.cloneNode(true);
+                                bodyClone.querySelectorAll('[aria-hidden="true"], mat-icon, svg').forEach(n => n.remove());
+                                summaryHtml = bodyClone.innerHTML || '';
+                                summaryText = (bodyClone.innerText || bodyClone.textContent || '').trim();
                                 if (summaryText || summaryHtml) break;
                             }}
                         }} catch (_) {{}}
@@ -2736,35 +2627,50 @@ impl GeminiWebManager {
                         summaryText,
                         confirmLabel: cleanText(confirmBtn),
                         cancelLabel: cleanText(cancelBtn),
+                        allowAlwaysLabel: allowAlwaysBtn ? cleanText(allowAlwaysBtn) : null,
                         confirmTestId: confirmBtn.getAttribute('data-test-id') || confirmBtn.getAttribute('data-testid') || null,
-                        cancelTestId: cancelBtn.getAttribute('data-test-id') || cancelBtn.getAttribute('data-testid') || null
+                        cancelTestId: cancelBtn.getAttribute('data-test-id') || cancelBtn.getAttribute('data-testid') || null,
+                        allowAlwaysTestId: allowAlwaysBtn ? (allowAlwaysBtn.getAttribute('data-test-id') || allowAlwaysBtn.getAttribute('data-testid') || null) : null,
+                        cardIndex: typeof cardIndex === 'number' ? cardIndex : null
                     }};
                 }};
 
                 let activeConfirmationCard = null;
                 if (newTurn) {{
-                    // Pass 1: Explicit confirmation action card containers (newest first)
+                    // Pass 1: Explicit confirmation action card containers (newest first, preserving DOM cardIndex)
                     for (const s of cfg.confirmation_card_containers || []) {{
                         try {{
-                            const cards = Array.from(newTurn.querySelectorAll(s)).reverse();
-                            for (const cardEl of cards) {{
+                            const allCards = Array.from(newTurn.querySelectorAll(s));
+                            for (let idx = allCards.length - 1; idx >= 0; idx--) {{
+                                const cardEl = allCards[idx];
                                 if (isConfirmationExcluded(cardEl) || !isVisible(cardEl)) continue;
                                 const btns = Array.from(cardEl.querySelectorAll('button')).filter(isEnabledVisibleButton);
                                 let confirmBtn = null;
+                                let allowAlwaysBtn = null;
                                 let cancelBtn = null;
                                 for (const b of btns) {{
                                     const txt = cleanText(b);
-                                    const isC = matchesConfirmOrCancel(txt, cfg.confirmation_confirm_labels)
-                                        || ((cfg.confirmation_confirm_buttons || []).some(sel => {{ try {{ return b.matches(sel); }} catch (_) {{ return false; }} }})
-                                            && !matchesConfirmOrCancel(txt, cfg.confirmation_cancel_labels));
-                                    const isX = matchesConfirmOrCancel(txt, cfg.confirmation_cancel_labels)
-                                        || ((cfg.confirmation_cancel_buttons || []).some(sel => {{ try {{ return b.matches(sel); }} catch (_) {{ return false; }} }})
-                                            && !matchesConfirmOrCancel(txt, cfg.confirmation_confirm_labels));
-                                    if (!confirmBtn && isC) confirmBtn = b;
-                                    else if (!cancelBtn && isX) cancelBtn = b;
+                                    // Strict priority: 1. Cancel -> 2. Allow Always -> 3. Confirm -> 4. Explicit-card test-id fallback
+                                    const isX = matchesConfirmOrCancel(txt, cfg.confirmation_cancel_labels);
+                                    const isAA = !isX && (
+                                        matchesConfirmOrCancel(txt, cfg.confirmation_allow_always_labels)
+                                        || matchesButtonSelectors(b, cfg.confirmation_allow_always_buttons)
+                                    );
+                                    const isC = !isX && !isAA && matchesConfirmOrCancel(txt, cfg.confirmation_confirm_labels);
+                                    if (isX) {{
+                                        if (!cancelBtn) cancelBtn = b;
+                                    }} else if (isAA) {{
+                                        if (!allowAlwaysBtn) allowAlwaysBtn = b;
+                                    }} else if (isC) {{
+                                        if (!confirmBtn) confirmBtn = b;
+                                    }} else if (matchesButtonSelectors(b, cfg.confirmation_confirm_buttons)) {{
+                                        if (!confirmBtn) confirmBtn = b;
+                                    }} else if (matchesButtonSelectors(b, cfg.confirmation_cancel_buttons)) {{
+                                        if (!cancelBtn) cancelBtn = b;
+                                    }}
                                 }}
                                 if (confirmBtn && cancelBtn && confirmBtn !== cancelBtn) {{
-                                    activeConfirmationCard = buildCardPayload(cardEl, confirmBtn, cancelBtn);
+                                    activeConfirmationCard = buildCardPayload(cardEl, confirmBtn, cancelBtn, allowAlwaysBtn, idx);
                                     break;
                                 }}
                             }}
@@ -2777,8 +2683,11 @@ impl GeminiWebManager {
                         const allBtns = Array.from(newTurn.querySelectorAll('button')).filter(
                             b => !isConfirmationExcluded(b) && isEnabledVisibleButton(b)
                         );
-                        const confirms = allBtns.filter(b => matchesConfirmOrCancel(cleanText(b), cfg.confirmation_confirm_labels));
                         const cancels = allBtns.filter(b => matchesConfirmOrCancel(cleanText(b), cfg.confirmation_cancel_labels));
+                        const cancelSet = new Set(cancels);
+                        const allowAlwaysList = allBtns.filter(b => !cancelSet.has(b) && matchesConfirmOrCancel(cleanText(b), cfg.confirmation_allow_always_labels));
+                        const allowAlwaysSet = new Set(allowAlwaysList);
+                        const confirms = allBtns.filter(b => !cancelSet.has(b) && !allowAlwaysSet.has(b) && matchesConfirmOrCancel(cleanText(b), cfg.confirmation_confirm_labels));
                         for (let ci = confirms.length - 1; ci >= 0 && !activeConfirmationCard; ci--) {{
                             const cb = confirms[ci];
                             for (let xi = cancels.length - 1; xi >= 0; xi--) {{
@@ -2803,7 +2712,8 @@ impl GeminiWebManager {
                                         walk = walk.parentElement;
                                         cardRoot = walk;
                                     }}
-                                    activeConfirmationCard = buildCardPayload(cardRoot, cb, xb);
+                                    const aaBtn = allowAlwaysList.find(b => b !== cb && b !== xb && cardRoot.contains(b)) || null;
+                                    activeConfirmationCard = buildCardPayload(cardRoot, cb, xb, aaBtn, ci);
                                     break;
                                 }}
                             }}
@@ -2931,6 +2841,11 @@ pub fn parse_confirmation_card_value(val: &Value) -> Option<ConfirmationCard> {
     } else {
         summary_text.trim().to_string()
     };
+    let allow_always_label = obj
+        .get("allowAlwaysLabel")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let confirm_test_id = obj
         .get("confirmTestId")
         .and_then(|v| v.as_str())
@@ -2939,17 +2854,240 @@ pub fn parse_confirmation_card_value(val: &Value) -> Option<ConfirmationCard> {
         .get("cancelTestId")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    Some(ConfirmationCard::new(
-        if title.is_empty() {
-            "Gemini Web Confirmation"
-        } else {
-            title
-        },
-        summary,
-        confirm_label,
-        cancel_label,
-        confirm_test_id,
-        cancel_test_id,
+    let allow_always_test_id = obj
+        .get("allowAlwaysTestId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let card_index = obj
+        .get("cardIndex")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+    Some(
+        ConfirmationCard::new(
+            if title.is_empty() {
+                "Gemini Web Confirmation"
+            } else {
+                title
+            },
+            summary,
+            confirm_label,
+            cancel_label,
+            confirm_test_id,
+            cancel_test_id,
+        )
+        .with_allow_always(allow_always_label, allow_always_test_id)
+        .with_card_index(card_index),
+    )
+}
+
+pub fn build_click_confirmation_button_expr(
+    selectors: &SelectorsConfig,
+    card: &ConfirmationCard,
+    action: ConfirmationButtonAction,
+) -> Result<String, String> {
+    let selectors_json = serde_json::to_string(selectors).map_err(|e| e.to_string())?;
+    let (action_str, target_test_id, target_label) = match action {
+        ConfirmationButtonAction::Confirm => (
+            "confirm",
+            card.confirm_test_id.as_deref(),
+            card.confirm_label.as_str(),
+        ),
+        ConfirmationButtonAction::AllowAlways => (
+            "allow_always",
+            card.allow_always_test_id.as_deref(),
+            card.allow_always_label.as_deref().unwrap_or(""),
+        ),
+        ConfirmationButtonAction::Cancel => (
+            "cancel",
+            card.cancel_test_id.as_deref(),
+            card.cancel_label.as_str(),
+        ),
+    };
+    let target_test_id_json =
+        serde_json::to_string(&target_test_id).map_err(|e| e.to_string())?;
+    let target_label_json = serde_json::to_string(target_label).map_err(|e| e.to_string())?;
+    let action_json = serde_json::to_string(action_str).map_err(|e| e.to_string())?;
+
+    Ok(format!(
+        r#"(() => {{
+                const cfg = {cfg};
+                const targetTestId = {target_test_id};
+                const targetLabel = ({target_label} || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                const wantAction = {want_action};
+
+                const isVisible = (el) => {{
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }};
+                const isEnabledVisible = (btn) => {{
+                    if (!btn || !isVisible(btn)) return false;
+                    if (btn.disabled) return false;
+                    if (btn.getAttribute('disabled') !== null) return false;
+                    if ((btn.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return false;
+                    const dataDis = btn.getAttribute('data-disabled');
+                    if (dataDis !== null && dataDis.toLowerCase() !== 'false') return false;
+                    return true;
+                }};
+                const cleanText = (el) => {{
+                    if (!el) return '';
+                    const clone = el.cloneNode(true);
+                    clone.querySelectorAll("[aria-hidden='true'], mat-icon, svg").forEach(n => n.remove());
+                    return (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
+                }};
+                const isExcluded = (el) => {{
+                    if (!el) return true;
+                    for (const s of cfg.confirmation_exclude_containers || []) {{
+                        try {{ if (el.closest(s)) return true; }} catch (_) {{}}
+                    }}
+                    for (const s of cfg.thinking_container || []) {{
+                        try {{ if (el.closest(s)) return true; }} catch (_) {{}}
+                    }}
+                    return false;
+                }};
+                const matchesLabel = (text, labels) => {{
+                    const cleaned = (text || '').replace(/\s+/g, ' ').trim();
+                    if (!cleaned || cleaned.length > 32) return false;
+                    const lower = cleaned.toLowerCase();
+                    for (const raw of labels || []) {{
+                        const label = (raw || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                        if (!label) continue;
+                        if (lower === label) return true;
+                        if (/^[\x00-\x7f]+$/.test(label)) {{
+                            if (lower.startsWith(label)) {{
+                                const ch = lower.charAt(label.length);
+                                if (ch === ' ' || ch === '(' || ch === '-') return true;
+                            }}
+                        }} else if (lower.startsWith(label) && cleaned.length <= 12) {{
+                            return true;
+                        }}
+                    }}
+                    return false;
+                }};
+                const matchesButtonSelectors = (btn, list) => (list || []).some(sel => {{
+                    try {{ return btn.matches(sel); }} catch (_) {{ return false; }}
+                }});
+
+                let latestTurn = null;
+                for (const s of cfg.turn_containers || []) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        if (els.length > 0) {{
+                            latestTurn = els[els.length - 1];
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                if (!latestTurn) return false;
+
+                const clickBtn = (btn) => {{
+                    try {{ btn.scrollIntoView({{ block: 'nearest' }}); }} catch (_) {{}}
+                    btn.click();
+                    return true;
+                }};
+
+                // Pass 1: Explicit confirmation card containers (newest first)
+                for (const s of cfg.confirmation_card_containers || []) {{
+                    try {{
+                        const cards = Array.from(latestTurn.querySelectorAll(s)).reverse();
+                        for (const cardEl of cards) {{
+                            if (isExcluded(cardEl) || !isVisible(cardEl)) continue;
+                            const btns = Array.from(cardEl.querySelectorAll('button')).filter(isEnabledVisible);
+                            let confirmBtn = null;
+                            let allowAlwaysBtn = null;
+                            let cancelBtn = null;
+                            let exactTestIdBtn = null;
+                            for (const b of btns) {{
+                                const txt = cleanText(b);
+                                const tid = b.getAttribute('data-test-id') || b.getAttribute('data-testid') || '';
+                                if (targetTestId && tid === targetTestId) {{
+                                    exactTestIdBtn = b;
+                                }}
+                                const isX = matchesLabel(txt, cfg.confirmation_cancel_labels);
+                                const isAA = !isX && (
+                                    matchesLabel(txt, cfg.confirmation_allow_always_labels)
+                                    || matchesButtonSelectors(b, cfg.confirmation_allow_always_buttons)
+                                );
+                                const isC = !isX && !isAA && matchesLabel(txt, cfg.confirmation_confirm_labels);
+                                if (isX) {{
+                                    if (!cancelBtn) cancelBtn = b;
+                                }} else if (isAA) {{
+                                    if (!allowAlwaysBtn) allowAlwaysBtn = b;
+                                }} else if (isC) {{
+                                    if (!confirmBtn) confirmBtn = b;
+                                }} else if (matchesButtonSelectors(b, cfg.confirmation_confirm_buttons)) {{
+                                    if (!confirmBtn) confirmBtn = b;
+                                }} else if (matchesButtonSelectors(b, cfg.confirmation_cancel_buttons)) {{
+                                    if (!cancelBtn) cancelBtn = b;
+                                }}
+                            }}
+                            if (confirmBtn && cancelBtn && confirmBtn !== cancelBtn) {{
+                                if (exactTestIdBtn) {{
+                                    return clickBtn(exactTestIdBtn);
+                                }}
+                                if (wantAction === 'allow_always') {{
+                                    if (allowAlwaysBtn) return clickBtn(allowAlwaysBtn);
+                                    if (targetLabel) {{
+                                        const byLbl = btns.find(b => b !== cancelBtn && cleanText(b).toLowerCase() === targetLabel);
+                                        if (byLbl) return clickBtn(byLbl);
+                                    }}
+                                    return false;
+                                }}
+                                return clickBtn(wantAction === 'confirm' ? confirmBtn : cancelBtn);
+                            }}
+                        }}
+                    }} catch (_) {{}}
+                }}
+
+                // Pass 2: Generic container fallback requiring BOTH active confirm & cancel buttons
+                const allBtns = Array.from(latestTurn.querySelectorAll('button')).filter(b => !isExcluded(b) && isEnabledVisible(b));
+                const cancels = allBtns.filter(b => matchesLabel(cleanText(b), cfg.confirmation_cancel_labels));
+                const cancelSet = new Set(cancels);
+                const allowAlwaysList = allBtns.filter(b => !cancelSet.has(b) && matchesLabel(cleanText(b), cfg.confirmation_allow_always_labels));
+                const allowAlwaysSet = new Set(allowAlwaysList);
+                const confirms = allBtns.filter(b => !cancelSet.has(b) && !allowAlwaysSet.has(b) && matchesLabel(cleanText(b), cfg.confirmation_confirm_labels));
+                let fallbackBtn = null;
+                for (let ci = confirms.length - 1; ci >= 0; ci--) {{
+                    const cb = confirms[ci];
+                    for (let xi = cancels.length - 1; xi >= 0; xi--) {{
+                        const xb = cancels[xi];
+                        if (cb === xb) continue;
+                        let p = cb.parentElement;
+                        let foundLca = null;
+                        for (let depth = 0; depth < 4 && p && p !== latestTurn; depth++) {{
+                            if (p.contains(xb)) {{ foundLca = p; break; }}
+                            p = p.parentElement;
+                        }}
+                        if (foundLca) {{
+                            let chosen = null;
+                            if (wantAction === 'allow_always') {{
+                                chosen = allowAlwaysList.find(b => b !== cb && b !== xb && foundLca.contains(b)) || null;
+                            }} else if (wantAction === 'confirm') {{
+                                chosen = cb;
+                            }} else {{
+                                chosen = xb;
+                            }}
+                            if (!chosen) continue;
+                            if (!targetLabel || cleanText(chosen).toLowerCase() === targetLabel) {{
+                                return clickBtn(chosen);
+                            }}
+                            if (!fallbackBtn) {{
+                                fallbackBtn = chosen;
+                            }}
+                        }}
+                    }}
+                }}
+                if (fallbackBtn) {{
+                    return clickBtn(fallbackBtn);
+                }}
+                return false;
+            }})()"#,
+        cfg = selectors_json,
+        target_test_id = target_test_id_json,
+        target_label = target_label_json,
+        want_action = action_json,
     ))
 }
 

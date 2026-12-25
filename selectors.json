@@ -156,6 +156,7 @@
     "[data-test-id='confirmation-action-card']",
     "[data-testid='confirmation-action-card']",
     "[data-card-style='permission']",
+    "[data-card-style='draftApproval']",
     "[data-test-id='confirmation-buttons-row']",
     "[data-testid='confirmation-buttons-row']",
     "[aria-hidden='true']",
@@ -225,7 +226,8 @@
     "section[data-testid='confirmation-action-card']",
     "[data-test-id='confirmation-action-card']",
     "[data-testid='confirmation-action-card']",
-    "[data-card-style='permission']"
+    "[data-card-style='permission']",
+    "[data-card-style='draftApproval']"
   ],
   "confirmation_buttons_rows": [
     "[data-test-id='confirmation-buttons-row']",
@@ -234,6 +236,12 @@
   "confirmation_confirm_buttons": [
     "button[data-test-id^='confirmation-primary-button']",
     "button[data-testid^='confirmation-primary-button']"
+  ],
+  "confirmation_allow_always_buttons": [
+    "button[data-test-id*='always-allow']",
+    "button[data-testid*='always-allow']",
+    "button[data-test-id*='allow-always']",
+    "button[data-testid*='allow-always']"
   ],
   "confirmation_cancel_buttons": [
     "button[data-test-id^='confirmation-secondary-button']",
@@ -248,7 +256,9 @@
   ],
   "confirmation_card_bodies": [
     "[data-test-id='confirmation-body']",
-    "[data-testid='confirmation-body']"
+    "[data-testid='confirmation-body']",
+    "[data-test-id='confirmation-body-disclosure']",
+    "[data-testid='confirmation-body-disclosure']"
   ],
   "confirmation_exclude_containers": [
     "[data-testid='elicitation']",
@@ -259,6 +269,8 @@
     "message-actions"
   ],
   "confirmation_confirm_labels": [
+    "Allow once",
+    "允许一次",
     "Confirm",
     "Approve",
     "Allow",
@@ -267,7 +279,17 @@
     "允许",
     "继续"
   ],
+  "confirmation_allow_always_labels": [
+    "Always allow",
+    "Allow always",
+    "始终允许",
+    "总是允许"
+  ],
   "confirmation_cancel_labels": [
+    "Don't allow",
+    "Do not allow",
+    "Deny",
+    "不允许",
     "Cancel",
     "Decline",
     "Reject",

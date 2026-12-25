@@ -808,8 +808,11 @@ fn post_confirm_in_place_card_replacement_with_simultaneous_block_growth() {
         summary: "Write notes.md".to_string(),
         confirm_label: "Confirm".to_string(),
         cancel_label: "Cancel".to_string(),
+        allow_always_label: None,
         confirm_test_id: Some("confirm-btn".to_string()),
         cancel_test_id: Some("cancel-btn".to_string()),
+        allow_always_test_id: None,
+        card_index: None,
     };
 
     // Poll 1: intro + confirmation card placeholder appear and trigger ConfirmationRequired

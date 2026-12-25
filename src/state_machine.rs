@@ -7,12 +7,13 @@ use std::collections::HashSet;
 pub const DEFAULT_STABLE_POLLS: usize = 3;
 pub const DEFAULT_UNCONFIRMED_SETTLE_POLLS: usize = 15;
 pub const DEFAULT_EMPTY_GRACE_POLLS: usize = 25;
-pub const DEFAULT_MAX_CONFIRMATION_PROMPTS: usize = 5;
+pub const DEFAULT_MAX_CONFIRMATION_PROMPTS: usize = 20;
 pub const DEFAULT_POST_CONFIRM_GRACE_POLLS: usize = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionDecision {
     Confirm,
+    AllowAlways,
     Cancel,
     ShowChrome,
     Cancelled,
@@ -24,15 +25,25 @@ pub struct ConfirmationCard {
     pub summary: String,
     pub confirm_label: String,
     pub cancel_label: String,
-    /// Stable fingerprint derived from normalized card title + summary + button labels
-    /// so the exact same confirmation card is never prompted twice in a loop.
+    /// Optional third button label for 3-button MCP permission cards (e.g. "始终允许" / "Always allow").
+    #[serde(default)]
+    pub allow_always_label: Option<String>,
+    /// Stable fingerprint derived from normalized card title + summary + button labels.
+    /// Combined with turn ID and card instance index in `ResponseCaptureMachine` so identical
+    /// cards in consecutive turns or distinct instances within a turn are never swallowed.
     pub fingerprint: String,
-    /// Optional DOM `data-test-id` / `data-testid` locator of the Confirm button.
+    /// Optional DOM `data-test-id` / `data-testid` locator of the Confirm / Allow Once button.
     #[serde(default)]
     pub confirm_test_id: Option<String>,
-    /// Optional DOM `data-test-id` / `data-testid` locator of the Cancel button.
+    /// Optional DOM `data-test-id` / `data-testid` locator of the Cancel / Don't Allow button.
     #[serde(default)]
     pub cancel_test_id: Option<String>,
+    /// Optional DOM `data-test-id` / `data-testid` locator of the Always Allow button.
+    #[serde(default)]
+    pub allow_always_test_id: Option<String>,
+    /// Optional 0-based instance index of this confirmation card within its turn container.
+    #[serde(default)]
+    pub card_index: Option<usize>,
 }
 
 impl ConfirmationCard {
@@ -55,10 +66,30 @@ impl ConfirmationCard {
             summary,
             confirm_label,
             cancel_label,
+            allow_always_label: None,
             fingerprint,
             confirm_test_id,
             cancel_test_id,
+            allow_always_test_id: None,
+            card_index: None,
         }
+    }
+
+    pub fn with_allow_always(
+        mut self,
+        allow_always_label: Option<String>,
+        allow_always_test_id: Option<String>,
+    ) -> Self {
+        self.allow_always_label = allow_always_label
+            .map(|s| normalize_inline_space(&s))
+            .filter(|s| !s.is_empty());
+        self.allow_always_test_id = allow_always_test_id.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    pub fn with_card_index(mut self, index: Option<usize>) -> Self {
+        self.card_index = index;
+        self
     }
 }
 
@@ -140,17 +171,19 @@ pub fn detect_confirmation_card_from_html(
     let cleaned_turn = strip_excluded_html_blocks(turn_html);
 
     // Pass 1: Explicit confirmation card containers (`data-test-id="confirmation-action-card"`,
-    // `data-testid="confirmation-action-card"`, `data-card-style="permission"`).
+    // `data-testid="confirmation-action-card"`, `data-card-style="permission"`, `data-card-style="draftApproval"`).
     let explicit_cards = extract_tagged_blocks_matching(&cleaned_turn, |open_tag| {
         let lower = open_tag.to_ascii_lowercase();
         lower.contains("confirmation-action-card")
             || lower.contains("data-card-style=\"permission\"")
             || lower.contains("data-card-style='permission'")
+            || lower.contains("data-card-style=\"draftapproval\"")
+            || lower.contains("data-card-style='draftapproval'")
     });
 
-    for card_html in explicit_cards.into_iter().rev() {
+    for (idx, card_html) in explicit_cards.into_iter().enumerate().rev() {
         if let Some(card) = extract_card_from_container_html(&card_html, selectors, true) {
-            return Some(card);
+            return Some(card.with_card_index(Some(idx)));
         }
     }
 
@@ -165,9 +198,9 @@ pub fn detect_confirmation_card_from_html(
             || lower.contains("role='region'")
     });
 
-    for container_html in generic_cards.into_iter().rev() {
+    for (idx, container_html) in generic_cards.into_iter().enumerate().rev() {
         if let Some(card) = extract_card_from_container_html(&container_html, selectors, false) {
-            return Some(card);
+            return Some(card.with_card_index(Some(idx)));
         }
     }
 
@@ -176,9 +209,9 @@ pub fn detect_confirmation_card_from_html(
         open_tag.to_ascii_lowercase().contains("confirmation-buttons-row")
     });
 
-    for row_html in button_rows.into_iter().rev() {
+    for (idx, row_html) in button_rows.into_iter().enumerate().rev() {
         if let Some(card) = extract_card_from_container_html(&row_html, selectors, false) {
-            return Some(card);
+            return Some(card.with_card_index(Some(idx)));
         }
     }
 
@@ -204,36 +237,53 @@ fn extract_card_from_container_html(
     }
 
     let mut confirm_btn: Option<&ParsedButton> = None;
+    let mut allow_always_btn: Option<&ParsedButton> = None;
     let mut cancel_btn: Option<&ParsedButton> = None;
 
     for btn in &buttons {
         if !btn.enabled || !btn.visible {
             continue;
         }
-        let is_primary_testid = btn
+        let tid_lower = btn
             .test_id
             .as_deref()
-            .map(|id| id.starts_with("confirmation-primary-button"))
-            .unwrap_or(false);
-        let is_secondary_testid = btn
-            .test_id
-            .as_deref()
-            .map(|id| id.starts_with("confirmation-secondary-button"))
-            .unwrap_or(false);
+            .map(|id| id.to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_primary_testid = tid_lower.starts_with("confirmation-primary-button");
+        let is_secondary_testid = tid_lower.starts_with("confirmation-secondary-button");
+        let is_allow_always_testid =
+            tid_lower.contains("always-allow") || tid_lower.contains("allow-always");
 
-        let is_confirm_label =
-            matches_confirmation_label(&btn.text, &selectors.confirmation_confirm_labels);
+        // Strict priority order:
+        // 1. Cancel labels FIRST (so "不允许" / "Don't allow" never false-match confirm)
+        // 2. Allow-Always labels / test-id SECOND (so "Allow always" / "始终允许" never false-match "Allow" or primary-button confirm)
+        // 3. Confirm / Allow-Once labels THIRD ("允许一次" / "Allow once" / "Confirm")
+        // 4. Explicit-card primary/secondary test-id fallback ONLY when label did not match any known set
         let is_cancel_label =
             matches_confirmation_label(&btn.text, &selectors.confirmation_cancel_labels);
+        let is_allow_always_label =
+            matches_confirmation_label(&btn.text, &selectors.confirmation_allow_always_labels);
+        let is_confirm_label =
+            matches_confirmation_label(&btn.text, &selectors.confirmation_confirm_labels);
 
-        if confirm_btn.is_none()
-            && (is_confirm_label || (is_explicit_card && is_primary_testid && !is_cancel_label))
-        {
-            confirm_btn = Some(btn);
-        } else if cancel_btn.is_none()
-            && (is_cancel_label || (is_explicit_card && is_secondary_testid && !is_confirm_label))
-        {
-            cancel_btn = Some(btn);
+        if is_cancel_label {
+            if cancel_btn.is_none() {
+                cancel_btn = Some(btn);
+            }
+        } else if is_allow_always_label || (is_explicit_card && is_allow_always_testid) {
+            if allow_always_btn.is_none() {
+                allow_always_btn = Some(btn);
+            }
+        } else if is_confirm_label {
+            if confirm_btn.is_none() {
+                confirm_btn = Some(btn);
+            }
+        } else if is_explicit_card {
+            if is_primary_testid && confirm_btn.is_none() {
+                confirm_btn = Some(btn);
+            } else if is_secondary_testid && cancel_btn.is_none() {
+                cancel_btn = Some(btn);
+            }
         }
     }
 
@@ -251,14 +301,20 @@ fn extract_card_from_container_html(
         .trim()
         .to_string();
 
-    Some(ConfirmationCard::new(
-        title,
-        summary,
-        confirm.text.clone(),
-        cancel.text.clone(),
-        confirm.test_id.clone(),
-        cancel.test_id.clone(),
-    ))
+    Some(
+        ConfirmationCard::new(
+            title,
+            summary,
+            confirm.text.clone(),
+            cancel.text.clone(),
+            confirm.test_id.clone(),
+            cancel.test_id.clone(),
+        )
+        .with_allow_always(
+            allow_always_btn.map(|b| b.text.clone()),
+            allow_always_btn.and_then(|b| b.test_id.clone()),
+        ),
+    )
 }
 
 /// Strip Gemini Web confirmation action card subtrees from Phase 2 response HTML
@@ -301,6 +357,8 @@ fn is_confirmation_card_open_tag(open_tag: &str) -> bool {
         || lower_tag.contains("data-testid='confirmation-action-card'")
         || lower_tag.contains("data-card-style=\"permission\"")
         || lower_tag.contains("data-card-style='permission'")
+        || lower_tag.contains("data-card-style=\"draftapproval\"")
+        || lower_tag.contains("data-card-style='draftapproval'")
         || lower_tag.contains("data-test-id=\"confirmation-buttons-row\"")
         || lower_tag.contains("data-test-id='confirmation-buttons-row'")
         || lower_tag.contains("data-testid=\"confirmation-buttons-row\"")
@@ -545,9 +603,8 @@ fn extract_attr(open_tag: &str, attr_name: &str) -> Option<String> {
     None
 }
 
-fn clean_inner_html_text(inner_html: &str) -> String {
-    // Strip aria-hidden="true" spans/icons and svg blocks before converting to text
-    let mut cleaned = inner_html.to_string();
+fn strip_aria_hidden_and_icons(html: &str) -> String {
+    let mut cleaned = html.to_string();
     loop {
         let lower = cleaned.to_ascii_lowercase();
         let mut removed = false;
@@ -566,6 +623,12 @@ fn clean_inner_html_text(inner_html: &str) -> String {
             break;
         }
     }
+    cleaned
+}
+
+fn clean_inner_html_text(inner_html: &str) -> String {
+    // Strip aria-hidden="true" spans/icons and svg blocks before converting to text
+    let cleaned = strip_aria_hidden_and_icons(inner_html);
     normalize_inline_space(&html_to_markdown(&cleaned))
 }
 
@@ -588,13 +651,14 @@ fn extract_first_heading_text(html: &str) -> Option<String> {
 }
 
 fn extract_confirmation_body_text(container_html: &str, title: &str) -> Option<String> {
-    // Prefer explicit `data-test-id="confirmation-body"` / `data-testid="confirmation-body"`
+    // Prefer explicit `data-test-id="confirmation-body"` or `data-test-id="confirmation-body-disclosure"`
     let body_blocks = extract_tagged_blocks_matching(container_html, |open_tag| {
         let lower = open_tag.to_ascii_lowercase();
         lower.contains("confirmation-body")
     });
     if let Some(body_html) = body_blocks.first() {
-        let md = html_to_markdown(body_html).trim().to_string();
+        let sanitized = strip_aria_hidden_and_icons(body_html);
+        let md = html_to_markdown(&sanitized).trim().to_string();
         if !md.is_empty() {
             return Some(md);
         }
@@ -990,7 +1054,9 @@ impl ResponseCaptureMachine {
             }
         }
 
-        // Clear post-confirm change wait as soon as Gemini Web starts generating or emits new content
+        // Clear post-confirm change wait as soon as Gemini Web starts generating, opens a new turn,
+        // emits new content, or presents a new confirmation card instance (including identical text
+        // in a new turn or at a new card index within the same turn).
         if self.post_confirm_waiting_for_change {
             let changed = snapshot.is_generating
                 || self.latest_markdown != self.post_confirm_baseline_markdown
@@ -999,7 +1065,10 @@ impl ResponseCaptureMachine {
                 || snapshot
                     .active_confirmation_card
                     .as_ref()
-                    .map(|c| !self.prompted_card_fingerprints.contains(&c.fingerprint))
+                    .map(|c| {
+                        let key = self.confirmation_dedup_key(snapshot, c);
+                        !self.prompted_card_fingerprints.contains(&key)
+                    })
                     .unwrap_or(false);
             if changed {
                 self.post_confirm_waiting_for_change = false;
@@ -1009,12 +1078,13 @@ impl ResponseCaptureMachine {
 
         // Phase 2.5: Interactive confirmation card interception (before settling!)
         if let Some(card) = &snapshot.active_confirmation_card {
-            let is_new_card = !self.prompted_card_fingerprints.contains(&card.fingerprint)
+            let dedup_key = self.confirmation_dedup_key(snapshot, card);
+            let is_new_card = !self.prompted_card_fingerprints.contains(&dedup_key)
                 && self.prompted_card_count < self.max_confirmation_prompts;
             if is_new_card {
                 self.seen_activity = true;
                 self.stable_poll_count = 0;
-                let card_sig = (card.fingerprint.clone(), self.latest_markdown.clone());
+                let card_sig = (dedup_key.clone(), self.latest_markdown.clone());
                 if self.pending_card_signature.as_ref() == Some(&card_sig) {
                     self.pending_card_stable_polls += 1;
                 } else {
@@ -1032,8 +1102,7 @@ impl ResponseCaptureMachine {
 
                 if self.pending_card_stable_polls >= required_card_polls {
                     self.flush_unemitted_markdown(&mut events);
-                    self.prompted_card_fingerprints
-                        .insert(card.fingerprint.clone());
+                    self.prompted_card_fingerprints.insert(dedup_key);
                     self.prompted_card_count += 1;
                     self.pending_card_signature = None;
                     self.pending_card_stable_polls = 0;
@@ -1105,6 +1174,19 @@ impl ResponseCaptureMachine {
         StepOutcome::Continue(events)
     }
 
+    fn confirmation_dedup_key(&self, snapshot: &DomSnapshot, card: &ConfirmationCard) -> String {
+        let turn_key = snapshot
+            .turn_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(self.active_turn_id.as_deref())
+            .unwrap_or("");
+        match card.card_index {
+            Some(idx) => format!("{}#{}#{}", turn_key, idx, card.fingerprint),
+            None => format!("{}#{}", turn_key, card.fingerprint),
+        }
+    }
+
     fn roll_over_to_new_turn(&mut self, new_tid: &str) {
         if !self.latest_markdown.is_empty() {
             if self.accumulated_prefix_markdown.is_empty() {
@@ -1126,6 +1208,9 @@ impl ResponseCaptureMachine {
         self.emitted_heading = None;
         self.emitted_complete = false;
         self.answer_streaming_started = false;
+        self.prompted_card_fingerprints.clear();
+        self.pending_card_signature = None;
+        self.pending_card_stable_polls = 0;
         self.stable_poll_count = 0;
         self.last_observed_signature = None;
     }
