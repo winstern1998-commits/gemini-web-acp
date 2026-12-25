@@ -6,7 +6,9 @@ use gemini_web_acp::config::{
 };
 use gemini_web_acp::selectors::SelectorsConfig;
 use gemini_web_acp::session::{SessionRecord, SessionStore};
-use gemini_web_acp::state_machine::{CaptureEvent, DomSnapshot, ResponseCaptureMachine, StepOutcome};
+use gemini_web_acp::state_machine::{
+    CaptureEvent, DomSnapshot, ResponseCaptureMachine, StepOutcome, DEFAULT_STABLE_POLLS,
+};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -292,7 +294,7 @@ fn task_mode_selectors_and_dom_completion_state_machine() {
         active_confirmation_card: None,
     };
     let mut final_md = None;
-    for _ in 0..5 {
+    for _ in 0..DEFAULT_STABLE_POLLS {
         if let StepOutcome::Done { full_markdown, .. } = machine.step(&settled_snap) {
             final_md = Some(full_markdown);
             break;

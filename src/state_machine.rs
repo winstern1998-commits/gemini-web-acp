@@ -4,8 +4,9 @@ use crate::selectors::SelectorsConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-pub const DEFAULT_STABLE_POLLS: usize = 3;
-pub const DEFAULT_UNCONFIRMED_SETTLE_POLLS: usize = 15;
+pub const DEFAULT_STABLE_POLLS: usize = 10;
+pub const DEFAULT_UNCONFIRMED_SETTLE_POLLS: usize = 20;
+pub const DEFAULT_TRUNCATED_TAIL_EXTRA_POLLS: usize = 10;
 pub const DEFAULT_EMPTY_GRACE_POLLS: usize = 25;
 pub const DEFAULT_MAX_CONFIRMATION_PROMPTS: usize = 20;
 pub const DEFAULT_POST_CONFIRM_GRACE_POLLS: usize = 25;
@@ -1094,8 +1095,9 @@ impl ResponseCaptureMachine {
 
                 // Wait briefly for the card body & preceding text to settle before interrupting,
                 // while still triggering even if Gemini Web keeps streaming indicators active while awaiting click.
+                // Clamp to a fast small window so higher DEFAULT_STABLE_POLLS never slows down permission cards.
                 let required_card_polls = if snapshot.is_generating {
-                    self.stable_polls_required.max(2)
+                    self.stable_polls_required.min(3).max(2)
                 } else {
                     self.stable_polls_required.min(2).max(1)
                 };
@@ -1145,7 +1147,7 @@ impl ResponseCaptureMachine {
             }
         }
 
-        let required_polls = if self.post_confirm_waiting_for_change {
+        let base_required_polls = if self.post_confirm_waiting_for_change {
             self.post_confirm_grace_polls
         } else if !has_markdown {
             if snapshot.completion_confirmed == Some(false) {
@@ -1159,6 +1161,15 @@ impl ResponseCaptureMachine {
             self.unconfirmed_settle_polls
         } else {
             self.stable_polls_required
+        };
+
+        let required_polls = if !self.post_confirm_waiting_for_change
+            && has_markdown
+            && looks_like_truncated_tail(&self.latest_markdown)
+        {
+            base_required_polls.saturating_add(DEFAULT_TRUNCATED_TAIL_EXTRA_POLLS)
+        } else {
+            base_required_polls
         };
 
         if has_meaningful_output && self.stable_poll_count >= required_polls {
@@ -1366,4 +1377,121 @@ fn is_complete_thought_marker(key: &str) -> bool {
         })
         .trim();
     matches!(stripped, "complete" | "completed" | "完成")
+}
+
+/// Heuristic detector for replies cut off mid-sentence or mid-token while Chromium's
+/// background tab timer throttling delays the final progressive DOM text-reveal tick.
+/// Returns `true` when the tail has an unclosed fenced code block, a trailing mid-phrase
+/// connector/operator, an odd count of `**` or unescaped `` ` `` on the final line, or
+/// an unclosed opening bracket/quote on the final line.
+pub fn looks_like_truncated_tail(markdown: &str) -> bool {
+    let trimmed = markdown.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut last_non_empty_line = "";
+    let mut last_line_closed_fence = false;
+
+    for raw_line in trimmed.lines() {
+        let t = raw_line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        last_non_empty_line = t;
+        last_line_closed_fence = false;
+
+        if let Some((fc, flen)) = in_fence {
+            let count = t.chars().take_while(|&c| c == fc).count();
+            if count >= flen && t[count * fc.len_utf8()..].trim().is_empty() {
+                in_fence = None;
+                last_line_closed_fence = true;
+            }
+        } else if let Some(first) = t.chars().next() {
+            if matches!(first, '`' | '~') {
+                let count = t.chars().take_while(|&c| c == first).count();
+                if count >= 3 {
+                    in_fence = Some((first, count));
+                }
+            }
+        }
+    }
+
+    if in_fence.is_some() {
+        return true;
+    }
+
+    if last_line_closed_fence || last_non_empty_line.is_empty() {
+        return false;
+    }
+
+    if last_non_empty_line.ends_with("->")
+        || matches!(
+            last_non_empty_line.chars().last(),
+            Some('+' | '/' | '、' | '，' | ',' | '：' | ':' | '—')
+        )
+    {
+        return true;
+    }
+
+    let chars: Vec<char> = last_non_empty_line.chars().collect();
+    let mut in_inline_code = false;
+    let mut backtick_count = 0usize;
+    let mut bold_marker_count = 0usize;
+    let mut paren_ascii = 0usize;
+    let mut paren_cjk = 0usize;
+    let mut quote_curly = 0usize;
+    let mut quote_corner = 0usize;
+    let mut quote_book = 0usize;
+    let mut bracket_ascii = 0usize;
+
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && !in_inline_code {
+            i += 2;
+            continue;
+        }
+        if ch == '`' {
+            backtick_count += 1;
+            in_inline_code = !in_inline_code;
+            i += 1;
+            continue;
+        }
+        if !in_inline_code {
+            if ch == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                bold_marker_count += 1;
+                i += 2;
+                continue;
+            }
+            match ch {
+                '(' => paren_ascii += 1,
+                ')' => paren_ascii = paren_ascii.saturating_sub(1),
+                '（' => paren_cjk += 1,
+                '）' => paren_cjk = paren_cjk.saturating_sub(1),
+                '“' => quote_curly += 1,
+                '”' => quote_curly = quote_curly.saturating_sub(1),
+                '「' => quote_corner += 1,
+                '」' => quote_corner = quote_corner.saturating_sub(1),
+                '《' => quote_book += 1,
+                '》' => quote_book = quote_book.saturating_sub(1),
+                '[' => bracket_ascii += 1,
+                ']' => bracket_ascii = bracket_ascii.saturating_sub(1),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+
+    if backtick_count % 2 == 1 || bold_marker_count % 2 == 1 {
+        return true;
+    }
+
+    paren_ascii > 0
+        || paren_cjk > 0
+        || quote_curly > 0
+        || quote_corner > 0
+        || quote_book > 0
+        || bracket_ascii > 0
 }

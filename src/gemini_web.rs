@@ -3830,6 +3830,20 @@ pub fn auth_required_error(url: &str, reason: &str) -> GeminiError {
     }
 }
 
+pub fn build_chrome_launch_args(port: u16, profile_dir: &Path, start_url: &str) -> Vec<String> {
+    vec![
+        format!("--remote-debugging-port={}", port),
+        format!("--user-data-dir={}", profile_dir.display()),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+        "--disable-background-timer-throttling".to_string(),
+        "--disable-backgrounding-occluded-windows".to_string(),
+        "--disable-renderer-backgrounding".to_string(),
+        "--disable-features=CalculateNativeWinOcclusion".to_string(),
+        start_url.to_string(),
+    ]
+}
+
 fn spawn_dedicated_chrome(args: &LaunchChromeArgs) -> Result<(PathBuf, PathBuf, u16), String> {
     let (_, port) = parse_http_host_port(&args.cdp_url)?;
     let profile_dir = args.data_dir.join("chrome-profile");
@@ -3856,16 +3870,9 @@ fn spawn_dedicated_chrome(args: &LaunchChromeArgs) -> Result<(PathBuf, PathBuf, 
         ));
     }
 
+    let launch_args = build_chrome_launch_args(port, &profile_dir, &args.url);
     StdCommand::new(&chrome_exe)
-        .arg(format!("--remote-debugging-port={}", port))
-        .arg(format!("--user-data-dir={}", profile_dir.display()))
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--disable-backgrounding-occluded-windows")
-        .arg("--disable-renderer-backgrounding")
-        .arg("--disable-background-timer-throttling")
-        .arg("--disable-features=CalculateNativeWinOcclusion")
-        .arg(&args.url)
+        .args(&launch_args)
         .spawn()
         .map_err(|e| format!("Failed to spawn Chrome: {}", e))?;
 
