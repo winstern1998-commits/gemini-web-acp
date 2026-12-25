@@ -19,7 +19,8 @@ gemini-web-acp.exe (Rust)
 
 ### 核心特性
 
-- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.9.0)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.9.1)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **MCP 3 按钮确认卡片 `allow_always` 透传与跨轮同卡去重修复（v0.9.1）**：完整支持 Gemini Web 3 按钮 MCP 确认卡片（`Cancel` / `Allow once` / `Always allow`）的 ACP `allow_always` 选项透传与网页端按钮点击，同时修复同一会话跨轮弹出相同确认卡片被误判重复跳过的问题。
 - **Gemini Web 侧边栏同步删除与 Orca 存储对账（v0.9.0）**：支持 ACP `session/delete` 反向同步删除对应 Gemini Web 对话（3 步侧边栏操作：打开菜单 → 点击删除 → 确认对话框），并提供 `gemini-web-acp sync-deletes [--dry-run] [--json] [--grace-secs <SECS>]` 子命令对 Orca 已删除会话进行安全对账清理；默认开启 `auto_sync_deletes`（可通过 `--no-auto-sync-deletes`、`GEMINI_WEB_ACP_AUTO_SYNC_DELETES=0` 或 `config.json` 中 `auto_sync_deletes: false` 关闭）。
 - **多图上传按量就绪等待与提交后防重校验重试（v0.8.6）**：针对多图附件上传，按图片数量动态扩展附件就绪等待窗口；点击发送后执行提交状态验证与防双重提交（double-submit guard）的安全重试机制，防止图片尚未就绪或首次点击丢失导致消息未发出。
 - **Windows ACP 确定性 EOF / 断管退出与防僵尸进程加固（v0.8.5）**：在 Windows 上实现 `stdin` EOF 及 `stdout` 管道断开时的确定性退出（立即取消进行中的 prompt 并进行有界清理），防止父进程关闭后残留僵尸 `gemini-web-acp.exe` 进程；同步加固 `scripts/test-acp-mock.ps1` 的进程清理逻辑。
