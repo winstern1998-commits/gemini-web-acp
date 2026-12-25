@@ -2,6 +2,7 @@ use gemini_web_acp::acp::run_acp_stdio;
 use gemini_web_acp::cli::{help_text, parse_args, Command};
 use gemini_web_acp::config::{persist_current_exe_path, version_string, AppConfig};
 use gemini_web_acp::gemini_web::{run_doctor, run_launch_chrome};
+use gemini_web_acp::sync_deletes::run_sync_deletes_cli;
 use gemini_web_acp::usage::run_usage;
 use gemini_web_acp::window_ctrl::{hide_chrome_windows, show_chrome_windows};
 use std::process::ExitCode;
@@ -81,6 +82,16 @@ async fn main() -> ExitCode {
         Command::Usage(args) => {
             persist_current_exe_path(&args.data_dir);
             match run_usage(&args).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Command::SyncDeletes(args) => {
+            persist_current_exe_path(&args.data_dir);
+            match run_sync_deletes_cli(&args).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("Error: {}", e);

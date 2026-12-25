@@ -1,8 +1,9 @@
 use crate::config::{
-    default_data_dir, resolve_cdp_url, resolve_default_model, resolve_default_session_mode,
-    resolve_max_open_tabs, resolve_turn_idle_timeout_secs, resolve_turn_timeout_secs, AppConfig,
-    DeliveryMode, ModelChoice, SessionMode,
+    default_data_dir, resolve_auto_sync_deletes, resolve_cdp_url, resolve_default_model,
+    resolve_default_session_mode, resolve_max_open_tabs, resolve_turn_idle_timeout_secs,
+    resolve_turn_timeout_secs, AppConfig, DeliveryMode, ModelChoice, SessionMode,
 };
+use crate::sync_deletes::DEFAULT_SYNC_DELETE_GRACE_SECS;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +16,7 @@ pub enum Command {
     ShowChrome(WindowControlArgs),
     Doctor(DoctorArgs),
     Usage(UsageArgs),
+    SyncDeletes(SyncDeletesArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +37,7 @@ pub struct AcpArgs {
     pub turn_timeout_secs: u64,
     pub turn_idle_timeout_secs: u64,
     pub max_open_tabs: usize,
+    pub auto_sync_deletes: bool,
 }
 
 impl From<AcpArgs> for AppConfig {
@@ -55,6 +58,7 @@ impl From<AcpArgs> for AppConfig {
             turn_timeout_secs: a.turn_timeout_secs,
             turn_idle_timeout_secs: a.turn_idle_timeout_secs,
             max_open_tabs: a.max_open_tabs,
+            auto_sync_deletes: a.auto_sync_deletes,
         }
     }
 }
@@ -95,6 +99,17 @@ pub struct UsageArgs {
     pub data_dir: PathBuf,
     pub json: bool,
     pub cached: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncDeletesArgs {
+    pub cdp_url: String,
+    pub selectors_path: Option<PathBuf>,
+    pub data_dir: PathBuf,
+    pub orca_db_path: Option<PathBuf>,
+    pub dry_run: bool,
+    pub json: bool,
+    pub grace_secs: u64,
 }
 
 pub fn parse_args<I, S>(args: I) -> Result<Command, String>
@@ -160,6 +175,16 @@ where
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&v| v > 0);
 
+    let env_auto_sync_deletes = std::env::var("GEMINI_WEB_ACP_AUTO_SYNC_DELETES")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        });
+
     let mut cli_cdp_url: Option<String> = None;
     let mut delivery_mode = env_delivery;
     let mut cli_default_model: Option<ModelChoice> = None;
@@ -180,6 +205,10 @@ where
     let mut background = false;
     let mut json_flag = false;
     let mut cached_flag = false;
+    let mut dry_run_flag = false;
+    let mut orca_db_path: Option<PathBuf> = None;
+    let mut grace_secs = DEFAULT_SYNC_DELETE_GRACE_SECS;
+    let mut cli_auto_sync_deletes: Option<bool> = None;
     let mut subcommand: Option<String> = None;
 
     let mut i = 0;
@@ -271,6 +300,25 @@ where
             "--cached" => {
                 cached_flag = true;
             }
+            "--dry-run" => {
+                dry_run_flag = true;
+            }
+            "--orca-db" => {
+                let val = next_val(tokens, &mut i, "--orca-db")?;
+                orca_db_path = Some(PathBuf::from(val));
+            }
+            "--grace-secs" => {
+                let val = next_val(tokens, &mut i, "--grace-secs")?;
+                grace_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --grace-secs value '{}'", val))?;
+            }
+            "--no-auto-sync-deletes" => {
+                cli_auto_sync_deletes = Some(false);
+            }
+            "--auto-sync-deletes" => {
+                cli_auto_sync_deletes = Some(true);
+            }
             "launch-chrome" if subcommand.is_none() => {
                 subcommand = Some("launch-chrome".to_string());
             }
@@ -285,6 +333,9 @@ where
             }
             "usage" if subcommand.is_none() => {
                 subcommand = Some("usage".to_string());
+            }
+            "sync-deletes" if subcommand.is_none() => {
+                subcommand = Some("sync-deletes".to_string());
             }
             other => {
                 if let Some((flag, val)) = other.split_once('=') {
@@ -301,6 +352,12 @@ where
                         "--data-dir" => data_dir = PathBuf::from(val),
                         "--chrome-path" => chrome_path = Some(PathBuf::from(val)),
                         "--url" => launch_url = val.to_string(),
+                        "--orca-db" => orca_db_path = Some(PathBuf::from(val)),
+                        "--grace-secs" => {
+                            grace_secs = val
+                                .parse::<u64>()
+                                .map_err(|_| format!("Invalid --grace-secs value '{}'", val))?;
+                        }
                         "--turn-timeout-secs" => {
                             cli_turn_timeout_secs = Some(
                                 val.parse::<u64>()
@@ -346,6 +403,7 @@ where
                         && tokens[i + 1] != "show-chrome"
                         && tokens[i + 1] != "doctor"
                         && tokens[i + 1] != "usage"
+                        && tokens[i + 1] != "sync-deletes"
                     {
                         i += 1;
                     }
@@ -369,6 +427,8 @@ where
         resolve_turn_timeout_secs(cli_turn_timeout_secs, env_turn_timeout, &data_dir);
     let turn_idle_timeout_secs =
         resolve_turn_idle_timeout_secs(cli_turn_idle_timeout_secs, env_turn_idle_timeout, &data_dir);
+    let auto_sync_deletes =
+        resolve_auto_sync_deletes(cli_auto_sync_deletes, env_auto_sync_deletes, &data_dir);
 
     match subcommand.as_deref() {
         Some("launch-chrome") => Ok(Command::LaunchChrome(LaunchChromeArgs {
@@ -405,6 +465,15 @@ where
             json: json_flag,
             cached: cached_flag,
         })),
+        Some("sync-deletes") => Ok(Command::SyncDeletes(SyncDeletesArgs {
+            cdp_url,
+            selectors_path,
+            data_dir,
+            orca_db_path,
+            dry_run: dry_run_flag,
+            json: json_flag,
+            grace_secs,
+        })),
         _ => {
             let _ = acp_flag;
             Ok(Command::Acp(AcpArgs {
@@ -424,6 +493,7 @@ where
                 turn_timeout_secs,
                 turn_idle_timeout_secs,
                 max_open_tabs,
+                auto_sync_deletes,
             }))
         }
     }
@@ -447,6 +517,7 @@ USAGE:
   gemini-web-acp show-chrome [OPTIONS]
   gemini-web-acp doctor [OPTIONS]
   gemini-web-acp usage [--json] [--cached] [OPTIONS]
+  gemini-web-acp sync-deletes [--dry-run] [--json] [--grace-secs <SECS>] [OPTIONS]
   gemini-web-acp --version
 
 OPTIONS:
@@ -476,5 +547,6 @@ SUBCOMMANDS:
   show-chrome                       Restore dedicated Chrome window onto the desktop for login/inspection
   doctor                            Check Chrome CDP connectivity, tabs, and login state
   usage                             Fetch (or read --cached) Gemini Web usage limits (--json)
+  sync-deletes                      Reconcile deleted Orca sessions and remove mapped Gemini Web chats (--dry-run, --json)
 "#
 }

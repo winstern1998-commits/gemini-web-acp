@@ -273,5 +273,79 @@
     "Reject",
     "取消",
     "拒绝"
+  ],
+  "sidebar_open_button": [
+    "button[data-test-id='side-nav-sparkle-button']",
+    "button[data-testid='side-nav-sparkle-button']",
+    "button[data-test-id='side-nav-menu-button']",
+    "button[data-testid='side-nav-menu-button']",
+    "button[aria-label*='Open sidebar' i]",
+    "button[aria-label*='Main menu' i]",
+    "button[aria-label*='展开']",
+    "button[aria-label*='菜单']"
+  ],
+  "sidebar_scroll_containers": [
+    "bard-sidenav nav",
+    "side-navigation-v2 nav",
+    "bard-sidenav .overflow-container",
+    ".conversation-items-container",
+    "nav"
+  ],
+  "sidebar_conversation_rows": [
+    "[data-test-id='conversation']",
+    "[data-testid='conversation']",
+    ".conversation-items-container > *",
+    "[role='listitem']"
+  ],
+  "sidebar_actions_menu_button": [
+    "button[data-test-id='actions-menu-button']",
+    "button[data-testid='actions-menu-button']",
+    "button[aria-haspopup='menu']"
+  ],
+  "sidebar_menu_panels": [
+    "[role='menu']",
+    ".mat-mdc-menu-panel",
+    ".cdk-overlay-pane [role='menu']"
+  ],
+  "sidebar_delete_menu_items": [
+    "[data-test-id='delete-button']",
+    "[data-testid='delete-button']",
+    "button[data-test-id*='delete' i]",
+    "button[data-testid*='delete' i]",
+    "[role='menuitem'][data-test-id*='delete' i]",
+    "[role='menuitem'][data-testid*='delete' i]"
+  ],
+  "sidebar_delete_icon_names": [
+    "delete",
+    "delete_outline",
+    "delete_forever"
+  ],
+  "sidebar_delete_labels": [
+    "Delete",
+    "删除",
+    "刪除",
+    "削除",
+    "Supprimer",
+    "Löschen",
+    "Eliminar"
+  ],
+  "sidebar_confirm_dialogs": [
+    "[role='dialog']",
+    "[role='alertdialog']",
+    "mat-dialog-container"
+  ],
+  "sidebar_delete_confirm_buttons": [
+    "button[data-test-id='confirm-button']",
+    "button[data-testid='confirm-button']",
+    "button[data-test-id='delete-confirm-button']",
+    "button[data-testid='delete-confirm-button']"
+  ],
+  "sidebar_delete_cancel_labels": [
+    "Cancel",
+    "取消",
+    "キャンセル",
+    "Annuler",
+    "Abbrechen",
+    "Cancelar"
   ]
 }

@@ -179,6 +179,190 @@ fn default_confirmation_cancel_labels() -> Vec<String> {
     ]
 }
 
+fn default_sidebar_open_button() -> Vec<String> {
+    vec![
+        "button[data-test-id='side-nav-sparkle-button']".to_string(),
+        "button[data-testid='side-nav-sparkle-button']".to_string(),
+        "button[data-test-id='side-nav-menu-button']".to_string(),
+        "button[data-testid='side-nav-menu-button']".to_string(),
+        "button[aria-label*='Open sidebar' i]".to_string(),
+        "button[aria-label*='Main menu' i]".to_string(),
+        "button[aria-label*='展开']".to_string(),
+        "button[aria-label*='菜单']".to_string(),
+    ]
+}
+
+fn default_sidebar_scroll_containers() -> Vec<String> {
+    vec![
+        "bard-sidenav nav".to_string(),
+        "side-navigation-v2 nav".to_string(),
+        "bard-sidenav .overflow-container".to_string(),
+        ".conversation-items-container".to_string(),
+        "nav".to_string(),
+    ]
+}
+
+fn default_sidebar_conversation_rows() -> Vec<String> {
+    vec![
+        "[data-test-id='conversation']".to_string(),
+        "[data-testid='conversation']".to_string(),
+        ".conversation-items-container > *".to_string(),
+        "[role='listitem']".to_string(),
+    ]
+}
+
+fn default_sidebar_actions_menu_button() -> Vec<String> {
+    vec![
+        "button[data-test-id='actions-menu-button']".to_string(),
+        "button[data-testid='actions-menu-button']".to_string(),
+        "button[aria-haspopup='menu']".to_string(),
+    ]
+}
+
+fn default_sidebar_menu_panels() -> Vec<String> {
+    vec![
+        "[role='menu']".to_string(),
+        ".mat-mdc-menu-panel".to_string(),
+        ".cdk-overlay-pane [role='menu']".to_string(),
+    ]
+}
+
+fn default_sidebar_delete_menu_items() -> Vec<String> {
+    vec![
+        "[data-test-id='delete-button']".to_string(),
+        "[data-testid='delete-button']".to_string(),
+        "button[data-test-id*='delete' i]".to_string(),
+        "button[data-testid*='delete' i]".to_string(),
+        "[role='menuitem'][data-test-id*='delete' i]".to_string(),
+        "[role='menuitem'][data-testid*='delete' i]".to_string(),
+    ]
+}
+
+fn default_sidebar_delete_icon_names() -> Vec<String> {
+    vec![
+        "delete".to_string(),
+        "delete_outline".to_string(),
+        "delete_forever".to_string(),
+    ]
+}
+
+fn default_sidebar_delete_labels() -> Vec<String> {
+    vec![
+        "Delete".to_string(),
+        "删除".to_string(),
+        "刪除".to_string(),
+        "削除".to_string(),
+        "Supprimer".to_string(),
+        "Löschen".to_string(),
+        "Eliminar".to_string(),
+    ]
+}
+
+fn default_sidebar_confirm_dialogs() -> Vec<String> {
+    vec![
+        "[role='dialog']".to_string(),
+        "[role='alertdialog']".to_string(),
+        "mat-dialog-container".to_string(),
+    ]
+}
+
+fn default_sidebar_delete_confirm_buttons() -> Vec<String> {
+    vec![
+        "button[data-test-id='confirm-button']".to_string(),
+        "button[data-testid='confirm-button']".to_string(),
+        "button[data-test-id='delete-confirm-button']".to_string(),
+        "button[data-testid='delete-confirm-button']".to_string(),
+    ]
+}
+
+fn default_sidebar_delete_cancel_labels() -> Vec<String> {
+    vec![
+        "Cancel".to_string(),
+        "取消".to_string(),
+        "キャンセル".to_string(),
+        "Annuler".to_string(),
+        "Abbrechen".to_string(),
+        "Cancelar".to_string(),
+    ]
+}
+
+/// Signal category by which a sidebar menu item or confirm dialog button was matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteMatchSignal {
+    TestId,
+    Icon,
+    Label,
+}
+
+/// Pure helper mirroring the in-browser sidebar menu item classifier:
+/// priority 1 = dedicated test ID, 2 = Material trash icon name, 3 = multi-language label.
+pub fn classify_delete_menu_item(
+    test_id: Option<&str>,
+    icon_name: Option<&str>,
+    label_or_aria: &str,
+    cfg: &SelectorsConfig,
+) -> Option<DeleteMatchSignal> {
+    if let Some(tid) = test_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = tid.to_ascii_lowercase();
+        if lower == "delete-button" || lower.contains("delete") {
+            return Some(DeleteMatchSignal::TestId);
+        }
+    }
+    if let Some(icon) = icon_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = icon.to_ascii_lowercase();
+        if cfg
+            .sidebar_delete_icon_names
+            .iter()
+            .any(|cand| cand.trim().eq_ignore_ascii_case(&lower))
+        {
+            return Some(DeleteMatchSignal::Icon);
+        }
+    }
+    let norm = label_or_aria.trim().to_lowercase();
+    if !norm.is_empty()
+        && cfg.sidebar_delete_labels.iter().any(|lbl| {
+            let l = lbl.trim().to_lowercase();
+            !l.is_empty() && (norm == l || norm.starts_with(&format!("{} ", l)))
+        })
+    {
+        return Some(DeleteMatchSignal::Label);
+    }
+    None
+}
+
+/// Pure helper mirroring the in-browser confirmation dialog button classifier:
+/// matches confirm test ID or multi-language Delete label while strictly excluding Cancel labels.
+pub fn classify_delete_confirm_button(
+    test_id: Option<&str>,
+    label_or_aria: &str,
+    cfg: &SelectorsConfig,
+) -> Option<DeleteMatchSignal> {
+    let norm = label_or_aria.trim().to_lowercase();
+    if !norm.is_empty()
+        && cfg.sidebar_delete_cancel_labels.iter().any(|c| {
+            let cl = c.trim().to_lowercase();
+            !cl.is_empty() && (norm == cl || norm.contains(&cl))
+        })
+    {
+        return None;
+    }
+    if let Some(tid) = test_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = tid.to_ascii_lowercase();
+        if lower == "confirm-button" || lower == "delete-confirm-button" {
+            return Some(DeleteMatchSignal::TestId);
+        }
+    }
+    if !norm.is_empty()
+        && cfg.sidebar_delete_labels.iter().any(|lbl| {
+            let l = lbl.trim().to_lowercase();
+            !l.is_empty() && (norm == l || norm.starts_with(&format!("{} ", l)))
+        })
+    {
+        return Some(DeleteMatchSignal::Label);
+    }
+    None
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelectorsConfig {
     #[serde(default)]
@@ -247,6 +431,28 @@ pub struct SelectorsConfig {
     pub confirmation_confirm_labels: Vec<String>,
     #[serde(default = "default_confirmation_cancel_labels")]
     pub confirmation_cancel_labels: Vec<String>,
+    #[serde(default = "default_sidebar_open_button")]
+    pub sidebar_open_button: Vec<String>,
+    #[serde(default = "default_sidebar_scroll_containers")]
+    pub sidebar_scroll_containers: Vec<String>,
+    #[serde(default = "default_sidebar_conversation_rows")]
+    pub sidebar_conversation_rows: Vec<String>,
+    #[serde(default = "default_sidebar_actions_menu_button")]
+    pub sidebar_actions_menu_button: Vec<String>,
+    #[serde(default = "default_sidebar_menu_panels")]
+    pub sidebar_menu_panels: Vec<String>,
+    #[serde(default = "default_sidebar_delete_menu_items")]
+    pub sidebar_delete_menu_items: Vec<String>,
+    #[serde(default = "default_sidebar_delete_icon_names")]
+    pub sidebar_delete_icon_names: Vec<String>,
+    #[serde(default = "default_sidebar_delete_labels")]
+    pub sidebar_delete_labels: Vec<String>,
+    #[serde(default = "default_sidebar_confirm_dialogs")]
+    pub sidebar_confirm_dialogs: Vec<String>,
+    #[serde(default = "default_sidebar_delete_confirm_buttons")]
+    pub sidebar_delete_confirm_buttons: Vec<String>,
+    #[serde(default = "default_sidebar_delete_cancel_labels")]
+    pub sidebar_delete_cancel_labels: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

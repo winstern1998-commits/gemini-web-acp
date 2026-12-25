@@ -23,6 +23,10 @@ pub struct SessionRecord {
     #[serde(default)]
     pub session_mode: SessionMode,
     pub conversation_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orca_session_id: Option<String>,
+    #[serde(default)]
+    pub orca_confirmed_present: bool,
     #[serde(default)]
     pub context_injected: bool,
     #[serde(default)]
@@ -82,13 +86,28 @@ impl SessionStore {
         model: ModelChoice,
         session_mode: SessionMode,
     ) -> Result<SessionRecord, String> {
+        self.create_with_mode_and_orca_id(cwd, model, session_mode, None)
+    }
+
+    pub fn create_with_mode_and_orca_id(
+        &self,
+        cwd: String,
+        model: ModelChoice,
+        session_mode: SessionMode,
+        orca_session_id: Option<String>,
+    ) -> Result<SessionRecord, String> {
         let now = now_secs();
+        let clean_orca_id = orca_session_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let record = SessionRecord {
             session_id: Uuid::new_v4().to_string(),
             cwd,
             model,
             session_mode,
             conversation_url: None,
+            orca_session_id: clean_orca_id,
+            orca_confirmed_present: false,
             context_injected: false,
             context_deferred: false,
             history: Vec::new(),
@@ -176,6 +195,22 @@ impl SessionStore {
         Ok(Some(updated))
     }
 
+    /// Atomically remove a session from `<data_dir>/sessions.json` (and any legacy per-session file).
+    pub fn delete(&self, session_id: &str) -> Result<Option<SessionRecord>, String> {
+        validate_session_id(session_id)?;
+        let _lock = FileLock::acquire(self.lock_path(), Duration::from_secs(5))?;
+        let mut index = self.read_index_unlocked()?;
+        let removed = index.sessions.remove(session_id);
+        if removed.is_some() {
+            self.write_index_unlocked(&index)?;
+        }
+        let legacy_path = self.sessions_dir.join(format!("{}.json", session_id));
+        if legacy_path.exists() {
+            let _ = std::fs::remove_file(&legacy_path);
+        }
+        Ok(removed)
+    }
+
     fn read_index_unlocked(&self) -> Result<SessionsIndex, String> {
         let path = self.index_path();
         if !path.exists() {
@@ -216,6 +251,11 @@ fn merge_session_record(existing: &SessionRecord, incoming: &SessionRecord) -> S
     if out.conversation_url.is_none() && existing.conversation_url.is_some() {
         out.conversation_url = existing.conversation_url.clone();
     }
+    // Preserve orca_session_id if incoming hasn't set it
+    if out.orca_session_id.is_none() && existing.orca_session_id.is_some() {
+        out.orca_session_id = existing.orca_session_id.clone();
+    }
+    out.orca_confirmed_present = existing.orca_confirmed_present || incoming.orca_confirmed_present;
     // Preserve longer history if a stale writer saved an older snapshot
     if out.history.len() < existing.history.len() {
         out.history = existing.history.clone();

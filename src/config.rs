@@ -15,7 +15,11 @@ pub const DEFAULT_TURN_IDLE_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_MAX_OPEN_TABS: usize = 6;
 pub const GEMINI_APP_URL: &str = "https://gemini.google.com/app";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PersistedConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cdp_url: Option<String>,
@@ -31,6 +35,23 @@ pub struct PersistedConfig {
     pub turn_idle_timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_path: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_sync_deletes: bool,
+}
+
+impl Default for PersistedConfig {
+    fn default() -> Self {
+        Self {
+            cdp_url: None,
+            max_open_tabs: None,
+            default_model: None,
+            default_session_mode: None,
+            turn_timeout_secs: None,
+            turn_idle_timeout_secs: None,
+            binary_path: None,
+            auto_sync_deletes: true,
+        }
+    }
 }
 
 pub fn load_persisted_config(data_dir: &Path) -> Option<PersistedConfig> {
@@ -251,6 +272,28 @@ pub fn resolve_turn_idle_timeout_secs(
         }
     }
     DEFAULT_TURN_IDLE_TIMEOUT_SECS
+}
+
+/// Resolve `auto_sync_deletes` with priority:
+/// 1. explicit `--auto-sync-deletes` / `--no-auto-sync-deletes` CLI flag
+/// 2. `GEMINI_WEB_ACP_AUTO_SYNC_DELETES` environment variable
+/// 3. `<data_dir>/config.json` (`auto_sync_deletes`)
+/// 4. default `true`
+pub fn resolve_auto_sync_deletes(
+    cli_val: Option<bool>,
+    env_val: Option<bool>,
+    data_dir: &Path,
+) -> bool {
+    if let Some(v) = cli_val {
+        return v;
+    }
+    if let Some(v) = env_val {
+        return v;
+    }
+    if let Some(cfg) = load_persisted_config(data_dir) {
+        return cfg.auto_sync_deletes;
+    }
+    true
 }
 
 /// Pick an available local TCP port for Chrome CDP.
@@ -579,6 +622,7 @@ pub struct AppConfig {
     pub turn_timeout_secs: u64,
     pub turn_idle_timeout_secs: u64,
     pub max_open_tabs: usize,
+    pub auto_sync_deletes: bool,
 }
 
 pub fn default_data_dir() -> PathBuf {

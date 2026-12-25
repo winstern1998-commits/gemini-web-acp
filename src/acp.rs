@@ -1,5 +1,8 @@
 use crate::config::{build_config_options, AppConfig, DeliveryMode, ModelChoice, SessionMode};
-use crate::gemini_web::{GeminiError, GeminiWebManager};
+use crate::gemini_web::{extract_gemini_chat_id, GeminiError, GeminiWebManager};
+use crate::sync_deletes::{
+    maybe_run_background_sync_deletes, DEFAULT_BACKGROUND_SYNC_INTERVAL_SECS,
+};
 use crate::selectors::SelectorsConfig;
 use crate::session::{now_secs, SessionStore, TurnRecord};
 use crate::skills_index::{discover_skills_with_bot, DEFAULT_MAX_SKILLS};
@@ -185,6 +188,10 @@ impl ActiveCancelRegistry {
 
     pub fn is_active(&self, session_id: &str) -> bool {
         self.entries.contains_key(session_id)
+    }
+
+    pub fn active_session_ids(&self) -> std::collections::HashSet<String> {
+        self.entries.keys().cloned().collect()
     }
 }
 
@@ -567,6 +574,34 @@ impl AcpServer {
         tasks.push(handle);
     }
 
+    async fn trigger_background_sync_deletes(&self) {
+        if self.config.mock || !self.config.auto_sync_deletes {
+            return;
+        }
+        let active_sids = {
+            let cancels = self.active_cancels.lock().await;
+            cancels.active_session_ids()
+        };
+        let cdp_url = if let Some(web) = &self.web {
+            web.current_cdp_url().await
+        } else {
+            self.config.cdp_url.clone()
+        };
+        let selectors_path = self.config.selectors_path.clone();
+        let data_dir = self.config.data_dir.clone();
+        let handle = tokio::spawn(async move {
+            maybe_run_background_sync_deletes(
+                cdp_url,
+                selectors_path,
+                data_dir,
+                DEFAULT_BACKGROUND_SYNC_INTERVAL_SECS,
+                active_sids,
+            )
+            .await;
+        });
+        self.track_background_task(handle.abort_handle()).await;
+    }
+
     async fn handle_message(self: &Arc<Self>, msg: Value) {
         let id = msg.get("id").cloned();
         let method = match msg.get("method").and_then(|m| m.as_str()) {
@@ -658,10 +693,11 @@ impl AcpServer {
 
                 let created = {
                     let store = self.store.lock().await;
-                    store.create_with_mode(
+                    store.create_with_mode_and_orca_id(
                         cwd,
                         self.config.default_model,
                         self.config.default_session_mode,
+                        self.orca_host_env.agent_session_id.clone(),
                     )
                 };
 
@@ -674,6 +710,7 @@ impl AcpServer {
                         if let Some(req_id) = id {
                             self.send_result(req_id, res);
                         }
+                        self.trigger_background_sync_deletes().await;
                     }
                     Err(e) => {
                         if let Some(req_id) = id {
@@ -791,7 +828,19 @@ impl AcpServer {
 
                 let loaded = {
                     let store = self.store.lock().await;
-                    store.load(&session_id)
+                    let loaded = store.load(&session_id);
+                    if let Ok(Some(ref r)) = loaded {
+                        if r.orca_session_id.is_none() {
+                            if let Some(ref orca_id) = self.orca_host_env.agent_session_id {
+                                let _ = store.update(&session_id, |rec| {
+                                    if rec.orca_session_id.is_none() {
+                                        rec.orca_session_id = Some(orca_id.clone());
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    loaded
                 };
 
                 match loaded {
@@ -860,6 +909,23 @@ impl AcpServer {
                     self.send_result(req_id, json!({}));
                 }
             }
+            "session/delete" => {
+                let session_id = match params.get("sessionId").and_then(|v| v.as_str()) {
+                    Some(s) => s.to_string(),
+                    None => {
+                        if let Some(req_id) = id {
+                            self.send_error(
+                                req_id,
+                                -32602,
+                                "Missing required parameter: sessionId".to_string(),
+                                None,
+                            );
+                        }
+                        return;
+                    }
+                };
+                self.handle_session_delete(id, session_id).await;
+            }
             "session/prompt" => {
                 let req_id = match id {
                     Some(i) => i,
@@ -900,6 +966,70 @@ impl AcpServer {
                     );
                 }
             }
+        }
+    }
+
+    async fn handle_session_delete(
+        self: &Arc<Self>,
+        req_id: Option<Value>,
+        session_id: String,
+    ) {
+        // Cancel any in-flight turn for this session first
+        {
+            let cancels = self.active_cancels.lock().await;
+            cancels.cancel(&session_id);
+        }
+
+        let loaded = {
+            let store = self.store.lock().await;
+            store.load(&session_id)
+        };
+
+        if let Ok(Some(rec)) = loaded {
+            if !self.config.mock {
+                if let Some(web) = &self.web {
+                    if let Some(url) = rec.conversation_url.as_deref() {
+                        if extract_gemini_chat_id(url).is_some() {
+                            match web.delete_conversation(&session_id, url).await {
+                                Ok(outcome) => {
+                                    eprintln!(
+                                        "[gemini-web-acp] session/delete '{}': Gemini Web chat {:?} ({})",
+                                        session_id, outcome, url
+                                    );
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "[gemini-web-acp] warning: session/delete '{}' failed deleting Gemini Web chat ({}): {}",
+                                        session_id, url, e
+                                    );
+                                    let cid = extract_gemini_chat_id(url);
+                                    let _ = web
+                                        .close_managed_tabs_for_session(&session_id, cid.as_deref())
+                                        .await;
+                                }
+                            }
+                        } else {
+                            let _ = web.close_managed_tabs_for_session(&session_id, None).await;
+                        }
+                    } else {
+                        let _ = web.close_managed_tabs_for_session(&session_id, None).await;
+                    }
+                }
+            }
+        }
+
+        {
+            let store = self.store.lock().await;
+            if let Err(e) = store.delete(&session_id) {
+                eprintln!(
+                    "[gemini-web-acp] warning: session/delete '{}' failed removing from sessions.json: {}",
+                    session_id, e
+                );
+            }
+        }
+
+        if let Some(id) = req_id {
+            self.send_result(id, json!({}));
         }
     }
 
@@ -1196,6 +1326,7 @@ impl AcpServer {
                 }
 
                 self.send_result(req_id, json!({ "stopReason": "end_turn" }));
+                self.trigger_background_sync_deletes().await;
             }
             Err(GeminiError::Cancelled) => {
                 self.send_result(req_id, json!({ "stopReason": "cancelled" }));
@@ -2188,6 +2319,7 @@ mod v081_permission_tests {
             turn_timeout_secs: 60,
             turn_idle_timeout_secs: 60,
             max_open_tabs: 6,
+            auto_sync_deletes: false,
         };
         let store = SessionStore::new(&config.data_dir).expect("temp session store");
         let (out_tx, out_rx) = mpsc::unbounded_channel();
