@@ -180,7 +180,8 @@ pub async fn run_idle_tab_sweep_at(
     // FIRST open 1 bare https://gemini.google.com/app tab and verify it exists in /json/list!
     if plan.need_keepalive_bare_tab {
         let closing_set: HashSet<&str> = plan.tabs_to_close.iter().map(String::as_str).collect();
-        if let Ok(new_tid) = cdp.create_tab_with_fallback(GEMINI_APP_URL).await {
+        if let Ok(new_target) = cdp.create_background_tab(GEMINI_APP_URL).await {
+            let new_tid = new_target.id;
             if let Ok(refreshed) = cdp.list_targets().await {
                 let keepalive_verified = refreshed.iter().any(|t| {
                     t.target_type == "page"
