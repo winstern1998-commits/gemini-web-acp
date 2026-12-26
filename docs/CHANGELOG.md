@@ -2,6 +2,14 @@
 
 本文件记录 `gemini-web-acp` 各版本的主要功能与修复历史。自 `v26.1226.1` 起采用 **CalVer (`YY.(M)DD.R`)** 版本号规范（如 `26.1226.1` 表示 2026 年 12 月 26 日第 1 个发布版本）。
 
+## v26.1227.1
+
+- **权威 Orca 活跃标签页解析（`profile-state.db` + `agent-session-domain.db`，完整覆盖场景 A–H）**：
+  - `show-chrome` 新增 `--worktree <ID>`（支持具体 worktree ID 或 `"active"`）以及 `--orca-db` / `--orca-profile-db` 只读数据库覆盖选项，直接依据 Orca `profile-state.db` 与 `agent-session-domain.db` 权威解析当前选中的标签页与活跃会话，准确区分 Gemini 已启动对话、首轮进行中（`activated_live_turn`）、未启动会话（`not_started`）、非 Agent 标签页（`not_agent_tab`）与非 Gemini 会话（`non_gemini_session`），彻底消除工作区多聊与跨类型标签页误判；
+  - 精简 `orca-plugin`（`v26.1227.1`）侧的本地猜测逻辑，改为直接委托 `show-chrome --worktree <id> --require-target --json` 解析并返回结构化状态（`tabAction`、`resolvedFrom`、`activeProvider`、`foregroundVerified`）。
+- **Win32 前台锁可靠突破与 `foreground_verified` 状态回报**：
+  - 重构 `src/window_ctrl.rs` 的 Win32 前置激活链路并增加真实前台窗口校验，绕过 `SPI_GETFOREGROUNDLOCKTIMEOUT` 前台锁并将实际校验结果作为 `foreground_verified` 输出至 JSON，防止唤出 Chrome 后再次被最大化 Orca 压回后台。
+
 ## v26.1226.5
 
 - **`/usage` 刷新与后台维护临时标签页无感后台打开（CDP `Target.createTarget { background: true }`）**：
