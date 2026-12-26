@@ -109,7 +109,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\test-acp-mock.ps1
 
 验证 `--version` 输出，并通过 stdio JSON-RPC 依次演练 `initialize`、`session/new`、`session/set_config_option`、`session/prompt`、`session/load` 及 stdin EOF 干净退出（零僵尸进程）。
 
-### 6.2 用量查询与 Orca 插件
+### 6.2 用量查询、一键打开当前会话与 Orca 插件
 
 ```powershell
 # 实时抓取 / 机器可读 JSON / 仅读本地缓存
@@ -117,13 +117,21 @@ powershell -ExecutionPolicy Bypass -File .\scripts\test-acp-mock.ps1
 .\target\release\gemini-web-acp.exe usage --json
 .\target\release\gemini-web-acp.exe usage --cached --json
 
+# 唤出隐藏 Chrome 并直接激活（或新开）指定会话对应的 Gemini Web 标签页（严格只读 sessions.json / config.json）
+.\target\release\gemini-web-acp.exe show-chrome --session <orca_session_id_or_internal_id> --json
+.\target\release\gemini-web-acp.exe show-chrome --url https://gemini.google.com/app/<chat_id> --json
+.\target\release\gemini-web-acp.exe show-chrome --cwd <workspace_path> --json
+
 # 校验与测试 Orca 状态栏插件
 orca plugin validate .\orca-plugin
 orca plugin test .\orca-plugin
 orca plugin check .\orca-plugin
 ```
 
-> `usage` 使用独立 `usage.lock` 锁与原子写入 `usage.json`，抓取后无条件关闭临时标签页，绝不自动拉起 Chrome。
+- **`show-chrome` 解析优先级**：`--url`（完整 URL 或裸 chat ID，兼容 `/app/<id>` 与 `/gem/<gem_id>/<id>`）> `--session <id>`（优先匹配 `orca_session_id`，其次内部 `session_id`；传入多个 `--session` 候选时会结合 Orca 只读 `agent-session-domain.db` 活跃时间择优）> `--cwd <path>`（按规范化路径匹配最近更新且含 `conversation_url` 的会话）。未找到映射或尚未生成链接时仍会优雅唤出 Chrome，并在 `--json` 中返回 `tab_action: "not_found"` / `"no_conversation_url"`。
+- **Orca 插件一键「打开当前会话」**：在 `Gemini Web Usage` 右侧栏点击 **「打开当前会话」** 按钮（或在命令面板执行 `Show Chrome & Open Current Gemini Session`），插件会通过 `workspace.readContext`、`agents.list`、`workspace.list` 及只读 `sessions.json` 自动识别当前聚焦工作区的 Gemini 会话并调用 `show-chrome --json` 跳转对应标签页；若当前为非 Gemini 会话仍会显示 Chrome 并给出明确提示。
+
+> `usage` 使用独立 `usage.lock` 锁与原子写入 `usage.json`，抓取后无条件关闭临时标签页，绝不自动拉起 Chrome。`doctor`、`sync-deletes --dry-run`、`sync-deletes --history`、`autostart status` 与 `show-chrome` 均严格只读，不会创建或修改 `config.json`。
 
 ### 6.3 ACP 错误码说明
 

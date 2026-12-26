@@ -69,6 +69,33 @@ fn vbs_quote_escape(s: &str) -> String {
     s.replace('"', "\"\"")
 }
 
+/// Encode text as UTF-16 LE with BOM (`0xFF, 0xFE`) so Windows `wscript.exe`
+/// parses `.vbs` files reliably even when paths contain non-ASCII characters.
+pub fn encode_utf16_le_with_bom(s: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + s.len() * 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for u in s.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    bytes
+}
+
+/// Decode a UTF-16 LE byte slice starting with BOM (`0xFF, 0xFE`) into a Rust `String`.
+pub fn decode_utf16_le_with_bom(bytes: &[u8]) -> Result<String, String> {
+    if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xFE {
+        return Err("Missing UTF-16 LE BOM (0xFF 0xFE)".to_string());
+    }
+    let payload = &bytes[2..];
+    if payload.len() % 2 != 0 {
+        return Err("Odd byte length in UTF-16 LE payload".to_string());
+    }
+    let units: Vec<u16> = payload
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16(&units).map_err(|e| format!("Invalid UTF-16 LE sequence: {}", e))
+}
+
 /// Render the silent VBScript wrapper (`autostart-launcher.vbs`) invoked via `wscript.exe`.
 /// Launches PowerShell completely hidden (`windowStyle = 0`) without waiting (`bWaitOnReturn = False`)
 /// so there is zero black console flash and no lingering `wscript.exe` process.
@@ -166,8 +193,12 @@ function Test-CdpOnline {{
 function Format-ProcessArgs {{
     param([string[]]$ArgList)
     $escaped = foreach ($a in $ArgList) {{
-        if ($a -match '[\s"]') {{
-            '"' + ($a -replace '"', '\"') + '"'
+        if ($a -eq '') {{
+            '""'
+        }} elseif ($a -match '[\s"]') {{
+            $q = $a -replace '(\\*)"', '$1$1\"'
+            $q = $q -replace '(\\+)$', '$1$1'
+            '"' + $q + '"'
         }} else {{
             $a
         }}
@@ -278,7 +309,9 @@ pub fn write_launcher_scripts(opts: &AutostartScriptOptions) -> Result<(PathBuf,
     })?;
 
     let vbs_content = render_launcher_vbs(&ps1_path);
-    std::fs::write(&vbs_path, vbs_content).map_err(|e| {
+    // Write UTF-16 LE with BOM so wscript.exe handles non-ASCII paths (e.g. CJK usernames) reliably.
+    let vbs_bytes = encode_utf16_le_with_bom(&vbs_content);
+    std::fs::write(&vbs_path, vbs_bytes).map_err(|e| {
         format!(
             "Failed to write launcher wrapper '{}': {}",
             vbs_path.display(),
@@ -527,11 +560,14 @@ pub async fn run_autostart_cli(args: &AutostartArgs) -> Result<(), String> {
 async fn run_autostart_install(args: &AutostartInstallArgs) -> Result<(), String> {
     #[cfg(not(windows))]
     {
-        let _ = args;
-        return Err(format!(
-            "autostart install is only supported on Windows (current OS: {})",
-            std::env::consts::OS
-        ));
+        let vbs_path = launcher_vbs_path(&args.data_dir);
+        return platform_task::register_task(
+            &args.task_name,
+            &vbs_path,
+            args.delay_secs,
+            args.port,
+            !args.no_watch_deletes,
+        );
     }
 
     #[cfg(windows)]
@@ -579,11 +615,7 @@ async fn run_autostart_install(args: &AutostartInstallArgs) -> Result<(), String
 async fn run_autostart_uninstall(args: &AutostartUninstallArgs) -> Result<(), String> {
     #[cfg(not(windows))]
     {
-        let _ = args;
-        return Err(format!(
-            "autostart uninstall is only supported on Windows (current OS: {})",
-            std::env::consts::OS
-        ));
+        return platform_task::unregister_task(&args.task_name).map(|_| ());
     }
 
     #[cfg(windows)]

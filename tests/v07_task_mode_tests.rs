@@ -37,12 +37,11 @@ fn read_until_id(reader: &mut BufReader<std::process::ChildStdout>, target_id: i
 }
 
 #[test]
-fn version_string_reports_v070_and_orca_compat() {
-    assert_eq!(
-        version_string(),
-        format!("0.68.0 (gemini-web-acp {})", env!("CARGO_PKG_VERSION"))
-    );
-    assert_eq!(version_string(), "0.68.0 (gemini-web-acp 0.9.5)");
+fn version_string_reports_crate_version_and_orca_compat() {
+    let expected = format!("0.68.0 (gemini-web-acp {})", env!("CARGO_PKG_VERSION"));
+    assert_eq!(version_string(), expected);
+    assert!(version_string().starts_with("0.68.0 (gemini-web-acp "));
+    assert!(version_string().ends_with(')'));
 }
 
 #[test]

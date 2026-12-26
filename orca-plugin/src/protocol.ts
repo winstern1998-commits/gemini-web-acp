@@ -29,11 +29,29 @@ export type ChromeControlResult = {
   message: string
 }
 
+export type ShowChromeTabAction =
+  | 'activated'
+  | 'opened'
+  | 'none'
+  | 'not_found'
+  | 'no_conversation_url'
+
+export type OpenCurrentSessionResult = {
+  ok: boolean
+  windowShown: boolean
+  tabAction: ShowChromeTabAction
+  matchedSessionId?: string | null
+  orcaSessionId?: string | null
+  conversationUrl?: string | null
+  message: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'usage.get': { output: UsageState }
     'usage.refresh': { output: UsageState }
     'chrome.control': { input: { action: ChromeControlAction }; output: ChromeControlResult }
+    'chrome.openCurrentSession': { output: OpenCurrentSessionResult }
   }
   interface PluginPanelEvents {
     'usage.updated': UsageState

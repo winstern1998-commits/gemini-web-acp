@@ -1,5 +1,10 @@
-use crate::cdp::parse_http_host_port;
+use crate::cdp::{parse_http_host_port, CdpClient, CdpTarget};
+use crate::cli::ShowChromeArgs;
+use crate::gemini_web::{extract_gemini_chat_id, is_valid_gemini_chat_id};
+use crate::session::{load_sessions_readonly, SessionRecord};
+use crate::sync_deletes::{query_orca_session_activity_ms, resolve_orca_db_path};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_WIN_X: i32 = 120;
@@ -207,6 +212,13 @@ mod win32 {
     const SW_HIDE: i32 = 0;
     const SW_SHOWNORMAL: i32 = 1;
     const SW_SHOWNOACTIVATE: i32 = 4;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    const HWND_TOP: isize = 0;
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
@@ -252,6 +264,9 @@ mod win32 {
             u_flags: u32,
         ) -> i32;
         fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn GetForegroundWindow() -> isize;
+        fn BringWindowToTop(hwnd: isize) -> i32;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn SystemParametersInfoW(
             ui_action: u32,
@@ -259,6 +274,51 @@ mod win32 {
             pv_param: *mut WinRect,
             f_win_ini: u32,
         ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    unsafe fn force_foreground_window(hwnd: isize) {
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            return;
+        }
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if fg != 0 {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+
+        let mut attached_fg = false;
+        let mut attached_target = false;
+        if fg_tid != 0 && fg_tid != cur_tid {
+            attached_fg = AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        }
+        if target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid {
+            attached_target = AttachThreadInput(cur_tid, target_tid, 1) != 0;
+        }
+
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+
+        if GetForegroundWindow() != hwnd {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
+
+        if attached_target {
+            AttachThreadInput(cur_tid, target_tid, 0);
+        }
+        if attached_fg {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
     }
 
     fn get_virtual_screen() -> WorkArea {
@@ -516,43 +576,68 @@ mod win32 {
         }
 
         let work_area = get_primary_work_area();
-        let saved_rect = load_window_state(data_dir)
+        let virtual_screen = get_virtual_screen();
+        let existing_state = load_window_state(data_dir);
+        let saved_rect = existing_state
+            .as_ref()
             .map(|s| s.rect)
             .unwrap_or_default();
         let restored = clamp_rect_to_work_area(saved_rect, work_area);
+        let mut final_rect = restored;
+        let mut any_was_hidden = false;
 
-        for &hwnd in &hwnds {
+        for (idx, &hwnd) in hwnds.iter().enumerate() {
             unsafe {
-                ShowWindow(hwnd, SW_HIDE);
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let new_ex = (ex & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
-                SetWindowPos(
-                    hwnd,
-                    0,
-                    restored.x,
-                    restored.y,
-                    restored.width,
-                    restored.height,
-                    SWP_NOZORDER | SWP_FRAMECHANGED,
-                );
-                ShowWindow(hwnd, SW_SHOWNORMAL);
-                SetForegroundWindow(hwnd);
+                let is_hidden_style = (ex & WS_EX_TOOLWINDOW) != 0;
+                let iconic = IsIconic(hwnd) != 0;
+                let cur_rect = read_window_rect(hwnd);
+                let on_screen = is_rect_on_screen(cur_rect, virtual_screen);
+
+                if is_hidden_style || !on_screen {
+                    any_was_hidden = true;
+                    ShowWindow(hwnd, SW_HIDE);
+                    let new_ex = (ex & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOP,
+                        restored.x,
+                        restored.y,
+                        restored.width,
+                        restored.height,
+                        SWP_FRAMECHANGED,
+                    );
+                    ShowWindow(hwnd, if iconic { SW_RESTORE } else { SW_SHOWNORMAL });
+                } else if iconic {
+                    ShowWindow(hwnd, SW_RESTORE);
+                    if idx == 0 {
+                        final_rect = read_window_rect(hwnd);
+                    }
+                } else {
+                    ShowWindow(hwnd, SW_SHOW);
+                    if idx == 0 {
+                        final_rect = cur_rect;
+                    }
+                }
+                force_foreground_window(hwnd);
             }
         }
 
-        let _ = save_window_state(
-            data_dir,
-            &WindowState {
-                rect: restored,
-                hidden: false,
-            },
-        );
+        if any_was_hidden || existing_state.as_ref().map(|s| s.hidden).unwrap_or(false) {
+            let _ = save_window_state(
+                data_dir,
+                &WindowState {
+                    rect: final_rect,
+                    hidden: false,
+                },
+            );
+        }
 
         Ok(WindowActionSummary {
             matched_pids: pids,
             affected_windows: hwnds.len(),
-            target_rect: restored,
+            target_rect: final_rect,
         })
     }
 }
@@ -575,4 +660,518 @@ pub fn hide_chrome_windows(_cdp_url: &str, _data_dir: &Path) -> Result<WindowAct
 #[cfg(not(windows))]
 pub fn show_chrome_windows(_cdp_url: &str, _data_dir: &Path) -> Result<WindowActionSummary, String> {
     Err("show-chrome is only supported on Windows".to_string())
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ShowChromeTabAction {
+    Activated,
+    Opened,
+    None,
+    NotFound,
+    NoConversationUrl,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShowChromeResult {
+    pub ok: bool,
+    pub window_shown: bool,
+    pub matched_session_id: Option<String>,
+    pub orca_session_id: Option<String>,
+    pub conversation_url: Option<String>,
+    pub tab_action: ShowChromeTabAction,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedShowTarget {
+    Url {
+        matched_session_id: Option<String>,
+        orca_session_id: Option<String>,
+        conversation_url: String,
+        chat_id: Option<String>,
+    },
+    NoConversationUrl {
+        matched_session_id: Option<String>,
+        orca_session_id: Option<String>,
+    },
+    NotFound {
+        query: String,
+    },
+    NoTarget,
+}
+
+/// Normalize a workspace `cwd` path for reliable cross-separator matching
+/// (case-insensitive on Windows).
+pub fn normalize_cwd_for_match(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        // Keep Windows drive root like `C:/`
+        if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    #[cfg(windows)]
+    {
+        s = s.to_lowercase();
+    }
+    s
+}
+
+/// Normalize an explicit `--url` argument, accepting either a full URL or a bare Gemini chat ID.
+pub fn normalize_explicit_show_url(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        (trimmed.to_string(), extract_gemini_chat_id(trimmed))
+    } else if is_valid_gemini_chat_id(trimmed) {
+        (
+            format!("https://gemini.google.com/app/{}", trimmed),
+            Some(trimmed.to_string()),
+        )
+    } else {
+        (trimmed.to_string(), extract_gemini_chat_id(trimmed))
+    }
+}
+
+fn has_non_empty_url(rec: &SessionRecord) -> bool {
+    rec.conversation_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+}
+
+/// Resolve the target Gemini Web conversation URL from CLI inputs and read-only `sessions.json`.
+/// Priority:
+/// 1. Explicit `--url` (full URL or bare chat ID)
+/// 2. `--session <id>` (`orca_session_id` exact match first, then internal `session_id`)
+/// 3. `--cwd <path>` fallback (most recently updated session with non-empty `conversation_url`)
+pub fn resolve_show_target(
+    sessions: &[SessionRecord],
+    explicit_url: Option<&str>,
+    session_id: Option<&str>,
+    cwd: Option<&str>,
+) -> ResolvedShowTarget {
+    if let Some(raw_url) = explicit_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let (conversation_url, chat_id) = normalize_explicit_show_url(raw_url);
+        return ResolvedShowTarget::Url {
+            matched_session_id: None,
+            orca_session_id: None,
+            conversation_url,
+            chat_id,
+        };
+    }
+
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        // 2a. Prefer orca_session_id match (highest updated_at, preferring records with URL)
+        let by_orca = sessions
+            .iter()
+            .filter(|r| r.orca_session_id.as_deref().map(str::trim) == Some(sid))
+            .max_by(|a, b| {
+                (has_non_empty_url(a), a.updated_at_secs, a.created_at_secs, &a.session_id).cmp(&(
+                    has_non_empty_url(b),
+                    b.updated_at_secs,
+                    b.created_at_secs,
+                    &b.session_id,
+                ))
+            });
+
+        // 2b. Fallback to internal session_id match
+        let matched = by_orca.or_else(|| sessions.iter().find(|r| r.session_id == sid));
+
+        if let Some(rec) = matched {
+            if let Some(url) = rec
+                .conversation_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return ResolvedShowTarget::Url {
+                    matched_session_id: Some(rec.session_id.clone()),
+                    orca_session_id: rec.orca_session_id.clone(),
+                    conversation_url: url.to_string(),
+                    chat_id: extract_gemini_chat_id(url),
+                };
+            }
+            return ResolvedShowTarget::NoConversationUrl {
+                matched_session_id: Some(rec.session_id.clone()),
+                orca_session_id: rec.orca_session_id.clone(),
+            };
+        }
+
+        // If --session was not found and no --cwd fallback was provided, report NotFound
+        if cwd.map(str::trim).filter(|s| !s.is_empty()).is_none() {
+            return ResolvedShowTarget::NotFound {
+                query: format!("session '{}'", sid),
+            };
+        }
+    }
+
+    if let Some(raw_cwd) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_target = normalize_cwd_for_match(raw_cwd);
+        let matching: Vec<&SessionRecord> = sessions
+            .iter()
+            .filter(|r| normalize_cwd_for_match(&r.cwd) == norm_target)
+            .collect();
+
+        if let Some(best_with_url) = matching
+            .iter()
+            .copied()
+            .filter(|r| has_non_empty_url(r))
+            .max_by(|a, b| {
+                (a.updated_at_secs, a.created_at_secs, &a.session_id).cmp(&(
+                    b.updated_at_secs,
+                    b.created_at_secs,
+                    &b.session_id,
+                ))
+            })
+        {
+            let url = best_with_url
+                .conversation_url
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            return ResolvedShowTarget::Url {
+                matched_session_id: Some(best_with_url.session_id.clone()),
+                orca_session_id: best_with_url.orca_session_id.clone(),
+                chat_id: extract_gemini_chat_id(&url),
+                conversation_url: url,
+            };
+        }
+
+        if let Some(best_no_url) = matching.iter().copied().max_by(|a, b| {
+            (a.updated_at_secs, a.created_at_secs, &a.session_id).cmp(&(
+                b.updated_at_secs,
+                b.created_at_secs,
+                &b.session_id,
+            ))
+        }) {
+            return ResolvedShowTarget::NoConversationUrl {
+                matched_session_id: Some(best_no_url.session_id.clone()),
+                orca_session_id: best_no_url.orca_session_id.clone(),
+            };
+        }
+
+        return ResolvedShowTarget::NotFound {
+            query: format!("cwd '{}'", raw_cwd),
+        };
+    }
+
+    ResolvedShowTarget::NoTarget
+}
+
+fn canonicalize_url_for_exact_match(url: &str) -> &str {
+    url.trim()
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/')
+}
+
+/// Find an open `type == "page"` CDP target matching `chat_id` or `conversation_url`.
+pub fn find_matching_cdp_target<'a>(
+    targets: &'a [CdpTarget],
+    conversation_url: &str,
+    chat_id: Option<&str>,
+) -> Option<&'a CdpTarget> {
+    let page_targets: Vec<&CdpTarget> = targets
+        .iter()
+        .filter(|t| t.target_type == "page")
+        .collect();
+
+    if let Some(cid) = chat_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = page_targets
+            .iter()
+            .copied()
+            .find(|t| extract_gemini_chat_id(&t.url).as_deref() == Some(cid))
+        {
+            return Some(found);
+        }
+        if let Some(found) = page_targets
+            .iter()
+            .copied()
+            .find(|t| t.url.contains("gemini.google.com") && t.url.contains(cid))
+        {
+            return Some(found);
+        }
+    }
+
+    let wanted = canonicalize_url_for_exact_match(conversation_url);
+    if !wanted.is_empty() {
+        if let Some(found) = page_targets
+            .iter()
+            .copied()
+            .find(|t| canonicalize_url_for_exact_match(&t.url) == wanted)
+        {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
+/// Activate an existing matching Gemini Web tab via CDP (proxy-bypass), or open a new tab if absent.
+pub async fn activate_or_open_cdp_tab(
+    cdp: &CdpClient,
+    conversation_url: &str,
+    chat_id: Option<&str>,
+) -> Result<(ShowChromeTabAction, String), String> {
+    let targets = cdp.list_targets().await?;
+    if let Some(target) = find_matching_cdp_target(&targets, conversation_url, chat_id) {
+        cdp.focus_tab(&target.id, target.web_socket_debugger_url.as_deref())
+            .await?;
+        return Ok((ShowChromeTabAction::Activated, target.id.clone()));
+    }
+
+    let new_target_id = cdp.open_and_activate_tab(conversation_url).await?;
+    Ok((ShowChromeTabAction::Opened, new_target_id))
+}
+
+/// Pick the best session among multiple candidate IDs (e.g. multiple `done` Gemini chats in a
+/// multi-chat workspace/Bot folder) by cross-checking `sessions.json` (`conversation_url` +
+/// `updated_at_secs`) against Orca's read-only `agent-session-domain.db` activity timestamps (ms).
+pub fn resolve_show_target_from_candidates(
+    sessions: &[SessionRecord],
+    explicit_url: Option<&str>,
+    candidate_sessions: &[String],
+    cwd: Option<&str>,
+    orca_activity_ms: &HashMap<String, u64>,
+) -> ResolvedShowTarget {
+    if explicit_url.map(str::trim).filter(|s| !s.is_empty()).is_some()
+        || candidate_sessions.len() <= 1
+    {
+        return resolve_show_target(
+            sessions,
+            explicit_url,
+            candidate_sessions.first().map(String::as_str),
+            cwd,
+        );
+    }
+
+    // Score each candidate session that exists in sessions.json
+    let mut best_rec: Option<(&SessionRecord, (u8, u64, usize))> = None;
+    for (idx, raw_sid) in candidate_sessions.iter().enumerate() {
+        let sid = raw_sid.trim();
+        if sid.is_empty() {
+            continue;
+        }
+        let matched = sessions
+            .iter()
+            .filter(|r| r.orca_session_id.as_deref().map(str::trim) == Some(sid))
+            .max_by(|a, b| {
+                (has_non_empty_url(a), a.updated_at_secs, a.created_at_secs, &a.session_id).cmp(&(
+                    has_non_empty_url(b),
+                    b.updated_at_secs,
+                    b.created_at_secs,
+                    &b.session_id,
+                ))
+            })
+            .or_else(|| sessions.iter().find(|r| r.session_id == sid));
+
+        if let Some(rec) = matched {
+            let has_url_tier = if has_non_empty_url(rec) { 1u8 } else { 0u8 };
+            let orca_ts = rec
+                .orca_session_id
+                .as_deref()
+                .and_then(|oid| orca_activity_ms.get(oid).copied())
+                .or_else(|| orca_activity_ms.get(sid).copied())
+                .unwrap_or(0);
+            let local_ts = rec.updated_at_secs.saturating_mul(1000);
+            let activity = orca_ts.max(local_ts);
+            // Reverse idx so earlier candidate wins exact tie
+            let key = (has_url_tier, activity, usize::MAX - idx);
+            if best_rec.as_ref().map(|(_, k)| key > *k).unwrap_or(true) {
+                best_rec = Some((rec, key));
+            }
+        }
+    }
+
+    if let Some((rec, _)) = best_rec {
+        if let Some(url) = rec
+            .conversation_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ResolvedShowTarget::Url {
+                matched_session_id: Some(rec.session_id.clone()),
+                orca_session_id: rec.orca_session_id.clone(),
+                conversation_url: url.to_string(),
+                chat_id: extract_gemini_chat_id(url),
+            };
+        }
+        return ResolvedShowTarget::NoConversationUrl {
+            matched_session_id: Some(rec.session_id.clone()),
+            orca_session_id: rec.orca_session_id.clone(),
+        };
+    }
+
+    if cwd.map(str::trim).filter(|s| !s.is_empty()).is_some() {
+        return resolve_show_target(sessions, None, None, cwd);
+    }
+
+    ResolvedShowTarget::NotFound {
+        query: format!("{} candidate session(s)", candidate_sessions.len()),
+    }
+}
+
+/// Execute `gemini-web-acp show-chrome`:
+/// 1. Read-only lookup of target URL (from `--url` / `--session` / `--cwd`) without mutating
+///    `config.json` or `sessions.json`.
+/// 2. If a target URL was resolved, activate its existing CDP tab or open it in a new tab.
+/// 3. Restore and foreground the dedicated Chrome window.
+pub async fn run_show_chrome(args: &ShowChromeArgs) -> ShowChromeResult {
+    let sessions = match load_sessions_readonly(&args.data_dir) {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln!(
+                "[gemini-web-acp] warning: failed reading sessions.json during show-chrome: {}",
+                e
+            );
+            Vec::new()
+        }
+    };
+
+    let candidate_list: Vec<String> = if !args.candidate_sessions.is_empty() {
+        args.candidate_sessions.clone()
+    } else if let Some(ref s) = args.session {
+        vec![s.clone()]
+    } else {
+        Vec::new()
+    };
+
+    let orca_activity_ms = if args.url.is_none() && candidate_list.len() > 1 {
+        if let Some(db_path) = resolve_orca_db_path(None) {
+            let ids_clone = candidate_list.clone();
+            tokio::task::spawn_blocking(move || query_orca_session_activity_ms(&db_path, &ids_clone))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        }
+    } else {
+        HashMap::new()
+    };
+
+    let resolved = resolve_show_target_from_candidates(
+        &sessions,
+        args.url.as_deref(),
+        &candidate_list,
+        args.cwd.as_deref(),
+        &orca_activity_ms,
+    );
+
+    let (matched_session_id, orca_session_id, conversation_url, tab_action, mut tab_note) =
+        match resolved {
+            ResolvedShowTarget::Url {
+                matched_session_id,
+                orca_session_id,
+                conversation_url,
+                chat_id,
+            } => {
+                let cdp = CdpClient::new(args.cdp_url.clone());
+                match activate_or_open_cdp_tab(&cdp, &conversation_url, chat_id.as_deref()).await {
+                    Ok((action, _target_id)) => {
+                        let note = match action {
+                            ShowChromeTabAction::Activated => {
+                                format!("Activated existing tab for {}", conversation_url)
+                            }
+                            ShowChromeTabAction::Opened => {
+                                format!("Opened new tab for {}", conversation_url)
+                            }
+                            _ => String::new(),
+                        };
+                        (
+                            matched_session_id,
+                            orca_session_id,
+                            Some(conversation_url),
+                            action,
+                            note,
+                        )
+                    }
+                    Err(e) => (
+                        matched_session_id,
+                        orca_session_id,
+                        Some(conversation_url),
+                        ShowChromeTabAction::None,
+                        format!("Tab switch skipped (CDP error: {})", e),
+                    ),
+                }
+            }
+            ResolvedShowTarget::NoConversationUrl {
+                matched_session_id,
+                orca_session_id,
+            } => (
+                matched_session_id,
+                orca_session_id,
+                None,
+                ShowChromeTabAction::NoConversationUrl,
+                "Matched session has no Gemini conversation URL yet".to_string(),
+            ),
+            ResolvedShowTarget::NotFound { query } => (
+                None,
+                None,
+                None,
+                ShowChromeTabAction::NotFound,
+                format!("No matching Gemini session found for {}", query),
+            ),
+            ResolvedShowTarget::NoTarget => (
+                None,
+                None,
+                None,
+                ShowChromeTabAction::None,
+                String::new(),
+            ),
+        };
+
+    match show_chrome_windows(&args.cdp_url, &args.data_dir) {
+        Ok(summary) => {
+            let win_msg = format!(
+                "Restored {} dedicated Chrome window(s) (PID {:?}) on-screen at ({}, {}, {}x{}).",
+                summary.affected_windows,
+                summary.matched_pids,
+                summary.target_rect.x,
+                summary.target_rect.y,
+                summary.target_rect.width,
+                summary.target_rect.height
+            );
+            let message = if tab_note.is_empty() {
+                win_msg
+            } else {
+                format!("{} {}", win_msg, tab_note)
+            };
+            ShowChromeResult {
+                ok: true,
+                window_shown: true,
+                matched_session_id,
+                orca_session_id,
+                conversation_url,
+                tab_action,
+                message,
+            }
+        }
+        Err(err) => {
+            if tab_note.is_empty() {
+                tab_note = err;
+            } else {
+                tab_note = format!("{} ({})", err, tab_note);
+            }
+            ShowChromeResult {
+                ok: false,
+                window_shown: false,
+                matched_session_id,
+                orca_session_id,
+                conversation_url,
+                tab_action,
+                message: tab_note,
+            }
+        }
+    }
 }

@@ -3797,21 +3797,34 @@ pub fn build_verify_gone_expr(
     ))
 }
 
+pub fn is_valid_gemini_chat_id(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 pub fn extract_gemini_chat_id(url: &str) -> Option<String> {
     if !url.contains("gemini.google.com") {
         return None;
     }
-    let idx = url.find("/app/")?;
-    let rest = &url[idx + 5..];
-    let seg = rest.split(['?', '#', '/']).next().unwrap_or("").trim();
-    if seg.is_empty()
-        || !seg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return None;
+    if let Some(idx) = url.find("/app/") {
+        let rest = &url[idx + 5..];
+        let seg = rest.split(['?', '#', '/']).next().unwrap_or("").trim();
+        if is_valid_gemini_chat_id(seg) {
+            return Some(seg.to_string());
+        }
     }
-    Some(seg.to_string())
+    if let Some(idx) = url.find("/gem/") {
+        let rest = &url[idx + 5..];
+        let mut parts = rest.split(['?', '#']).next().unwrap_or("").split('/');
+        let gem_id = parts.next().unwrap_or("").trim();
+        let chat_id = parts.next().unwrap_or("").trim();
+        if !gem_id.is_empty() && is_valid_gemini_chat_id(chat_id) {
+            return Some(chat_id.to_string());
+        }
+    }
+    None
 }
 
 pub fn is_conversation_url(url: &str) -> bool {

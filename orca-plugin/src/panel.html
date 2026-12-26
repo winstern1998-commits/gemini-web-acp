@@ -409,6 +409,27 @@
         cursor: default;
       }
 
+      .btn-primary {
+        width: 100%;
+        justify-content: center;
+        height: 30px;
+        border-color: rgba(99, 102, 241, 0.42);
+        background: rgba(99, 102, 241, 0.16);
+        color: var(--fg);
+        font-weight: 600;
+      }
+
+      .btn-primary:hover:not(:disabled) {
+        background: rgba(99, 102, 241, 0.25);
+        border-color: rgba(99, 102, 241, 0.62);
+      }
+
+      .quick-action-bar {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
       .btn-ghost {
         background: transparent;
         border-color: transparent;
@@ -544,6 +565,23 @@
         <!-- Inline Stale / Error / 401 Banner -->
         <div id="banner" class="banner" hidden></div>
 
+        <!-- One-click jump to current Gemini session -->
+        <div class="quick-action-bar">
+          <button
+            id="btn-open-current"
+            class="btn btn-primary"
+            type="button"
+            title="显示专属 Chrome 并直接定位到当前 Orca 会话对应的 Gemini Web 标签页"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10" />
+              <polyline points="12 16 16 12 12 8" />
+              <line x1="8" y1="12" x2="16" y2="12" />
+            </svg>
+            <span>打开当前会话</span>
+          </button>
+        </div>
+
         <!-- Footer Controls -->
         <footer class="footer">
           <span class="extra-pill">
@@ -599,6 +637,7 @@
           emptyMetrics: document.getElementById('empty-metrics'),
           banner: document.getElementById('banner'),
           extraValue: document.getElementById('extra-value'),
+          btnOpenCurrent: document.getElementById('btn-open-current'),
           btnShow: document.getElementById('btn-show'),
           btnHide: document.getElementById('btn-hide'),
           feedback: document.getElementById('feedback')
@@ -744,11 +783,38 @@
           )
         }
 
+        function setChromeButtonsDisabled(disabled) {
+          els.btnOpenCurrent.disabled = disabled
+          els.btnShow.disabled = disabled
+          els.btnHide.disabled = disabled
+        }
+
+        function triggerOpenCurrentSession() {
+          if (chromeBusy || !window.orca || !window.orca.plugin) return
+          chromeBusy = true
+          setChromeButtonsDisabled(true)
+          setFeedback('正在定位并打开当前会话…', true)
+          window.orca.plugin.request('chrome.openCurrentSession').then(
+              function (res) {
+                setFeedback(
+                  res && res.message ? res.message : '已显示 Chrome',
+                  Boolean(res && res.ok)
+                )
+              },
+              function (err) {
+                setFeedback(err && err.message ? err.message : String(err), false)
+              }
+            )
+            .finally(function () {
+              chromeBusy = false
+              setChromeButtonsDisabled(false)
+            })
+        }
+
         function triggerChrome(action) {
           if (chromeBusy || !window.orca || !window.orca.plugin) return
           chromeBusy = true
-          els.btnShow.disabled = true
-          els.btnHide.disabled = true
+          setChromeButtonsDisabled(true)
           setFeedback(action === 'show' ? '正在唤出专属 Chrome…' : '正在隐藏专属 Chrome…', true)
           window.orca.plugin.request('chrome.control', { action: action }).then(
             function (res) {
@@ -762,12 +828,12 @@
             }
           ).finally(function () {
             chromeBusy = false
-            els.btnShow.disabled = false
-            els.btnHide.disabled = false
+            setChromeButtonsDisabled(false)
           })
         }
 
         els.btnRefresh.addEventListener('click', triggerRefresh)
+        els.btnOpenCurrent.addEventListener('click', triggerOpenCurrentSession)
         els.btnShow.addEventListener('click', function () {
           triggerChrome('show')
         })

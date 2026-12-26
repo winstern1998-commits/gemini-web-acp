@@ -5,7 +5,14 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { formatStatusBarDisplay } from './format'
-import type { ChromeControlAction, ChromeControlResult, UsageSnapshot, UsageState } from './protocol'
+import type {
+  ChromeControlAction,
+  ChromeControlResult,
+  OpenCurrentSessionResult,
+  ShowChromeTabAction,
+  UsageSnapshot,
+  UsageState
+} from './protocol'
 
 const STORAGE_KEY = 'usageState'
 const PLUGIN_ID = 'gemini-web-usage'
@@ -202,6 +209,233 @@ export function readCachedUsageFile(dataDir: string = defaultDataDir()): UsageSn
   return null
 }
 
+export type LocalSessionEntry = {
+  session_id: string
+  orca_session_id?: string | null
+  cwd?: string
+  conversation_url?: string | null
+  updated_at_secs?: number
+}
+
+/**
+ * Strictly read-only loader for `<dataDir>/sessions.json`.
+ * Indexes records by both `orca_session_id` and internal `session_id` (fail-open).
+ */
+export function readLocalSessionsMap(
+  dataDir: string = defaultDataDir()
+): Map<string, LocalSessionEntry> {
+  const map = new Map<string, LocalSessionEntry>()
+  try {
+    const sessionsPath = path.join(dataDir, 'sessions.json')
+    if (!existsSync(sessionsPath)) {
+      return map
+    }
+    const raw = JSON.parse(readFileSync(sessionsPath, 'utf8')) as {
+      sessions?: Record<string, LocalSessionEntry>
+    }
+    const entries = raw?.sessions ? Object.values(raw.sessions) : []
+    for (const rec of entries) {
+      if (!rec || typeof rec.session_id !== 'string') {
+        continue
+      }
+      map.set(rec.session_id, rec)
+      const orcaId = rec.orca_session_id?.trim()
+      if (orcaId) {
+        const existing = map.get(orcaId)
+        if (
+          !existing ||
+          (Boolean(rec.conversation_url?.trim()) && !existing.conversation_url?.trim()) ||
+          (rec.updated_at_secs ?? 0) > (existing.updated_at_secs ?? 0)
+        ) {
+          map.set(orcaId, rec)
+        }
+      }
+    }
+  } catch {
+    // Fail-open: never block show-chrome on malformed or missing sessions.json
+  }
+  return map
+}
+
+export type FocusedAgentInfo = {
+  terminalId: string | null
+  title: string | null
+  agent: string | null
+  state: 'working' | 'blocked' | 'waiting' | 'done'
+  stateStartedAt: number
+  sessionId?: string | null
+}
+
+export type HistorySessionInfo = {
+  sessionId: string
+  agent: string
+  updatedAt: number
+  running?: boolean
+}
+
+export type GeminiSessionSelection = {
+  sessionId: string | null
+  /** Ranked candidate Gemini session IDs (more than one when multiple `done` Gemini sessions exist). */
+  candidateSessionIds: string[]
+  hasNonGeminiAgents: boolean
+}
+
+/**
+ * Pick the best Gemini session from the focused workspace's `agents.list` output.
+ *
+ * Resolution priority among `agent === 'gemini'` entries with a non-empty `sessionId`:
+ * 1. Active state (`working` / `waiting` / `blocked`) over `done`.
+ * 2. Matched entry in `sessions.json` with a non-empty `conversation_url`.
+ * 3. Highest recent activity timestamp across:
+ *    - Orca `agent.listSessions` `updatedAt` (backed by `agent-session-domain.db`)
+ *    - `agent.status.changed` `receivedAt` tracked in memory
+ *    - `sessions.json` `updated_at_secs * 1000`
+ *    - `agents.list` `stateStartedAt`
+ * 4. Position in `workspace.readContext().terminals` as final tie-breaker.
+ */
+export function selectBestGeminiSession(
+  agents: readonly FocusedAgentInfo[],
+  terminals: readonly { id: string; title?: string }[],
+  historySessions: readonly HistorySessionInfo[],
+  localSessions: ReadonlyMap<string, LocalSessionEntry>,
+  recentActivityMs: ReadonlyMap<string, number>
+): GeminiSessionSelection {
+  const hasNonGeminiAgents = agents.some(
+    (a) => typeof a.agent === 'string' && a.agent.trim() !== '' && a.agent.toLowerCase() !== 'gemini'
+  )
+
+  const geminiCandidates = agents.filter(
+    (a) =>
+      typeof a.agent === 'string' &&
+      a.agent.toLowerCase() === 'gemini' &&
+      typeof a.sessionId === 'string' &&
+      a.sessionId.trim() !== ''
+  )
+
+  if (geminiCandidates.length === 0) {
+    return { sessionId: null, candidateSessionIds: [], hasNonGeminiAgents }
+  }
+
+  const terminalOrder = new Map<string, number>()
+  terminals.forEach((t, idx) => {
+    if (t?.id) {
+      terminalOrder.set(t.id, idx)
+    }
+  })
+
+  const historyUpdatedAt = new Map<string, number>()
+  for (const h of historySessions) {
+    if (h?.sessionId && typeof h.updatedAt === 'number') {
+      const prev = historyUpdatedAt.get(h.sessionId) ?? 0
+      if (h.updatedAt > prev) {
+        historyUpdatedAt.set(h.sessionId, h.updatedAt)
+      }
+    }
+  }
+
+  type Scored = {
+    sessionId: string
+    activeTier: number
+    hasUrl: number
+    activityMs: number
+    terminalIdx: number
+  }
+
+  const scored: Scored[] = geminiCandidates.map((a) => {
+    const sid = a.sessionId!.trim()
+    const local = localSessions.get(sid)
+    const activeTier =
+      a.state === 'working' || a.state === 'waiting' || a.state === 'blocked' ? 1 : 0
+    const hasUrl = local?.conversation_url && local.conversation_url.trim() !== '' ? 1 : 0
+    const activityMs = Math.max(
+      historyUpdatedAt.get(sid) ?? 0,
+      recentActivityMs.get(sid) ?? 0,
+      (local?.updated_at_secs ?? 0) * 1000,
+      typeof a.stateStartedAt === 'number' && Number.isFinite(a.stateStartedAt)
+        ? a.stateStartedAt
+        : 0
+    )
+    const terminalIdx =
+      a.terminalId && terminalOrder.has(a.terminalId) ? (terminalOrder.get(a.terminalId) ?? -1) : -1
+    return { sessionId: sid, activeTier, hasUrl, activityMs, terminalIdx }
+  })
+
+  scored.sort((a, b) => {
+    if (b.activeTier !== a.activeTier) return b.activeTier - a.activeTier
+    if (b.hasUrl !== a.hasUrl) return b.hasUrl - a.hasUrl
+    if (b.activityMs !== a.activityMs) return b.activityMs - a.activityMs
+    return b.terminalIdx - a.terminalIdx
+  })
+
+  // If the top candidate is actively working/waiting/blocked, target it exclusively;
+  // if all Gemini candidates are `done` (e.g. multi-chat Bot folder), pass all ranked
+  // candidates so `gemini-web-acp show-chrome` can also cross-check Orca's SQLite DB.
+  const topActive = scored[0]?.activeTier === 1
+  const candidateSessionIds = topActive
+    ? [scored[0].sessionId]
+    : Array.from(new Set(scored.map((s) => s.sessionId)))
+
+  return {
+    sessionId: scored[0]?.sessionId ?? null,
+    candidateSessionIds,
+    hasNonGeminiAgents
+  }
+}
+
+type CliShowChromeJson = {
+  ok?: boolean
+  window_shown?: boolean
+  matched_session_id?: string | null
+  orca_session_id?: string | null
+  conversation_url?: string | null
+  tab_action?: ShowChromeTabAction
+  message?: string
+}
+
+function parseShowChromeJson(stdout: string): CliShowChromeJson | null {
+  const trimmed = stdout.trim()
+  if (!trimmed) {
+    return null
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as CliShowChromeJson
+    if (typeof parsed === 'object' && parsed !== null && typeof parsed.ok === 'boolean') {
+      return parsed
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+function formatOpenCurrentSessionMessage(
+  parsed: CliShowChromeJson,
+  context: { hasGeminiSessionId: boolean; hasNonGeminiAgents: boolean }
+): string {
+  if (!parsed.ok) {
+    return parsed.message || '显示 Chrome 失败'
+  }
+  switch (parsed.tab_action) {
+    case 'activated':
+      return '已跳转当前会话标签页'
+    case 'opened':
+      return '已在新标签页打开当前会话'
+    case 'no_conversation_url':
+      return '当前会话尚未生成 Gemini 网页链接，已显示 Chrome'
+    case 'not_found':
+      if (!context.hasGeminiSessionId) {
+        return '当前非 Gemini 会话，已显示 Chrome'
+      }
+      return '未找到当前会话映射，已显示 Chrome'
+    case 'none':
+    default:
+      if (!context.hasGeminiSessionId || context.hasNonGeminiAgents) {
+        return '当前非 Gemini 会话，已显示 Chrome'
+      }
+      return '已显示专属 Chrome 窗口'
+  }
+}
+
 function isUsageState(value: unknown): value is UsageState {
   return (
     typeof value === 'object' &&
@@ -292,6 +526,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
   let inflightRefresh: Promise<UsageState> | null = null
   let lastRefreshCompletedAt = 0
+  const recentSessionActivity = new Map<string, number>()
 
   async function readSettings(): Promise<{ binaryPath: string; refreshIntervalMinutes: number }> {
     let settingBin = ''
@@ -555,6 +790,132 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
+  async function openCurrentSession(): Promise<OpenCurrentSessionResult> {
+    const cfg = await readSettings()
+
+    // 1. Read focused workspace context & agents
+    let workspaceCtx: {
+      workspaceId?: string
+      branch: string
+      displayName: string
+      terminals: { id: string; title?: string }[]
+    } | null = null
+    try {
+      workspaceCtx = await orca.host.call('workspace.readContext')
+    } catch (err) {
+      orca.log(
+        `openCurrentSession: workspace.readContext failed: ${err instanceof Error ? err.message : String(err)}`
+      )
+    }
+
+    let focusedAgents: FocusedAgentInfo[] = []
+    try {
+      const listed = await orca.host.call('agents.list')
+      if (Array.isArray(listed?.agents)) {
+        focusedAgents = listed.agents
+      }
+    } catch (err) {
+      orca.log(
+        `openCurrentSession: agents.list failed: ${err instanceof Error ? err.message : String(err)}`
+      )
+    }
+
+    // 2. Optionally cross-check Orca's Agent Session History only if `history:read` is granted
+    let historySessions: HistorySessionInfo[] = []
+    const granted = Array.isArray(orca.grantedCapabilities) ? orca.grantedCapabilities : []
+    if (granted.includes('history:read') && orca.host.has('agent.listSessions')) {
+      try {
+        const params = workspaceCtx?.workspaceId
+          ? { workspaceId: workspaceCtx.workspaceId, limit: 50 }
+          : { limit: 50 }
+        const hist = await orca.host.call('agent.listSessions', params)
+        if (Array.isArray(hist?.sessions)) {
+          historySessions = hist.sessions
+        }
+      } catch (err) {
+        orca.log(
+          `openCurrentSession: agent.listSessions skipped: ${err instanceof Error ? err.message : String(err)}`
+        )
+      }
+    }
+
+    // 3. Cross-check against local sessions.json (strictly read-only)
+    const localSessions = readLocalSessionsMap()
+    const selection = selectBestGeminiSession(
+      focusedAgents,
+      workspaceCtx?.terminals ?? [],
+      historySessions,
+      localSessions,
+      recentSessionActivity
+    )
+
+    // 4. Resolve workspace path from workspace.list() for --cwd fallback when needed
+    let workspacePath: string | null = null
+    if (workspaceCtx?.workspaceId) {
+      try {
+        const wsList = await orca.host.call('workspace.list')
+        const matchedWs = wsList?.workspaces?.find((w) => w.id === workspaceCtx?.workspaceId)
+        if (matchedWs?.path && matchedWs.path.trim()) {
+          workspacePath = matchedWs.path.trim()
+        }
+      } catch (err) {
+        orca.log(
+          `openCurrentSession: workspace.list skipped: ${err instanceof Error ? err.message : String(err)}`
+        )
+      }
+    }
+
+    const cliArgs: string[] = ['show-chrome']
+    if (selection.candidateSessionIds.length > 0) {
+      for (const sid of selection.candidateSessionIds) {
+        cliArgs.push('--session', sid)
+      }
+      if (workspacePath) {
+        cliArgs.push('--cwd', workspacePath)
+      }
+    } else if (workspacePath) {
+      cliArgs.push('--cwd', workspacePath)
+    }
+    cliArgs.push('--json')
+
+    try {
+      const res = await activeRunner(cfg.binaryPath, cliArgs, undefined, 15_000)
+      const parsed = parseShowChromeJson(res.stdout)
+      if (parsed) {
+        const tabAction: ShowChromeTabAction = parsed.tab_action ?? 'none'
+        const ok = Boolean(parsed.ok)
+        return {
+          ok,
+          windowShown: Boolean(parsed.window_shown),
+          tabAction,
+          matchedSessionId: parsed.matched_session_id ?? null,
+          orcaSessionId: parsed.orca_session_id ?? null,
+          conversationUrl: parsed.conversation_url ?? null,
+          message: formatOpenCurrentSessionMessage(parsed, {
+            hasGeminiSessionId: Boolean(selection.sessionId),
+            hasNonGeminiAgents: selection.hasNonGeminiAgents
+          })
+        }
+      }
+
+      const fallbackMsg =
+        (res.stderr || res.stdout).trim() || `show-chrome 执行失败 (exit ${res.exitCode})`
+      return {
+        ok: res.exitCode === 0,
+        windowShown: res.exitCode === 0,
+        tabAction: 'none',
+        message: fallbackMsg
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        windowShown: false,
+        tabAction: 'none',
+        message: err instanceof Error ? err.message : String(err)
+      }
+    }
+  }
+
   function schedulePeriodicRefresh(intervalMinutes: number): void {
     if (periodicTimer) {
       clearInterval(periodicTimer)
@@ -599,6 +960,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('usage.get', () => state)
   orca.panels.handle('usage.refresh', () => refreshUsage('panel'))
   orca.panels.handle('chrome.control', ({ action }) => runChromeControl(action))
+  orca.panels.handle('chrome.openCurrentSession', () => openCurrentSession())
 
   // 3. Register commands (status bar click -> immediately open panel + parallel live refresh)
   orca.commands.register('open-usage', async () => {
@@ -612,9 +974,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const display = formatStatusBarDisplay(updated)
     return display.text
   })
+  orca.commands.register('open-current-session', async () => {
+    const res = await openCurrentSession()
+    return res.message
+  })
 
-  // 4. Debounced refresh when an agent completes a turn (>= 60s cooldown)
+  // 4. Track agent session recency + debounced refresh when an agent completes a turn (>= 60s cooldown)
   orca.events.on('agent.status.changed', (ev) => {
+    if (typeof ev.sessionId === 'string' && ev.sessionId.trim()) {
+      recentSessionActivity.set(
+        ev.sessionId.trim(),
+        typeof ev.receivedAt === 'number' && Number.isFinite(ev.receivedAt)
+          ? ev.receivedAt
+          : Date.now()
+      )
+    }
     if (ev.state !== 'done') {
       return
     }

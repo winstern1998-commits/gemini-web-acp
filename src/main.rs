@@ -6,7 +6,7 @@ use gemini_web_acp::gemini_web::{run_doctor, run_launch_chrome};
 use gemini_web_acp::sync_deletes::run_sync_deletes_cli;
 use gemini_web_acp::usage::run_usage;
 use gemini_web_acp::watch_deletes::run_watch_deletes_cli;
-use gemini_web_acp::window_ctrl::{hide_chrome_windows, show_chrome_windows};
+use gemini_web_acp::window_ctrl::{hide_chrome_windows, run_show_chrome};
 use std::process::ExitCode;
 
 #[tokio::main]
@@ -53,34 +53,34 @@ async fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Command::ShowChrome(args) => match show_chrome_windows(&args.cdp_url, &args.data_dir) {
-            Ok(summary) => {
-                println!(
-                    "Restored {} dedicated Chrome window(s) (PID {:?}) on-screen at ({}, {}, {}x{}).",
-                    summary.affected_windows,
-                    summary.matched_pids,
-                    summary.target_rect.x,
-                    summary.target_rect.y,
-                    summary.target_rect.width,
-                    summary.target_rect.height
-                );
-                ExitCode::SUCCESS
+        Command::ShowChrome(args) => {
+            let res = run_show_chrome(&args).await;
+            if args.json {
+                match serde_json::to_string_pretty(&res) {
+                    Ok(json) => println!("{}", json),
+                    Err(e) => {
+                        eprintln!("Error: Failed to serialize show-chrome JSON: {}", e);
+                        return ExitCode::from(1);
+                    }
+                }
+            } else if res.ok {
+                println!("{}", res.message);
+            } else {
+                eprintln!("Error: {}", res.message);
             }
+            if res.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Command::Doctor(args) => match run_doctor(&args).await {
+            Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("Error: {}", e);
                 ExitCode::from(1)
             }
         },
-        Command::Doctor(args) => {
-            persist_current_exe_path(&args.data_dir);
-            match run_doctor(&args).await {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("Error: {}", e);
-                    ExitCode::from(1)
-                }
-            }
-        }
         Command::Usage(args) => {
             persist_current_exe_path(&args.data_dir);
             match run_usage(&args).await {
@@ -92,7 +92,7 @@ async fn main() -> ExitCode {
             }
         }
         Command::SyncDeletes(args) => {
-            if !args.history {
+            if !args.history && !args.dry_run {
                 persist_current_exe_path(&args.data_dir);
             }
             match run_sync_deletes_cli(&args).await {

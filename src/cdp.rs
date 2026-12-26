@@ -97,6 +97,64 @@ impl CdpClient {
         Ok(())
     }
 
+    /// Activate an existing tab via direct TCP `GET /json/activate/<target_id>` (bypasses HTTP proxy).
+    pub async fn activate_tab_http(&self, target_id: &str) -> Result<(), String> {
+        let path = format!("/json/activate/{}", target_id);
+        let _ = cdp_http_request(&self.base_url, "GET", &path).await?;
+        Ok(())
+    }
+
+    /// Open a new tab via direct TCP `PUT /json/new?<url>` (bypasses HTTP proxy; Chrome 111+ compatible).
+    pub async fn create_tab_http(&self, url: &str) -> Result<String, String> {
+        let path = format!("/json/new?{}", percent_encode_query_url(url));
+        let body = cdp_http_request(&self.base_url, "PUT", &path).await?;
+        let val: Value = serde_json::from_str(&body)
+            .map_err(|e| format!("Failed to parse CDP /json/new response: {}", e))?;
+        let target_id = val
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("CDP /json/new did not return id: {}", body))?;
+        Ok(target_id.to_string())
+    }
+
+    /// Activate an existing tab via proxy-bypass `/json/activate/<id>` (falling back to
+    /// `Target.activateTarget`), plus best-effort `Page.bringToFront` if a target WS URL is provided.
+    pub async fn focus_tab(&self, target_id: &str, ws_url: Option<&str>) -> Result<(), String> {
+        if let Err(http_err) = self.activate_tab_http(target_id).await {
+            self.activate_tab(target_id).await.map_err(|ws_err| {
+                format!(
+                    "Failed to activate tab '{}': HTTP error ({}); WS error ({})",
+                    target_id, http_err, ws_err
+                )
+            })?;
+        }
+        if let Some(ws) = ws_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+                if let Ok(mut conn) = CdpConnection::connect(ws).await {
+                    let _ = conn.call("Page.bringToFront", json!({})).await;
+                }
+            })
+            .await;
+        }
+        Ok(())
+    }
+
+    /// Open `url` in a new tab (via browser WS `Target.createTarget`, falling back to proxy-bypass
+    /// `PUT /json/new?<url>`) and activate it.
+    pub async fn open_and_activate_tab(&self, url: &str) -> Result<String, String> {
+        let target_id = match self.create_tab(url).await {
+            Ok(id) => id,
+            Err(ws_err) => self.create_tab_http(url).await.map_err(|http_err| {
+                format!(
+                    "Failed to open tab for '{}': WS Target.createTarget error ({}); HTTP PUT /json/new error ({})",
+                    url, ws_err, http_err
+                )
+            })?,
+        };
+        let _ = self.focus_tab(&target_id, None).await;
+        Ok(target_id)
+    }
+
     pub async fn connect_to_target(&self, target_id: &str) -> Result<CdpConnection, String> {
         let targets = self.list_targets().await?;
         let ws_url = targets
@@ -372,7 +430,36 @@ pub fn parse_http_host_port(base_url: &str) -> Result<(String, u16), String> {
     }
 }
 
+fn percent_encode_query_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    for b in url.as_bytes() {
+        match *b {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~'
+            | b':'
+            | b'/'
+            | b'?'
+            | b'&'
+            | b'='
+            | b'#'
+            | b'+'
+            | b'%' => out.push(*b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
 async fn cdp_http_get(base_url: &str, path: &str) -> Result<String, String> {
+    cdp_http_request(base_url, "GET", path).await
+}
+
+async fn cdp_http_request(base_url: &str, method: &str, path: &str) -> Result<String, String> {
     let (host, port) = parse_http_host_port(base_url)?;
     let addr = format!("{}:{}", host, port);
     let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&addr))
@@ -391,8 +478,8 @@ async fn cdp_http_get(base_url: &str, path: &str) -> Result<String, String> {
         })?;
 
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-        path, addr
+        "{} {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        method, path, addr
     );
     stream
         .write_all(req.as_bytes())
@@ -411,8 +498,8 @@ async fn cdp_http_get(base_url: &str, path: &str) -> Result<String, String> {
 
     if !(200..300).contains(&status_code) {
         return Err(format!(
-            "CDP HTTP {}{} returned status {}: {}",
-            base_url, path, status_code, body
+            "CDP HTTP {} {}{} returned status {}: {}",
+            method, base_url, path, status_code, body
         ));
     }
 

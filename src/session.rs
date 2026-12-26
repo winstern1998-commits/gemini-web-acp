@@ -312,3 +312,51 @@ pub fn now_secs() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
+
+/// Strictly read-only loader for `<data_dir>/sessions.json` (plus any legacy
+/// `<data_dir>/sessions/*.json` files). Never creates directories, lock files,
+/// or mutates `sessions.json`.
+pub fn load_sessions_readonly(data_dir: &Path) -> Result<Vec<SessionRecord>, String> {
+    let index_path = data_dir.join("sessions.json");
+    let mut index = if index_path.is_file() {
+        let raw = std::fs::read_to_string(&index_path).map_err(|e| {
+            format!(
+                "Failed to read sessions index '{}': {}",
+                index_path.display(),
+                e
+            )
+        })?;
+        if raw.trim().is_empty() {
+            SessionsIndex::default()
+        } else {
+            serde_json::from_str::<SessionsIndex>(&raw).map_err(|e| {
+                format!(
+                    "Failed to parse sessions index '{}': {}",
+                    index_path.display(),
+                    e
+                )
+            })?
+        }
+    } else {
+        SessionsIndex::default()
+    };
+
+    let legacy_dir = data_dir.join("sessions");
+    if legacy_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&legacy_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    if let Ok(rec) = serde_json::from_str::<SessionRecord>(&raw) {
+                        index.sessions.entry(rec.session_id.clone()).or_insert(rec);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(index.sessions.into_values().collect())
+}

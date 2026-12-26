@@ -22,6 +22,11 @@
         "id": "refresh-usage",
         "title": "Refresh Gemini Web Usage",
         "when": "global"
+      },
+      {
+        "id": "open-current-session",
+        "title": "Show Chrome & Open Current Gemini Session",
+        "when": "global"
       }
     ],
     "statusBarItems": [
@@ -78,6 +83,9 @@
     },
     {
       "kind": "agent:read"
+    },
+    {
+      "kind": "workspace:read"
     }
   ]
 }

@@ -1,6 +1,19 @@
 # Changelog
 
-本文件记录 `gemini-web-acp` 各版本的主要功能与修复历史。
+本文件记录 `gemini-web-acp` 各版本的主要功能与修复历史。自 `v26.1226.1` 起采用 **CalVer (`YY.(M)DD.R`)** 版本号规范（如 `26.1226.1` 表示 2026 年 12 月 26 日第 1 个发布版本）。
+
+## Unreleased (CalVer `26.1226.1` 预备)
+
+- **版本号切换至 CalVer (`YY.(M)DD.R`)**：从传统 SemVer (`0.9.x`) 切换为日历版本号 `YY.(M)DD.R`，移除测试中硬编码旧版本号假设，确保 Rust CLI 与 `orca-plugin/` 平滑兼容。
+- **一键唤出 Chrome 并跳转当前 Gemini 会话（`show-chrome` + `orca-plugin/`）**：
+  - `show-chrome` 新增 `--session <id>`（支持单值与多候选交叉校验 Orca 只读 SQLite 活跃时间）、`--url <url_or_chat_id>`（兼容 `/app/<id>` 与 `/gem/<gem_id>/<id>`）、`--cwd <path>` 回退与 `--json` 结构化输出，通过代理绕过 CDP 激活已打开标签页或新开标签页并可靠前置 Chrome 窗口（严格只读 `config.json` 与 `sessions.json`）。
+  - `orca-plugin/` 新增 `workspace:read` 能力、侧栏一键 **「打开当前会话」** 按钮与全局命令 `open-current-session`（`Show Chrome & Open Current Gemini Session`），支持活跃/多聊工作区自动识别与非 Gemini 会话优雅提示。
+- **v0.9.5 QA 细节加固**：
+  - 修复非 Windows 平台 `src/autostart.rs` 的 `dead_code` 告警；
+  - `autostart-launcher.vbs` 改用 UTF-16 LE + BOM (`0xFF, 0xFE`) 编码，完整兼容非 ASCII（如中文）用户名路径；
+  - 加固 `autostart-launcher.ps1` 中 `Format-ProcessArgs` 对反斜杠与尾部反斜杠的 `CommandLineToArgvW` 转义规则；
+  - `maybe_run_background_sync_deletes` 正确读取 `GEMINI_WEB_ACP_SYNC_DELETE_GRACE_SECS` 环境变量；
+  - `doctor`、`sync-deletes --dry-run`、`sync-deletes --history`、`autostart status`、`show-chrome` 等只读命令不再写入或创建 `config.json`。
 
 ## v0.9.5
 

@@ -37,10 +37,10 @@
 ## 核心特性
 
 - **原生 ACP v1 流式体验**：支持实时回复、思考时间线、MCP 2/3 按钮审批卡片（Confirm / Allow always / Cancel / Show Chrome）、多图上传、`@file` 资源透传、`Task`/`Chat` 模式与 `Helium`/`Neon`/`Carbon` 模型切换及历史会话回放。
-- **专属 Chrome 生命周期管理**：内置 `launch-chrome`、`hide-chrome`、`show-chrome` 与 `doctor`，默认启用防后台节流参数、免防火墙弹窗端口探测、受管标签页 LRU 回收与鉴权失效自动唤出窗口。
+- **专属 Chrome 生命周期与一键定位会话**：内置 `launch-chrome`、`hide-chrome`、`show-chrome` 与 `doctor`，默认启用防后台节流参数、免防火墙弹窗端口探测、受管标签页 LRU 回收与鉴权失效自动唤出窗口；`show-chrome` 支持 `--session` / `--url` / `--cwd` / `--json`，一键唤出隐藏 Chrome 并直接激活或打开对应 Gemini Web 会话标签页。
 - **近实时删除同步与审计日志**：会话首轮落盘即校验 Orca 存在状态，确认后默认 `15s` 宽限期；配合原生 `watch-deletes` 守护进程在删除后约 15–20 秒自动清理 Gemini Web 侧边栏，并通过 `sync-deletes --history` 查看 NDJSON 审计历史。
 - **开箱即用开机自启**：内置 `autostart install / status / uninstall`，一键生成静默无黑框启动脚本并注册 Windows 登录计划任务，同时拉起 9223 专属 Chrome 与 `watch-deletes`。
-- **可选 Orca 用量状态栏插件**：仓库内置 [orca-plugin/](orca-plugin/) 与 `usage` 子命令，在 Orca 左下角实时展示 5 小时 / 每周 Gemini Web 用量并在侧栏提供 Chrome 显隐快捷操作。
+- **可选 Orca 用量状态栏插件**：仓库内置 [orca-plugin/](orca-plugin/) 与 `usage` 子命令，在 Orca 左下角实时展示 5 小时 / 每周 Gemini Web 用量，并在侧栏提供一键 **「打开当前会话」** 与 Chrome 显隐快捷操作及全局命令。
 
 ## 快速开始
 
@@ -110,7 +110,7 @@ orca plugin install <path-to-repo>\orca-plugin
 | --- | --- | --- |
 | `gemini-web-acp --acp` | `--cdp-url`, `--default-model`, `--session-mode`, `--delivery-mode`, `--mock` | 启动 ACP v1 stdio JSON-RPC 2.0 服务端（供 Orca 调用） |
 | `launch-chrome` | `--cdp-url <URL>`, `--background`, `--chrome-path <PATH>` | 启动独立 profile 的专属 Chrome（防节流），`--background` 就绪后自动隐身 |
-| `hide-chrome` / `show-chrome` | `--cdp-url <URL>` | 将专属 Chrome 移出任务栏/Alt+Tab，或随时唤回桌面查看/重新登录 |
+| `hide-chrome` / `show-chrome` | `--cdp-url <URL>`, `--session <ID>`, `--url <URL>`, `--cwd <PATH>`, `--json` | 将专属 Chrome 移出任务栏/Alt+Tab，或随时唤回桌面并直接聚焦/打开指定 Gemini Web 会话标签页 |
 | `doctor` | `--cdp-url <URL>`, `--selectors <PATH>` | 诊断 CDP 连通性、Gemini 标签页、登录状态与选择器加载来源 |
 | `usage` | `--json`, `--cached` | 抓取 `gemini.google.com/usage` 5h/周用量（永不自动拉起 Chrome） |
 | `sync-deletes` | `--dry-run`, `--grace-secs <N>`, `--history`, `--limit <N>`, `--json` | 手动对账清理 Orca 已删会话，或只读查看 `sync-deletes.jsonl` 审计历史 |
@@ -124,5 +124,5 @@ orca plugin install <path-to-repo>\orca-plugin
 
 - [http_only-sandbox-bridge（配套 Custom MCP 执行桥接）](https://github.com/winstern1998-commits/http_only-sandbox-bridge)：为 Gemini Web 提供本机与远端文件读写、命令执行能力，与 `gemini-web-acp` 组合构成完整的编码/运维 Agent 链路。
 - [详细配置与运维指南（docs/GUIDE.md）](docs/GUIDE.md)：环境变量优先级、自定义 `selectors.json`、`workspace-contexts.json`（宿主机纠偏 / Bot 模式 / 跨机 Bridge 节点）、删除同步安全边界、冒烟测试与排障。
-- [版本变更历史（docs/CHANGELOG.md）](docs/CHANGELOG.md)：v0.2 至 v0.9.5 的完整特性演进记录。
+- [版本变更历史（docs/CHANGELOG.md）](docs/CHANGELOG.md)：v0.2 至今及 CalVer（`YY.(M)DD.R`）的完整特性演进记录。
 - [Orca 用量状态栏插件（orca-plugin/）](orca-plugin/)：插件源码、校验与安装说明。

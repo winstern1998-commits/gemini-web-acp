@@ -19,7 +19,7 @@ pub enum Command {
     Acp(AcpArgs),
     LaunchChrome(LaunchChromeArgs),
     HideChrome(WindowControlArgs),
-    ShowChrome(WindowControlArgs),
+    ShowChrome(ShowChromeArgs),
     Doctor(DoctorArgs),
     Usage(UsageArgs),
     SyncDeletes(SyncDeletesArgs),
@@ -84,6 +84,18 @@ pub struct LaunchChromeArgs {
 pub struct WindowControlArgs {
     pub cdp_url: String,
     pub data_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShowChromeArgs {
+    pub cdp_url: String,
+    pub data_dir: PathBuf,
+    pub session: Option<String>,
+    /// Additional candidate session IDs (when `--session` is repeated, e.g. multi-chat Bot folders).
+    pub candidate_sessions: Vec<String>,
+    pub url: Option<String>,
+    pub cwd: Option<String>,
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,7 +313,9 @@ where
     let mut acp_flag = false;
     let mut approval_mode: Option<String> = None;
     let mut chrome_path: Option<PathBuf> = None;
-    let mut launch_url = crate::config::GEMINI_APP_URL.to_string();
+    let mut cli_url: Option<String> = None;
+    let mut cli_sessions: Vec<String> = Vec::new();
+    let mut cli_cwd: Option<String> = None;
     let mut background = false;
     let mut json_flag = false;
     let mut cached_flag = false;
@@ -403,7 +417,13 @@ where
                 chrome_path = Some(PathBuf::from(val));
             }
             "--url" => {
-                launch_url = next_val(tokens, &mut i, "--url")?;
+                cli_url = Some(next_val(tokens, &mut i, "--url")?);
+            }
+            "--session" => {
+                cli_sessions.push(next_val(tokens, &mut i, "--session")?);
+            }
+            "--cwd" => {
+                cli_cwd = Some(next_val(tokens, &mut i, "--cwd")?);
             }
             "--background" => {
                 background = true;
@@ -527,7 +547,9 @@ where
                         }
                         "--data-dir" => data_dir = PathBuf::from(val),
                         "--chrome-path" => chrome_path = Some(PathBuf::from(val)),
-                        "--url" => launch_url = val.to_string(),
+                        "--url" => cli_url = Some(val.to_string()),
+                        "--session" => cli_sessions.push(val.to_string()),
+                        "--cwd" => cli_cwd = Some(val.to_string()),
                         "--orca-db" => orca_db_path = Some(PathBuf::from(val)),
                         "--grace-secs" => {
                             cli_grace_secs = Some(
@@ -663,16 +685,21 @@ where
             cdp_url,
             data_dir,
             chrome_path,
-            url: launch_url,
+            url: cli_url.unwrap_or_else(|| crate::config::GEMINI_APP_URL.to_string()),
             background,
         })),
         Some("hide-chrome") => Ok(Command::HideChrome(WindowControlArgs {
             cdp_url,
             data_dir,
         })),
-        Some("show-chrome") => Ok(Command::ShowChrome(WindowControlArgs {
+        Some("show-chrome") => Ok(Command::ShowChrome(ShowChromeArgs {
             cdp_url,
             data_dir,
+            session: cli_sessions.first().cloned(),
+            candidate_sessions: cli_sessions,
+            url: cli_url,
+            cwd: cli_cwd,
+            json: json_flag,
         })),
         Some("doctor") => Ok(Command::Doctor(DoctorArgs {
             cdp_url,
@@ -791,12 +818,29 @@ fn next_val(tokens: &[String], i: &mut usize, flag: &str) -> Result<String, Stri
 
 pub fn help_text_for(topic: Option<&str>) -> &'static str {
     match topic {
+        Some("show-chrome") => SHOW_CHROME_HELP,
         Some("watch-deletes") => WATCH_DELETES_HELP,
         Some("autostart") => AUTOSTART_HELP,
         Some("sync-deletes") => SYNC_DELETES_HELP,
         _ => help_text(),
     }
 }
+
+const SHOW_CHROME_HELP: &str = r#"gemini-web-acp show-chrome - Restore dedicated Chrome and focus/open a Gemini Web session tab
+
+USAGE:
+  gemini-web-acp show-chrome [OPTIONS]
+
+OPTIONS:
+  -h, --help                         Print this help message
+      --session <ID>                 Focus/open tab for matching orca_session_id or internal session_id
+      --url <URL_OR_CHAT_ID>         Explicit Gemini conversation URL or bare chat ID
+      --cwd <PATH>                   Fallback: match most recently updated session with URL for this workspace path
+      --json                         Output machine-readable JSON result
+      --port <PORT>                  Chrome CDP port on 127.0.0.1 (overrides --cdp-url/config.json)
+      --cdp-url <URL>                Chrome CDP HTTP URL (default: from config.json or http://127.0.0.1:9222)
+      --data-dir <PATH>              Persistent state directory (default: %LOCALAPPDATA%\gemini-web-acp)
+"#;
 
 const WATCH_DELETES_HELP: &str = r#"gemini-web-acp watch-deletes - Watch Orca's SQLite DB and sync deleted chats to Gemini Web
 
@@ -867,7 +911,7 @@ USAGE:
   gemini-web-acp --acp [OPTIONS]
   gemini-web-acp launch-chrome [--background] [OPTIONS]
   gemini-web-acp hide-chrome [OPTIONS]
-  gemini-web-acp show-chrome [OPTIONS]
+  gemini-web-acp show-chrome [--session <ID>] [--url <URL>] [--cwd <PATH>] [--json] [OPTIONS]
   gemini-web-acp doctor [OPTIONS]
   gemini-web-acp usage [--json] [--cached] [OPTIONS]
   gemini-web-acp sync-deletes [--dry-run] [--json] [--grace-secs <SECS>] [OPTIONS]
@@ -904,7 +948,7 @@ OPTIONS:
 SUBCOMMANDS:
   launch-chrome                     Launch Chrome with persistent profile & remote debugging
   hide-chrome                       Move dedicated Chrome window off-screen and remove from taskbar/Alt+Tab
-  show-chrome                       Restore dedicated Chrome window onto the desktop for login/inspection
+  show-chrome                       Restore dedicated Chrome window and optionally focus/open a session tab
   doctor                            Check Chrome CDP connectivity, tabs, and login state
   usage                             Fetch (or read --cached) Gemini Web usage limits (--json)
   sync-deletes                      Reconcile deleted Orca sessions or inspect audit log (--dry-run, --history, --limit, --json)

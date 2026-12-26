@@ -1,8 +1,9 @@
 use gemini_web_acp::autostart::{
     autostart_log_path, build_register_task_ps_script, collect_autostart_status,
-    launcher_ps1_path, launcher_vbs_path, parse_target_exe_from_ps1, remove_launcher_scripts,
-    render_launcher_ps1, render_launcher_vbs, write_launcher_scripts, AutostartScriptOptions,
-    DEFAULT_AUTOSTART_DELAY_SECS, DEFAULT_AUTOSTART_PORT, DEFAULT_AUTOSTART_TASK_NAME,
+    decode_utf16_le_with_bom, launcher_ps1_path, launcher_vbs_path, parse_target_exe_from_ps1,
+    remove_launcher_scripts, render_launcher_ps1, render_launcher_vbs, write_launcher_scripts,
+    AutostartScriptOptions, DEFAULT_AUTOSTART_DELAY_SECS, DEFAULT_AUTOSTART_PORT,
+    DEFAULT_AUTOSTART_TASK_NAME,
 };
 use gemini_web_acp::cli::{
     parse_args, AutostartAction, AutostartStatusArgs, Command, SyncDeletesArgs,
@@ -944,7 +945,12 @@ fn autostart_script_generation_is_self_contained_clean_and_safe() {
     assert!(vbs_path.is_file());
     assert!(ps1_path.is_file());
 
-    let vbs = std::fs::read_to_string(&vbs_path).unwrap();
+    let vbs_raw = std::fs::read(&vbs_path).unwrap();
+    assert!(
+        vbs_raw.starts_with(&[0xFF, 0xFE]),
+        "autostart-launcher.vbs must be UTF-16 LE with BOM"
+    );
+    let vbs = decode_utf16_le_with_bom(&vbs_raw).unwrap();
     assert!(vbs.contains("WScript.Shell"));
     assert!(vbs.contains("powershell.exe"));
     assert!(vbs.contains("-WindowStyle Hidden"));
