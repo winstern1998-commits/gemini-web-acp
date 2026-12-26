@@ -789,6 +789,188 @@ impl CdpConnection {
         }
         Ok(out)
     }
+
+    /// Re-encode/compress a static raster image inside the attached Chrome page via
+    /// `Runtime.evaluate` (`awaitPromise: true`) using `Blob` + `createImageBitmap` +
+    /// `OffscreenCanvas` (with fallback to `document.createElement('canvas')`), never
+    /// relying on CORS `fetch()`.
+    ///
+    /// Compression ladder:
+    /// 1. Native dimensions with `image/webp` quality `0.85` -> `0.75` -> `0.65`.
+    /// 2. If still `> max_bytes`, downscale longest edge (`2048px` -> `1600px`, preserving
+    ///    aspect ratio with high-quality smoothing) and encode `image/webp` (`0.80` -> `0.70`).
+    ///
+    /// Validates returned WebP magic bytes and `bytes.len() <= max_bytes`.
+    pub async fn compress_static_image_to_webp(
+        &mut self,
+        raw_bytes: &[u8],
+        mime_type: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        if raw_bytes.is_empty() {
+            return Err("Refusing to compress empty image payload".to_string());
+        }
+        if max_bytes == 0 {
+            return Err("Invalid max_bytes=0 for image compression".to_string());
+        }
+
+        let input_b64 = crate::acp::encode_base64(raw_bytes);
+        let b64_json = serde_json::to_string(&input_b64)
+            .map_err(|e| format!("Failed to serialize base64 input: {}", e))?;
+        let mime_json = serde_json::to_string(mime_type)
+            .map_err(|e| format!("Failed to serialize mimeType: {}", e))?;
+
+        let expr = format!(
+            r#"(async () => {{
+                const b64 = {b64};
+                const mime = {mime};
+                const maxBytes = {max_bytes};
+                const bin = atob(b64);
+                const arr = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) {{
+                    arr[i] = bin.charCodeAt(i);
+                }}
+                const srcBlob = new Blob([arr], {{ type: mime || 'application/octet-stream' }});
+                const bitmap = await createImageBitmap(srcBlob);
+                try {{
+                    const origW = bitmap.width || 0;
+                    const origH = bitmap.height || 0;
+                    if (origW <= 0 || origH <= 0) {{
+                        return {{ error: 'Decoded image has invalid dimensions' }};
+                    }}
+
+                    const encodeWithCanvas = async (w, h, qualities) => {{
+                        let offscreen = null;
+                        if (typeof OffscreenCanvas !== 'undefined') {{
+                            try {{
+                                const oc = new OffscreenCanvas(w, h);
+                                const octx = oc.getContext('2d');
+                                if (octx && typeof oc.convertToBlob === 'function') {{
+                                    octx.imageSmoothingEnabled = true;
+                                    octx.imageSmoothingQuality = 'high';
+                                    octx.drawImage(bitmap, 0, 0, w, h);
+                                    offscreen = oc;
+                                }}
+                            }} catch (_) {{
+                                offscreen = null;
+                            }}
+                        }}
+
+                        let htmlCanvas = null;
+                        if (!offscreen) {{
+                            const hc = document.createElement('canvas');
+                            hc.width = w;
+                            hc.height = h;
+                            const hctx = hc.getContext('2d');
+                            if (!hctx) {{
+                                throw new Error('2D canvas context unavailable');
+                            }}
+                            hctx.imageSmoothingEnabled = true;
+                            hctx.imageSmoothingQuality = 'high';
+                            hctx.drawImage(bitmap, 0, 0, w, h);
+                            htmlCanvas = hc;
+                        }}
+
+                        for (const q of qualities) {{
+                            let outBlob = null;
+                            if (offscreen) {{
+                                outBlob = await offscreen.convertToBlob({{ type: 'image/webp', quality: q }});
+                            }} else {{
+                                outBlob = await new Promise((resolve, reject) => {{
+                                    htmlCanvas.toBlob(
+                                        (b) => b ? resolve(b) : reject(new Error('canvas.toBlob returned null')),
+                                        'image/webp',
+                                        q
+                                    );
+                                }});
+                            }}
+                            if (outBlob && outBlob.size > 0 && outBlob.size <= maxBytes) {{
+                                return outBlob;
+                            }}
+                        }}
+                        return null;
+                    }};
+
+                    // Step 1: Native dimensions (0.85 -> 0.75 -> 0.65)
+                    let winner = await encodeWithCanvas(origW, origH, [0.85, 0.75, 0.65]);
+
+                    // Step 2: Downscale longest edge (2048px -> 1600px) with quality (0.80 -> 0.70)
+                    if (!winner) {{
+                        const longest = Math.max(origW, origH);
+                        for (const maxEdge of [2048, 1600]) {{
+                            if (longest <= maxEdge) continue;
+                            const scale = maxEdge / longest;
+                            const targetW = Math.max(1, Math.round(origW * scale));
+                            const targetH = Math.max(1, Math.round(origH * scale));
+                            winner = await encodeWithCanvas(targetW, targetH, [0.80, 0.70]);
+                            if (winner) break;
+                        }}
+                    }}
+
+                    if (!winner) {{
+                        return {{ error: 'Unable to compress image below ' + maxBytes + ' bytes' }};
+                    }}
+
+                    const buf = await winner.arrayBuffer();
+                    const outBytes = new Uint8Array(buf);
+                    let binary = '';
+                    const step = 0x8000;
+                    for (let i = 0; i < outBytes.length; i += step) {{
+                        binary += String.fromCharCode.apply(null, outBytes.subarray(i, i + step));
+                    }}
+                    return {{
+                        mimeType: 'image/webp',
+                        base64: btoa(binary),
+                        sizeBytes: outBytes.length
+                    }};
+                }} finally {{
+                    if (typeof bitmap.close === 'function') {{
+                        bitmap.close();
+                    }}
+                }}
+            }})()"#,
+            b64 = b64_json,
+            mime = mime_json,
+            max_bytes = max_bytes
+        );
+
+        let val = self.evaluate_json(&expr).await?;
+        if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+            return Err(format!("Chrome canvas compression failed: {}", err));
+        }
+
+        if let Some(returned_mime) = val.get("mimeType").and_then(|v| v.as_str()) {
+            if !returned_mime.eq_ignore_ascii_case("image/webp") {
+                return Err(format!(
+                    "Chrome canvas compression returned unexpected mimeType '{}'",
+                    returned_mime
+                ));
+            }
+        }
+
+        let b64 = val
+            .get("base64")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Chrome canvas compression did not return base64 data".to_string())?;
+        let bytes = crate::acp::decode_base64(b64)?;
+        if bytes.is_empty() {
+            return Err("Chrome canvas compression returned 0 bytes".to_string());
+        }
+        if bytes.len() > max_bytes {
+            return Err(format!(
+                "Compressed WebP size {} bytes still exceeds {} byte target",
+                bytes.len(),
+                max_bytes
+            ));
+        }
+        if crate::media_cache::detect_image_extension(&bytes, Some("image/webp")) != Some("webp") {
+            return Err(
+                "Chrome canvas compression output failed WebP magic byte validation".to_string(),
+            );
+        }
+
+        Ok(bytes)
+    }
 }
 
 fn extract_header_case_insensitive(headers: &Value, name: &str) -> Option<String> {

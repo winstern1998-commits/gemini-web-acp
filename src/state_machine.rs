@@ -702,6 +702,7 @@ fn normalize_inline_space(s: &str) -> String {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReplyImageDescriptor {
     pub src: String,
+    pub alt: String,
     pub is_generated: bool,
     pub complete: bool,
     pub natural_width: u32,
@@ -745,6 +746,12 @@ pub struct DomSnapshot {
 pub enum CaptureEvent {
     ThoughtChunk(String),
     MessageChunk(String),
+    MediaAttachment {
+        id: String,
+        title: String,
+        mime_type: String,
+        base64_data: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -797,6 +804,9 @@ pub struct ResponseCaptureMachine {
     last_observed_signature: Option<(Vec<String>, String)>,
     stable_poll_count: usize,
     seen_activity: bool,
+    /// Set when at least one oversized animated image was emitted as an ACP `tool_call`
+    /// attachment during this turn (so attachment-only turns settle cleanly).
+    emitted_media_attachment: bool,
     /// Confirmation card loop guard & stability state
     prompted_card_fingerprints: HashSet<String>,
     prompted_card_count: usize,
@@ -842,6 +852,7 @@ impl ResponseCaptureMachine {
             last_observed_signature: None,
             stable_poll_count: 0,
             seen_activity: false,
+            emitted_media_attachment: false,
             prompted_card_fingerprints: HashSet::new(),
             prompted_card_count: 0,
             pending_card_signature: None,
@@ -892,6 +903,13 @@ impl ResponseCaptureMachine {
 
     pub fn prompted_card_count(&self) -> usize {
         self.prompted_card_count
+    }
+
+    /// Record that an oversized animated image was delivered as an ACP `tool_call`
+    /// attachment so attachment-only turns are treated as having meaningful output.
+    pub fn record_media_attachment_emitted(&mut self) {
+        self.seen_activity = true;
+        self.emitted_media_attachment = true;
     }
 
     /// Call after clicking Confirm on a confirmation card so the state machine
@@ -1230,7 +1248,8 @@ impl ResponseCaptureMachine {
         let current_sig = (snapshot.thought_items.clone(), self.latest_markdown.clone());
         let has_markdown =
             !self.latest_markdown.is_empty() || !self.accumulated_prefix_markdown.is_empty();
-        let has_meaningful_output = has_markdown || self.seen_activity;
+        let has_answer_content = has_markdown || self.emitted_media_attachment;
+        let has_meaningful_output = has_answer_content || self.seen_activity;
 
         if has_meaningful_output {
             if self.last_observed_signature.as_ref() == Some(&current_sig) {
@@ -1247,7 +1266,7 @@ impl ResponseCaptureMachine {
             // Bounded media wait expired: settle cleanly without deadlocking even if an
             // image-only turn had `completion_confirmed == Some(false)` or empty text.
             self.stable_polls_required
-        } else if !has_markdown {
+        } else if !has_answer_content {
             if snapshot.completion_confirmed == Some(false) {
                 // Multi-step thinking / MCP tool pause before completion bar appears:
                 // NEVER prematurely settle empty; wait for answer or turn timeout.

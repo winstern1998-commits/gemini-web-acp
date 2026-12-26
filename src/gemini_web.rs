@@ -1,3 +1,4 @@
+use crate::acp::encode_base64;
 use crate::cdp::{parse_http_host_port, CdpClient, CdpConnection};
 use crate::cli::{DoctorArgs, LaunchChromeArgs};
 use crate::config::{
@@ -5,8 +6,12 @@ use crate::config::{
     ModelChoice, SessionMode, GEMINI_APP_URL,
 };
 use crate::lock::FileLock;
-use crate::markdown::decode_entities;
-use crate::media_cache::{decode_data_image_url, MediaCache, MAX_IMAGE_BYTES};
+use crate::markdown::{decode_entities, sanitize_image_alt, DEFAULT_GENERATED_IMAGE_ALT};
+use crate::media_cache::{
+    decode_data_image_url, detect_image_extension, is_animated_image, mime_for_image_extension,
+    sha256_hex, MediaCache, MAX_ANIMATED_ATTACHMENT_BYTES, MAX_STATIC_IMAGE_BYTES,
+    MOBILE_SAFE_ANIMATED_FILE_BYTES, MOBILE_SAFE_STATIC_IMAGE_BYTES,
+};
 use crate::selectors::SelectorsConfig;
 use crate::state_machine::{
     CaptureEvent, ConfirmationCard, DomSnapshot, PermissionDecision, ReplyImageDescriptor,
@@ -21,6 +26,7 @@ use std::process::Command as StdCommand;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, Mutex, RwLock};
+use uuid::Uuid;
 
 #[derive(Debug)]
 pub enum GeminiError {
@@ -191,10 +197,28 @@ impl SnapshotActivitySignature {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageFetchOutcome {
     Cached(String),
+    AttachmentEmitted,
     Failed,
 }
 
+pub const DEFAULT_ANIMATED_ATTACHMENT_TITLE: &str = "动图附件";
+
 const PER_IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+const PER_IMAGE_COMPRESS_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Build a clean, concise ACP `tool_call` title for an oversized animated image attachment.
+pub fn build_animated_attachment_title(raw_alt: &str, is_generated: bool) -> String {
+    let trimmed = raw_alt.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_ANIMATED_ATTACHMENT_TITLE.to_string();
+    }
+    let clean = sanitize_image_alt(trimmed, is_generated);
+    if clean.is_empty() || clean == "Image" || clean == DEFAULT_GENERATED_IMAGE_ALT {
+        DEFAULT_ANIMATED_ATTACHMENT_TITLE.to_string()
+    } else {
+        clean
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnBaseline {
@@ -589,6 +613,7 @@ impl GeminiWebManager {
         let mut last_snapshot_sig: Option<SnapshotActivitySignature> = None;
         let media_cache = MediaCache::new(&self.data_dir);
         let mut resolved_images: HashMap<String, ImageFetchOutcome> = HashMap::new();
+        let mut emitted_attachment_hashes: HashSet<String> = HashSet::new();
         let mut main_frame_id: Option<String> = None;
 
         loop {
@@ -607,17 +632,21 @@ impl GeminiWebManager {
                 .await
                 .map_err(GeminiError::Transport)?;
 
-            let newly_cached = self
-                .resolve_snapshot_media(
-                    &mut conn,
-                    &mut main_frame_id,
-                    &media_cache,
-                    &snapshot.reply_images,
-                    &mut resolved_images,
-                    &mut cancel_rx,
-                )
-                .await?;
-            if newly_cached > 0 {
+            let (newly_resolved, newly_attached) = resolve_reply_images(
+                &mut conn,
+                &mut main_frame_id,
+                &media_cache,
+                &snapshot.reply_images,
+                &mut resolved_images,
+                &mut emitted_attachment_hashes,
+                &mut cancel_rx,
+                &mut on_event,
+            )
+            .await?;
+            if newly_attached > 0 {
+                machine.record_media_attachment_emitted();
+            }
+            if newly_resolved > 0 || newly_attached > 0 {
                 timeout_tracker.record_activity(std::time::Instant::now());
             }
             if !resolved_images.is_empty() {
@@ -2689,6 +2718,7 @@ impl GeminiWebManager {
                     for (const img of Array.from(node.querySelectorAll('img[data-gwa-reply-img="1"]'))) {{
                         const src = (img.getAttribute('src') || '').trim();
                         if (!isValidImageSrc(src)) continue;
+                        const alt = (img.getAttribute('alt') || '').trim();
                         const loaded = img.getAttribute('data-gwa-loaded') === '1';
                         const w = parseInt(img.getAttribute('data-gwa-w') || '0', 10) || 0;
                         const h = parseInt(img.getAttribute('data-gwa-h') || '0', 10) || 0;
@@ -2698,6 +2728,7 @@ impl GeminiWebManager {
                         seen.add(key);
                         out.push({{
                             src,
+                            alt,
                             isGenerated,
                             complete: loaded,
                             naturalWidth: w,
@@ -3013,137 +3044,280 @@ impl GeminiWebManager {
         let val = conn.evaluate_json(&expr).await?;
         Ok(parse_snapshot_value(&val))
     }
+}
 
-    async fn resolve_snapshot_media(
-        &self,
-        conn: &mut CdpConnection,
-        main_frame_id: &mut Option<String>,
-        media_cache: &MediaCache,
-        reply_images: &[ReplyImageDescriptor],
-        resolved: &mut HashMap<String, ImageFetchOutcome>,
-        cancel_rx: &mut watch::Receiver<bool>,
-    ) -> Result<usize, GeminiError> {
-        let mut newly_cached = 0usize;
+/// Resolve newly loaded reply images from a DOM snapshot with full Orca Desktop & Mobile
+/// compatibility:
+/// - Static raster images `<= 2.5 MiB`: cached to `media/` and emitted as `file:///` Markdown.
+/// - Static raster images `> 2.5 MiB` (up to `10 MiB` raw fetch): compressed in Chrome canvas
+///   to `<= 2.5 MiB` WebP and cached to `media/`; if compression fails/times out and original is
+///   `<= 8 MiB`, fails open by caching original bytes so Desktop never regresses; if `> 8 MiB`,
+///   skips cleanly.
+/// - Animated GIF/WebP `<= 2.8 MiB`: cached to `media/` and emitted as `file:///` Markdown.
+/// - Animated GIF/WebP `> 2.8 MiB` and `<= 10 MiB`: emitted once per unique SHA-256 per turn
+///   as `CaptureEvent::MediaAttachment` (ACP `tool_call` + `tool_call_update`) and omitted from
+///   Markdown `file:///` links while preserving any sibling caption.
+///
+/// Returns `(newly_resolved_count, newly_emitted_attachments_count)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_reply_images<F>(
+    conn: &mut CdpConnection,
+    main_frame_id: &mut Option<String>,
+    media_cache: &MediaCache,
+    reply_images: &[ReplyImageDescriptor],
+    resolved: &mut HashMap<String, ImageFetchOutcome>,
+    emitted_attachment_hashes: &mut HashSet<String>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    mut on_event: F,
+) -> Result<(usize, usize), GeminiError>
+where
+    F: FnMut(CaptureEvent),
+{
+    let mut newly_resolved = 0usize;
+    let mut newly_attached = 0usize;
 
-        for desc in reply_images {
-            if *cancel_rx.borrow() {
-                return Err(GeminiError::Cancelled);
-            }
-            if !desc.complete || desc.natural_width == 0 || desc.natural_height == 0 {
-                continue;
-            }
-            let src = desc.src.trim();
-            if src.is_empty() || resolved.contains_key(src) {
-                continue;
-            }
-
-            let fetch_res = self
-                .fetch_and_cache_single_image(conn, main_frame_id, media_cache, src, cancel_rx)
-                .await;
-
-            match fetch_res {
-                Ok(file_uri) => {
-                    resolved.insert(src.to_string(), ImageFetchOutcome::Cached(file_uri));
-                    newly_cached += 1;
-                }
-                Err(GeminiError::Cancelled) => return Err(GeminiError::Cancelled),
-                Err(err) => {
-                    eprintln!(
-                        "[gemini-web-acp] warning: failed to cache reply image ({}): {}",
-                        summarize_image_url_for_log(src),
-                        err
-                    );
-                    resolved.insert(src.to_string(), ImageFetchOutcome::Failed);
-                }
-            }
+    for desc in reply_images {
+        if *cancel_rx.borrow() {
+            return Err(GeminiError::Cancelled);
+        }
+        if !desc.complete || desc.natural_width == 0 || desc.natural_height == 0 {
+            continue;
+        }
+        let src = desc.src.trim();
+        if src.is_empty() || resolved.contains_key(src) {
+            continue;
         }
 
-        Ok(newly_cached)
+        let outcome = fetch_and_process_single_image(
+            conn,
+            main_frame_id,
+            media_cache,
+            desc,
+            emitted_attachment_hashes,
+            cancel_rx,
+            &mut on_event,
+        )
+        .await;
+
+        match outcome {
+            Ok(ImageFetchOutcome::Cached(file_uri)) => {
+                resolved.insert(src.to_string(), ImageFetchOutcome::Cached(file_uri));
+                newly_resolved += 1;
+            }
+            Ok(ImageFetchOutcome::AttachmentEmitted) => {
+                resolved.insert(src.to_string(), ImageFetchOutcome::AttachmentEmitted);
+                newly_resolved += 1;
+                newly_attached += 1;
+            }
+            Ok(ImageFetchOutcome::Failed) => {
+                resolved.insert(src.to_string(), ImageFetchOutcome::Failed);
+            }
+            Err(GeminiError::Cancelled) => return Err(GeminiError::Cancelled),
+            Err(err) => {
+                eprintln!(
+                    "[gemini-web-acp] warning: failed to cache reply image ({}): {}",
+                    summarize_image_url_for_log(src),
+                    err
+                );
+                resolved.insert(src.to_string(), ImageFetchOutcome::Failed);
+            }
+        }
     }
 
-    async fn fetch_and_cache_single_image(
-        &self,
-        conn: &mut CdpConnection,
-        main_frame_id: &mut Option<String>,
-        media_cache: &MediaCache,
-        src: &str,
-        cancel_rx: &mut watch::Receiver<bool>,
-    ) -> Result<String, GeminiError> {
-        let lower = src.to_ascii_lowercase();
-        if lower.starts_with("data:") {
-            let (bytes, content_type) = decode_data_image_url(src, MAX_IMAGE_BYTES)
-                .map_err(GeminiError::Transport)?;
-            let cached = media_cache
-                .store_image(&bytes, content_type.as_deref())
-                .map_err(GeminiError::Transport)?;
-            return Ok(cached.file_uri);
-        }
+    Ok((newly_resolved, newly_attached))
+}
 
-        if lower.starts_with("http://") || lower.starts_with("https://") {
-            let frame_id = match main_frame_id {
-                Some(fid) => fid.clone(),
-                None => {
-                    let fid = conn
-                        .main_frame_id()
-                        .await
-                        .map_err(GeminiError::Transport)?;
-                    *main_frame_id = Some(fid.clone());
-                    fid
-                }
-            };
-            let loaded = tokio::select! {
-                res = tokio::time::timeout(
-                    PER_IMAGE_FETCH_TIMEOUT,
-                    conn.load_network_resource(&frame_id, src, MAX_IMAGE_BYTES)
-                ) => {
-                    res.map_err(|_| GeminiError::Transport("Timed out loading image resource via CDP".to_string()))?
-                        .map_err(GeminiError::Transport)?
-                }
-                changed = cancel_rx.changed() => {
-                    if changed.is_ok() && *cancel_rx.borrow() {
-                        return Err(GeminiError::Cancelled);
-                    }
-                    return Err(GeminiError::Transport("Cancelled during image load".to_string()));
-                }
-            };
-            let cached = media_cache
-                .store_image(&loaded.bytes, loaded.content_type.as_deref())
-                .map_err(GeminiError::Transport)?;
-            return Ok(cached.file_uri);
-        }
+async fn fetch_single_image_raw_bytes(
+    conn: &mut CdpConnection,
+    main_frame_id: &mut Option<String>,
+    src: &str,
+    max_bytes: usize,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(Vec<u8>, Option<String>), GeminiError> {
+    let lower = src.to_ascii_lowercase();
+    if lower.starts_with("data:") {
+        return decode_data_image_url(src, max_bytes).map_err(GeminiError::Transport);
+    }
 
-        if lower.starts_with("blob:") {
-            // Try CDP Network.loadNetworkResource first; fall back to same-origin in-page fetch(blob:)
-            if let Ok(fid) = match main_frame_id {
-                Some(fid) => Ok(fid.clone()),
-                None => conn.main_frame_id().await.inspect(|f| {
-                    *main_frame_id = Some(f.clone());
-                }),
-            } {
-                if let Ok(Ok(loaded)) = tokio::time::timeout(
-                    PER_IMAGE_FETCH_TIMEOUT,
-                    conn.load_network_resource(&fid, src, MAX_IMAGE_BYTES),
-                )
-                .await
-                {
-                    let cached = media_cache
-                        .store_image(&loaded.bytes, loaded.content_type.as_deref())
-                        .map_err(GeminiError::Transport)?;
-                    return Ok(cached.file_uri);
-                }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let frame_id = match main_frame_id {
+            Some(fid) => fid.clone(),
+            None => {
+                let fid = conn
+                    .main_frame_id()
+                    .await
+                    .map_err(GeminiError::Transport)?;
+                *main_frame_id = Some(fid.clone());
+                fid
             }
-            let (bytes, content_type) = fetch_blob_image_via_page(conn, src, MAX_IMAGE_BYTES)
-                .await
-                .map_err(GeminiError::Transport)?;
+        };
+        let loaded = tokio::select! {
+            res = tokio::time::timeout(
+                PER_IMAGE_FETCH_TIMEOUT,
+                conn.load_network_resource(&frame_id, src, max_bytes)
+            ) => {
+                res.map_err(|_| GeminiError::Transport("Timed out loading image resource via CDP".to_string()))?
+                    .map_err(GeminiError::Transport)?
+            }
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() && *cancel_rx.borrow() {
+                    return Err(GeminiError::Cancelled);
+                }
+                return Err(GeminiError::Transport("Cancelled during image load".to_string()));
+            }
+        };
+        return Ok((loaded.bytes, loaded.content_type));
+    }
+
+    if lower.starts_with("blob:") {
+        // Try CDP Network.loadNetworkResource first; fall back to same-origin in-page fetch(blob:)
+        if let Ok(fid) = match main_frame_id {
+            Some(fid) => Ok(fid.clone()),
+            None => conn.main_frame_id().await.inspect(|f| {
+                *main_frame_id = Some(f.clone());
+            }),
+        } {
+            if let Ok(Ok(loaded)) = tokio::time::timeout(
+                PER_IMAGE_FETCH_TIMEOUT,
+                conn.load_network_resource(&fid, src, max_bytes),
+            )
+            .await
+            {
+                return Ok((loaded.bytes, loaded.content_type));
+            }
+        }
+        return fetch_blob_image_via_page(conn, src, max_bytes)
+            .await
+            .map_err(GeminiError::Transport);
+    }
+
+    Err(GeminiError::Transport(
+        "Unsupported reply image URL scheme".to_string(),
+    ))
+}
+
+async fn fetch_and_process_single_image<F>(
+    conn: &mut CdpConnection,
+    main_frame_id: &mut Option<String>,
+    media_cache: &MediaCache,
+    desc: &ReplyImageDescriptor,
+    emitted_attachment_hashes: &mut HashSet<String>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    on_event: &mut F,
+) -> Result<ImageFetchOutcome, GeminiError>
+where
+    F: FnMut(CaptureEvent),
+{
+    let src = desc.src.trim();
+    let (bytes, content_type) = fetch_single_image_raw_bytes(
+        conn,
+        main_frame_id,
+        src,
+        MAX_ANIMATED_ATTACHMENT_BYTES,
+        cancel_rx,
+    )
+    .await?;
+
+    let ext = detect_image_extension(&bytes, content_type.as_deref()).ok_or_else(|| {
+        GeminiError::Transport(format!(
+            "Unsupported or non-image payload (content-type={:?}, len={})",
+            content_type,
+            bytes.len()
+        ))
+    })?;
+    let canonical_mime = mime_for_image_extension(ext);
+
+    if is_animated_image(&bytes, canonical_mime) {
+        if bytes.len() <= MOBILE_SAFE_ANIMATED_FILE_BYTES {
             let cached = media_cache
-                .store_image(&bytes, content_type.as_deref())
+                .store_image(&bytes, Some(canonical_mime))
                 .map_err(GeminiError::Transport)?;
-            return Ok(cached.file_uri);
+            return Ok(ImageFetchOutcome::Cached(cached.file_uri));
         }
 
-        Err(GeminiError::Transport(
-            "Unsupported reply image URL scheme".to_string(),
-        ))
+        // Oversized animated GIF/WebP (> 2.8 MiB and <= 10 MiB): deliver via ACP tool_call
+        // attachment so Orca stores it in agent-session-attachments (Mobile 10 MiB chunked read).
+        let sha256 = sha256_hex(&bytes);
+        if emitted_attachment_hashes.insert(sha256) {
+            let id = format!("media-{}", Uuid::new_v4().simple());
+            let title = build_animated_attachment_title(&desc.alt, desc.is_generated);
+            let base64_data = encode_base64(&bytes);
+            eprintln!(
+                "[gemini-web-acp] emitting ACP media attachment '{}' ({}, {} bytes) for mobile-safe animated delivery",
+                title,
+                canonical_mime,
+                bytes.len()
+            );
+            on_event(CaptureEvent::MediaAttachment {
+                id,
+                title,
+                mime_type: canonical_mime.to_string(),
+                base64_data,
+            });
+        }
+        return Ok(ImageFetchOutcome::AttachmentEmitted);
+    }
+
+    // Static raster image (png, jpg, non-animated webp, single-frame gif)
+    if bytes.len() <= MOBILE_SAFE_STATIC_IMAGE_BYTES {
+        let cached = media_cache
+            .store_image(&bytes, Some(canonical_mime))
+            .map_err(GeminiError::Transport)?;
+        return Ok(ImageFetchOutcome::Cached(cached.file_uri));
+    }
+
+    // Static image > 2.5 MiB: compress inside Chrome CDP canvas to mobile-safe WebP <= 2.5 MiB
+    let compress_res = tokio::select! {
+        res = tokio::time::timeout(
+            PER_IMAGE_COMPRESS_TIMEOUT,
+            conn.compress_static_image_to_webp(&bytes, canonical_mime, MOBILE_SAFE_STATIC_IMAGE_BYTES)
+        ) => {
+            match res {
+                Ok(inner) => inner,
+                Err(_) => Err("Timed out compressing static image via Chrome canvas".to_string()),
+            }
+        }
+        changed = cancel_rx.changed() => {
+            if changed.is_ok() && *cancel_rx.borrow() {
+                return Err(GeminiError::Cancelled);
+            }
+            Err("Cancelled during image compression".to_string())
+        }
+    };
+
+    match compress_res {
+        Ok(compressed_webp) => {
+            eprintln!(
+                "[gemini-web-acp] compressed static reply image ({}) from {} bytes -> {} bytes WebP for mobile compatibility",
+                summarize_image_url_for_log(src),
+                bytes.len(),
+                compressed_webp.len()
+            );
+            let cached = media_cache
+                .store_image(&compressed_webp, Some("image/webp"))
+                .map_err(GeminiError::Transport)?;
+            Ok(ImageFetchOutcome::Cached(cached.file_uri))
+        }
+        Err(compress_err) => {
+            if bytes.len() <= MAX_STATIC_IMAGE_BYTES {
+                // Fail-open guarantee: keep Desktop rendering intact by caching original <= 8 MiB
+                eprintln!(
+                    "[gemini-web-acp] warning: static image compression failed ({}); failing open with original {} bytes",
+                    compress_err,
+                    bytes.len()
+                );
+                let cached = media_cache
+                    .store_image(&bytes, Some(canonical_mime))
+                    .map_err(GeminiError::Transport)?;
+                Ok(ImageFetchOutcome::Cached(cached.file_uri))
+            } else {
+                Err(GeminiError::Transport(format!(
+                    "Static image ({} bytes) exceeds 8 MiB cap and compression failed: {}",
+                    bytes.len(),
+                    compress_err
+                )))
+            }
+        }
     }
 }
 
@@ -3278,8 +3452,10 @@ pub fn rewrite_html_img_sources(
                                 }
                                 out.push_str(&tag_str[val_end..]);
                             }
-                            ImageFetchOutcome::Failed => {
-                                // Gracefully omit the broken <img> while leaving sibling caption/text intact
+                            ImageFetchOutcome::AttachmentEmitted | ImageFetchOutcome::Failed => {
+                                // Gracefully omit the <img> (either already delivered as an ACP
+                                // media attachment or failed to fetch) while leaving sibling
+                                // caption/text intact.
                             }
                         }
                         cursor = tag_end + 1;
@@ -3473,6 +3649,12 @@ fn parse_snapshot_value(val: &Value) -> DomSnapshot {
                     }
                     Some(ReplyImageDescriptor {
                         src,
+                        alt: obj
+                            .get("alt")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
                         is_generated: obj
                             .get("isGenerated")
                             .and_then(|v| v.as_bool())

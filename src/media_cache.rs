@@ -5,8 +5,17 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
-/// Orca Desktop raster image preview cap (8 MiB = 8,388,608 bytes).
-pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Mobile-safe target ceiling for static raster images (~2.38 MiB), safely below
+/// Orca Mobile's ~2.997 MiB (`3,142,570` B) `files.readChatImage` raw binary cap.
+pub const MOBILE_SAFE_STATIC_IMAGE_BYTES: usize = 2_500_000;
+/// Mobile-safe file ceiling for animated GIF/WebP images (~2.67 MiB) delivered via `file:///`.
+pub const MOBILE_SAFE_ANIMATED_FILE_BYTES: usize = 2_800_000;
+/// Orca Desktop static raster image preview cap (8 MiB = 8,388,608 bytes).
+pub const MAX_STATIC_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Orca ACP `tool_call` attachment cap (10 MiB = 10,485,760 bytes), enabling Mobile chunked reads.
+pub const MAX_ANIMATED_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+/// Backwards-compatible alias for the 8 MiB `MediaCache::store_image` preview cap.
+pub const MAX_IMAGE_BYTES: usize = MAX_STATIC_IMAGE_BYTES;
 pub const MEDIA_DIR_NAME: &str = "media";
 pub const DEFAULT_CACHE_MAX_AGE_DAYS: u64 = 30;
 pub const DEFAULT_CACHE_MAX_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
@@ -242,6 +251,169 @@ pub fn detect_image_extension(bytes: &[u8], content_type: Option<&str>) -> Optio
     }
 
     None
+}
+
+/// Canonical MIME type for a detected raster image extension.
+pub fn mime_for_image_extension(ext: &str) -> &'static str {
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Inspect a RIFF/WEBP container to determine whether it is an animated WebP.
+/// Returns `true` if a `VP8X` extended header sets the Animation flag (`0x02`)
+/// and/or an `ANIM` chunk is present. Returns `false` for static VP8/VP8L/VP8X
+/// WebP images and non-WebP payloads.
+pub fn is_animated_webp(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+
+    let mut offset = 12usize;
+    while offset + 8 <= bytes.len() {
+        let fourcc = &bytes[offset..offset + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let payload_start = offset + 8;
+
+        if fourcc == b"VP8X" {
+            if chunk_size >= 1 && payload_start < bytes.len() && (bytes[payload_start] & 0x02) != 0
+            {
+                return true;
+            }
+        } else if fourcc == b"ANIM" {
+            return true;
+        }
+
+        let padded_size = match chunk_size.checked_add(chunk_size & 1) {
+            Some(v) => v,
+            None => break,
+        };
+        let next_offset = match payload_start.checked_add(padded_size) {
+            Some(v) => v,
+            None => break,
+        };
+        if next_offset > bytes.len() {
+            break;
+        }
+        offset = next_offset;
+    }
+
+    false
+}
+
+/// Inspect a GIF87a/GIF89a byte stream to determine whether it contains more
+/// than one image frame (animated GIF). Single-frame GIFs (with or without
+/// extension blocks) return `false`.
+pub fn is_animated_gif(bytes: &[u8]) -> bool {
+    if bytes.len() < 13 || (&bytes[..6] != b"GIF87a" && &bytes[..6] != b"GIF89a") {
+        return false;
+    }
+
+    let lsd_packed = bytes[10];
+    let mut pos = 13usize;
+    if (lsd_packed & 0x80) != 0 {
+        let gct_size = 3usize << ((lsd_packed & 0x07) + 1);
+        pos = match pos.checked_add(gct_size) {
+            Some(p) if p <= bytes.len() => p,
+            _ => return false,
+        };
+    }
+
+    let mut frame_count = 0usize;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            // GIF Trailer
+            0x3B => break,
+            // Image Descriptor (1 frame)
+            0x2C => {
+                if pos + 10 > bytes.len() {
+                    break;
+                }
+                frame_count += 1;
+                if frame_count > 1 {
+                    return true;
+                }
+                let img_packed = bytes[pos + 9];
+                pos += 10;
+                if (img_packed & 0x80) != 0 {
+                    let lct_size = 3usize << ((img_packed & 0x07) + 1);
+                    pos = match pos.checked_add(lct_size) {
+                        Some(p) if p <= bytes.len() => p,
+                        _ => break,
+                    };
+                }
+                // LZW Minimum Code Size byte
+                if pos >= bytes.len() {
+                    break;
+                }
+                pos += 1;
+                if !skip_gif_sub_blocks(bytes, &mut pos) {
+                    break;
+                }
+            }
+            // Extension Introducer (Graphic Control, Application e.g. NETSCAPE2.0, Comment, Plain Text)
+            0x21 => {
+                if pos + 2 > bytes.len() {
+                    break;
+                }
+                pos += 2;
+                if !skip_gif_sub_blocks(bytes, &mut pos) {
+                    break;
+                }
+            }
+            // Tolerate stray zero padding bytes between blocks
+            0x00 => {
+                pos += 1;
+            }
+            _ => break,
+        }
+    }
+
+    frame_count > 1
+}
+
+fn skip_gif_sub_blocks(bytes: &[u8], pos: &mut usize) -> bool {
+    while *pos < bytes.len() {
+        let block_len = bytes[*pos] as usize;
+        *pos += 1;
+        if block_len == 0 {
+            return true;
+        }
+        match pos.checked_add(block_len) {
+            Some(next) if next <= bytes.len() => {
+                *pos = next;
+            }
+            _ => {
+                *pos = bytes.len();
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` for animated WebP or multi-frame animated GIF; returns `false`
+/// for PNG, JPEG, static WebP, single-frame GIF, and non-image payloads.
+pub fn is_animated_image(bytes: &[u8], mime: &str) -> bool {
+    let ct = if mime.trim().is_empty() {
+        None
+    } else {
+        Some(mime)
+    };
+    match detect_image_extension(bytes, ct) {
+        Some("webp") => is_animated_webp(bytes),
+        Some("gif") => is_animated_gif(bytes),
+        _ => false,
+    }
 }
 
 /// Decode a `data:image/...;base64,<payload>` URL directly in Rust without invoking CDP.

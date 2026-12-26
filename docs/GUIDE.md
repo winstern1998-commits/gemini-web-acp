@@ -136,13 +136,13 @@ orca plugin check .\orca-plugin
 
 > `usage` 使用独立 `usage.lock` 锁与原子写入 `usage.json`，通过浏览器级 CDP `Target.createTarget { background: true }` 在后台标签页静默刷新 `/usage`（不打断当前活跃 Chrome 标签页），抓取后无论成功或失败均无条件关闭临时标签页，绝不自动拉起 Chrome。`doctor`、`sync-deletes --dry-run`、`sync-deletes --history`、`autostart status` 与 `show-chrome` 均严格只读，不会创建或修改 `config.json`。
 
-### 6.3 回复图片内联渲染与本地媒体缓存（`media/`）
+### 6.3 回复图片内联渲染、移动端兼容与本地媒体缓存（`media/`）
 
-Gemini Web 回复中的网页搜索配图（单图 `_Image`、轮播 `_Carousel`）以及 AI 生成/标注图片（`_ImageGenerationOutput`）会自动通过 Chrome CDP `Network.loadNetworkResource`（复用浏览器登录态 Cookie 与缓存、免疫 CORS 限制）拉取字节，并按内容寻址（`<sha256>.<ext>`）原子写入 `%LOCALAPPDATA%\gemini-web-acp\media\`（可通过 `--data-dir` 覆盖），随后以 `![alt](file:///...)` Markdown 块按原始 DOM 顺序内联输出到 Orca 聊天界面：
+Gemini Web 回复中的网页搜索配图（单图 `_Image`、轮播 `_Carousel`）以及 AI 生成/标注图片（`_ImageGenerationOutput`）会自动通过 Chrome CDP `Network.loadNetworkResource`（复用浏览器登录态 Cookie 与缓存、免疫 CORS 限制，单图读取上限 `10 MiB`）拉取字节，并按类型与体积自动分流，确保 **Orca 桌面端与移动端均可稳定渲染**：
 
-- 遵循 Orca 单图 `8 MiB` 预览上限与魔数类型校验（PNG / JPEG / WebP / GIF），自动清洗长 prompt `alt` 文本并保留图注；
-- 单张图片拉取失败或超限时采用 fail-open 降级（自动省略失效图片、保留说明文字，绝不中断当前回合）；
-- 缓存目录内置轻量级淘汰策略（默认保留最近 30 天、总上限 200 MiB，超限时按最旧优先自动清理）。
+- **静态图片自动 WebP 压缩（`> 2.5 MiB`）**：Orca 移动端 `files.readChatImage` 存在约 `2.997 MiB`（`3,142,570` 字节）单图上限。当拉取的静态光栅图（PNG / JPEG / 静态 WebP / 单帧 GIF）超过 `2.5 MiB`（`2,500,000` 字节）时，直接在现有 Chrome 页面内通过 `createImageBitmap` + `OffscreenCanvas`（回退 `canvas`）按画质阶梯（`0.85 → 0.75 → 0.65`）及必要时的长边缩放（`2048px → 1600px`）重编码为 `<= 2.5 MiB` 的 WebP，按内容寻址（`<sha256>.webp`）原子写入 `%LOCALAPPDATA%\gemini-web-acp\media\`（可通过 `--data-dir` 覆盖）并以 `![alt](file:///...)` 内联输出；压缩异常或超时时采用 fail-open 降级（原图 `<= 8 MiB` 时保留原图缓存，不影响桌面端渲染）。
+- **超大动图 ACP 附件通道（`> 2.8 MiB` 至 `10 MiB`）**：动图（多帧 GIF / 动画 WebP）在 `<= 2.8 MiB`（`2,800,000` 字节）时直接缓存至 `media/` 并以 `file:///` Markdown 内联显示；超过 `2.8 MiB` 且 `<= 10 MiB` 时，改由 ACP `tool_call` + `tool_call_update`（`content` 图片块）交付，由 Orca 存入 `agent-session-attachments` 并自动启用移动端 **10 MiB 分片流式读取**，同时省略会导致移动端报错的 `file:///` 链接并保留图注（单轮内按 SHA-256 去重，绝不重复发送）。
+- **类型校验与缓存淘汰**：严格执行魔数校验（PNG / JPEG / WebP / GIF），自动清洗长 prompt `alt` 文本；单图拉取失败或超过 `10 MiB` 上限时 fail-open 省略图片、保留说明文字且始终关闭 CDP IO 流；缓存目录内置轻量级淘汰策略（默认保留最近 30 天、总上限 200 MiB，超限时按最旧优先自动清理）。
 
 ### 6.4 ACP 错误码说明
 

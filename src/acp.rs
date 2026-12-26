@@ -1214,6 +1214,20 @@ impl AcpServer {
                                 &text,
                             );
                         }
+                        CaptureEvent::MediaAttachment {
+                            id,
+                            title,
+                            mime_type,
+                            base64_data,
+                        } => {
+                            server_for_events.send_media_attachment(
+                                &sid_for_events,
+                                &id,
+                                &title,
+                                &mime_type,
+                                &base64_data,
+                            );
+                        }
                     },
                     move |new_url| {
                         let store = Arc::clone(&store_for_url);
@@ -1981,6 +1995,29 @@ impl AcpServer {
         }
     }
 
+    fn send_media_attachment(
+        &self,
+        session_id: &str,
+        tool_call_id: &str,
+        title: &str,
+        mime_type: &str,
+        base64_data: &str,
+    ) {
+        let start = build_media_attachment_tool_call_notification(session_id, tool_call_id, title);
+        if let Ok(line) = serde_json::to_string(&start) {
+            let _ = self.out_tx.send(line);
+        }
+        let finish = build_media_attachment_tool_call_update_notification(
+            session_id,
+            tool_call_id,
+            mime_type,
+            base64_data,
+        );
+        if let Ok(line) = serde_json::to_string(&finish) {
+            let _ = self.out_tx.send(line);
+        }
+    }
+
     fn send_session_update(&self, session_id: &str, update_type: &str, text: &str) {
         let notif = json!({
             "jsonrpc": "2.0",
@@ -2318,6 +2355,85 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Build the initial ACP `session/update` `tool_call` notification for an oversized
+/// animated image attachment (stored by Orca into `agent-session-attachments`).
+pub fn build_media_attachment_tool_call_notification(
+    session_id: &str,
+    tool_call_id: &str,
+    title: &str,
+) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": tool_call_id,
+                "title": title,
+                "kind": "fetch",
+                "status": "in_progress"
+            }
+        }
+    })
+}
+
+/// Build the completed ACP `session/update` `tool_call_update` notification carrying an
+/// inline base64 image payload (enabling Orca Mobile's 10 MiB chunked attachment reader).
+pub fn build_media_attachment_tool_call_update_notification(
+    session_id: &str,
+    tool_call_id: &str,
+    mime_type: &str,
+    base64_data: &str,
+) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": tool_call_id,
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "content",
+                        "content": {
+                            "type": "image",
+                            "data": base64_data,
+                            "mimeType": mime_type
+                        }
+                    }
+                ]
+            }
+        }
+    })
+}
+
+/// Pure-Rust standard base64 encoder (RFC 4648 with `=` padding).
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 /// Pure-Rust standard/URL-safe base64 decoder (ignores ASCII whitespace, strictly validates padding).
