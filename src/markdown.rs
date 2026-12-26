@@ -31,6 +31,9 @@ struct RenderCtx {
     in_italic: bool,
     in_strike: bool,
     preserve_leading_space: bool,
+    inline_only: bool,
+    in_image_media_container: bool,
+    in_generated_image_block: bool,
     list_stack: Vec<ListLevel>,
     blockquote_depth: usize,
 }
@@ -95,10 +98,22 @@ fn render_node(node: &Node, ctx: &mut RenderCtx) {
 fn render_element(el: &Element, ctx: &mut RenderCtx) {
     let tag = el.tag.as_str();
 
-    // Skip non-content elements and Gemini UI chrome buttons (copy buttons, icons, follow-up chips, action bars)
+    // Skip non-content elements and Gemini UI chrome buttons (copy buttons, icons, follow-up chips, action bars).
+    // Exception: inside a reply image container (`[data-testid="image-media-container"]`, etc.),
+    // Gemini 2026 wraps each reply `<img>` in a `<button>`. Unwrap ONLY pure image-wrapper
+    // `<button>`s while keeping overlay action buttons (`edit-image-button`, etc.) stripped.
+    if tag == "button" {
+        if ctx.in_image_media_container
+            && !is_overlay_action_button(el)
+            && is_pure_image_wrapper_button(el)
+        {
+            render_descendant_images(el, ctx);
+        }
+        return;
+    }
     if matches!(
         tag,
-        "script" | "style" | "noscript" | "svg" | "mat-icon" | "button" | "model-thoughts"
+        "script" | "style" | "noscript" | "svg" | "mat-icon" | "model-thoughts"
     ) {
         return;
     }
@@ -359,23 +374,29 @@ fn render_element(el: &Element, ctx: &mut RenderCtx) {
             render_table(el, ctx);
         }
         "img" => {
-            let alt = el
-                .attrs
-                .get("alt")
-                .map(|s| decode_entities(s))
-                .unwrap_or_default();
-            let src = el
-                .attrs
-                .get("src")
-                .map(|s| decode_entities(s))
-                .unwrap_or_default();
-            if !src.is_empty() {
-                ctx.out.push_str(&format!("![{}]({})", alt, src));
-            }
+            render_img_element(el, ctx);
         }
         _ => {
             // Transparent container: div, span, section, message-content, etc.
+            let prev_in_img_container = ctx.in_image_media_container;
+            let prev_in_generated = ctx.in_generated_image_block;
+
+            let enters_img_container = is_reply_image_media_container(el);
+            let enters_generated = is_generated_image_block(el);
+            if enters_img_container {
+                ctx.in_image_media_container = true;
+                if !ctx.inline_only && ctx.list_stack.is_empty() {
+                    ensure_blank_line(ctx);
+                }
+            }
+            if enters_generated {
+                ctx.in_generated_image_block = true;
+            }
+
             render_nodes(&el.children, ctx);
+
+            ctx.in_image_media_container = prev_in_img_container;
+            ctx.in_generated_image_block = prev_in_generated;
         }
     }
 }
@@ -855,10 +876,283 @@ fn emit_inline_wrapper(
 fn render_inline_fragment(nodes: &[Node]) -> String {
     let mut sub = RenderCtx {
         preserve_leading_space: true,
+        inline_only: true,
         ..Default::default()
     };
     render_nodes(nodes, &mut sub);
     sub.out
+}
+
+const MAX_IMAGE_ALT_CHARS: usize = 80;
+pub const DEFAULT_GENERATED_IMAGE_ALT: &str = "AI 生成图片";
+
+/// Sanitize an `<img>` `alt` attribute into a concise, single-line Markdown-safe label.
+/// - Collapses newlines/tabs/multiple spaces into single spaces and strips Markdown-breaking
+///   characters (`[`, `]`, `` ` ``, `\`, `<`, `>`, `|`).
+/// - For Gemini `ImageGenerationOutput` (`is_generated == true`), where Gemini embeds ~1,500-char
+///   multi-paragraph generation prompts in `img.alt`, uses a concise label (`"AI 生成图片"`)
+///   when `alt` is empty, multiline, exceeds 80 chars, or looks like a generation prompt dump.
+/// - For web-search / regular images, preserves the concise cleaned `alt`, truncating cleanly
+///   to 80 characters if longer.
+pub fn sanitize_image_alt(raw_alt: &str, is_generated: bool) -> String {
+    let has_newline = raw_alt.contains('\n') || raw_alt.contains('\r');
+    let mut cleaned = String::with_capacity(raw_alt.len().min(128));
+    let mut prev_space = true;
+
+    for ch in raw_alt.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if matches!(ch, '[' | ']' | '`' | '\\' | '<' | '>' | '|') {
+            continue;
+        }
+        cleaned.push(ch);
+        prev_space = false;
+    }
+    let cleaned = cleaned.trim();
+
+    if is_generated {
+        let lower = cleaned.to_ascii_lowercase();
+        let looks_like_prompt_dump = has_newline
+            || cleaned.is_empty()
+            || cleaned.chars().count() > MAX_IMAGE_ALT_CHARS
+            || lower.contains("ai generated")
+            || lower.starts_with("in-place edit")
+            || lower.starts_with("image of ");
+        if looks_like_prompt_dump {
+            return DEFAULT_GENERATED_IMAGE_ALT.to_string();
+        }
+        return cleaned.to_string();
+    }
+
+    if cleaned.is_empty() {
+        return "Image".to_string();
+    }
+
+    truncate_chars_with_ellipsis(cleaned, MAX_IMAGE_ALT_CHARS)
+}
+
+fn truncate_chars_with_ellipsis(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = s.chars().take(keep).collect();
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
+fn is_reply_image_media_container(el: &Element) -> bool {
+    let tid = el
+        .attrs
+        .get("data-testid")
+        .or_else(|| el.attrs.get("data-test-id"))
+        .map(String::as_str)
+        .unwrap_or("");
+    if tid == "image-media-container" {
+        return true;
+    }
+    if matches!(
+        el.tag.as_str(),
+        "generated-image" | "single-image" | "image-carousel"
+    ) {
+        return true;
+    }
+    el.attrs
+        .get("data-stream-block")
+        .map(|v| {
+            v.ends_with("_Image")
+                || v.ends_with("_ImageGenerationOutput")
+                || v.ends_with("_Carousel")
+        })
+        .unwrap_or(false)
+}
+
+fn is_generated_image_block(el: &Element) -> bool {
+    if el.tag == "generated-image" {
+        return true;
+    }
+    if el
+        .attrs
+        .get("data-testid")
+        .or_else(|| el.attrs.get("data-test-id"))
+        .map(|v| v == "generated-image")
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    el.attrs
+        .get("data-stream-block")
+        .map(|v| v.ends_with("_ImageGenerationOutput"))
+        .unwrap_or(false)
+}
+
+fn is_overlay_action_button(el: &Element) -> bool {
+    let tid = el
+        .attrs
+        .get("data-test-id")
+        .or_else(|| el.attrs.get("data-testid"))
+        .map(|v| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !tid.is_empty()
+        && [
+            "edit", "download", "copy", "more", "menu", "share", "delete", "close", "prev",
+            "next", "arrow", "action",
+        ]
+        .iter()
+        .any(|kw| tid.contains(kw))
+    {
+        return true;
+    }
+    let aria = el
+        .attrs
+        .get("aria-label")
+        .map(|v| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !aria.is_empty()
+        && [
+            "edit image",
+            "download",
+            "more options",
+            "copy",
+            "share",
+            "delete",
+            "编辑",
+            "下载",
+            "更多",
+        ]
+        .iter()
+        .any(|kw| aria.contains(kw))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_pure_image_wrapper_button(el: &Element) -> bool {
+    let mut has_img = false;
+    let mut has_text = false;
+    inspect_button_media(&el.children, &mut has_img, &mut has_text);
+    has_img && !has_text
+}
+
+fn inspect_button_media(nodes: &[Node], has_img: &mut bool, has_text: &mut bool) {
+    for node in nodes {
+        match node {
+            Node::Text(t) => {
+                if !decode_entities(t).trim().is_empty() {
+                    *has_text = true;
+                }
+            }
+            Node::Element(el) => {
+                if matches!(
+                    el.tag.as_str(),
+                    "script" | "style" | "noscript" | "svg" | "mat-icon"
+                ) || el.attrs.get("aria-hidden").map(|v| v == "true").unwrap_or(false)
+                {
+                    continue;
+                }
+                if el.tag == "img" {
+                    *has_img = true;
+                } else {
+                    inspect_button_media(&el.children, has_img, has_text);
+                }
+            }
+        }
+    }
+}
+
+fn render_descendant_images(el: &Element, ctx: &mut RenderCtx) {
+    for child in &el.children {
+        if let Node::Element(c) = child {
+            if c.tag == "img" {
+                render_img_element(c, ctx);
+            } else if !matches!(
+                c.tag.as_str(),
+                "script" | "style" | "noscript" | "svg" | "mat-icon" | "button"
+            ) {
+                render_descendant_images(c, ctx);
+            }
+        }
+    }
+}
+
+fn is_blocked_unfetched_image_src(src: &str) -> bool {
+    let lower = src.trim().to_ascii_lowercase();
+    if lower.starts_with("blob:") {
+        return true;
+    }
+    // Google's generated-image URLs strictly require Chrome's authenticated cookies and
+    // always return HTTP 403 if emitted raw into Orca Markdown without local caching.
+    lower.contains("lh3.google.com/gg/") || lower.contains("lh3.googleusercontent.com/gg/")
+}
+
+fn render_img_element(el: &Element, ctx: &mut RenderCtx) {
+    if el
+        .attrs
+        .get("data-gwa-omit")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+        || el
+            .attrs
+            .get("data-gwa-loaded")
+            .map(|v| v == "0")
+            .unwrap_or(false)
+    {
+        return;
+    }
+
+    let src = el
+        .attrs
+        .get("src")
+        .map(|s| decode_entities(s))
+        .unwrap_or_default();
+    let src = src.trim();
+    if src.is_empty() || is_blocked_unfetched_image_src(src) {
+        return;
+    }
+
+    let raw_alt = el
+        .attrs
+        .get("alt")
+        .map(|s| decode_entities(s))
+        .unwrap_or_default();
+    let is_generated = ctx.in_generated_image_block
+        || el
+            .attrs
+            .get("data-gwa-generated")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+    let clean_alt = sanitize_image_alt(&raw_alt, is_generated);
+
+    let dest = if src.chars().any(|c| c.is_whitespace() || c == '(' || c == ')') {
+        format!("<{}>", src)
+    } else {
+        src.to_string()
+    };
+
+    if ctx.inline_only {
+        ctx.out.push_str(&format!("![{}]({})", clean_alt, dest));
+    } else if ctx.list_stack.is_empty() {
+        ensure_blank_line(ctx);
+        write_blockquote_prefix(ctx);
+        ctx.out.push_str(&format!("![{}]({})", clean_alt, dest));
+        ensure_blank_line(ctx);
+    } else {
+        if !ctx.out.is_empty() && !ctx.out.ends_with('\n') && !ctx.out.ends_with(' ') {
+            ctx.out.push('\n');
+            write_list_continuation_indent(ctx);
+        }
+        ctx.out.push_str(&format!("![{}]({})", clean_alt, dest));
+    }
 }
 
 fn find_first_element<'a>(el: &'a Element, tag: &str) -> Option<&'a Element> {

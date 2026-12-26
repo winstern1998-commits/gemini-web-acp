@@ -77,6 +77,19 @@ fn default_completion_indicators() -> Vec<String> {
     ]
 }
 
+fn default_reply_image_containers() -> Vec<String> {
+    vec![
+        "[data-testid='image-media-container']".to_string(),
+        "[data-test-id='image-media-container']".to_string(),
+        "[data-stream-block$='_Image']".to_string(),
+        "[data-stream-block$='_ImageGenerationOutput']".to_string(),
+        "[data-stream-block$='_Carousel']".to_string(),
+        "generated-image".to_string(),
+        "single-image".to_string(),
+        "image-carousel".to_string(),
+    ]
+}
+
 fn default_response_exclude_selectors() -> Vec<String> {
     vec![
         "[data-hide-from-message-actions]".to_string(),
@@ -435,6 +448,8 @@ pub struct SelectorsConfig {
     pub thinking_complete_markers: Vec<String>,
     #[serde(default)]
     pub response_containers: Vec<String>,
+    #[serde(default = "default_reply_image_containers")]
+    pub reply_image_containers: Vec<String>,
     #[serde(default = "default_response_exclude_selectors")]
     pub response_exclude_selectors: Vec<String>,
     #[serde(default)]

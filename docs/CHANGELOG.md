@@ -2,6 +2,13 @@
 
 本文件记录 `gemini-web-acp` 各版本的主要功能与修复历史。自 `v26.1226.1` 起采用 **CalVer (`YY.(M)DD.R`)** 版本号规范（如 `26.1226.1` 表示 2026 年 12 月 26 日第 1 个发布版本）。
 
+## Unreleased
+
+- **Gemini Web 回复图片内联渲染（网页搜索配图 + AI 生成/标注图）**：
+  - 在 DOM 抽取（`stripExcluded` / `extractCleanBlocks`）与 Markdown 转换中安全解包 `[data-testid="image-media-container"]` 内的图片 `<button>`，同时继续剔除 `edit-image-button`、下载/更多、轮播翻页与操作栏等按钮 chrome，完整保留图注与原始 DOM 顺序，并将 `ImageGenerationOutput` 的超长多行 prompt `alt` 清洗为单行精简标签；
+  - 新增 CDP `Network.loadNetworkResource`（`includeCredentials: true`）+ `IO.read` + 保证 `IO.close` 的资源拉取路径（并直解 `data:image/...;base64,...`），免疫 `lh3.google.com/gg/...` 的 CORS 与 403 限制，严格执行 Orca `8 MiB` 预览上限与图片魔数校验；
+  - 新增内容寻址本地媒体缓存 `<data_dir>/media/<sha256>.<ext>`（原子写入、SHA-256 去重、`file:///` URI 编码及 30 天 / 200 MiB 轻量淘汰），并在状态机 Plan A 流式输出中引入有界 `pending_media` 等待保护，避免异步生图阶段过早封块或死锁，同时支持纯图片回复。
+
 ## v26.1226.2
 
 - **彻底修复 `show-chrome` 唤出 Chrome 约 1 秒后被最大化 Orca 遮挡消失的问题**：

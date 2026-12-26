@@ -6,6 +6,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedNetworkResource {
+    pub bytes: Vec<u8>,
+    pub content_type: Option<String>,
+    pub http_status: Option<u16>,
+}
+
+const IO_READ_CHUNK_SIZE: usize = 256 * 1024;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CdpVersion {
     #[serde(rename = "Browser", default)]
@@ -397,6 +406,201 @@ impl CdpConnection {
         .await?;
         Ok(true)
     }
+
+    /// Retrieve the main frame ID for the attached page target via `Page.getFrameTree`.
+    pub async fn main_frame_id(&mut self) -> Result<String, String> {
+        let res = self.call("Page.getFrameTree", json!({})).await?;
+        let frame_id = res
+            .get("frameTree")
+            .and_then(|ft| ft.get("frame"))
+            .and_then(|f| f.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("Page.getFrameTree did not return frame id: {}", res))?;
+        Ok(frame_id.to_string())
+    }
+
+    /// Fetch a URL through Chrome's authenticated, cache-backed network stack via
+    /// `Network.loadNetworkResource` (`includeCredentials: true`, `disableCache: false`)
+    /// + `IO.read` + guaranteed `IO.close`. Enforces `max_bytes` strictly while streaming
+    /// so oversized payloads abort immediately without excessive memory usage.
+    pub async fn load_network_resource(
+        &mut self,
+        frame_id: &str,
+        url: &str,
+        max_bytes: usize,
+    ) -> Result<LoadedNetworkResource, String> {
+        let res = self
+            .call(
+                "Network.loadNetworkResource",
+                json!({
+                    "frameId": frame_id,
+                    "url": url,
+                    "options": {
+                        "disableCache": false,
+                        "includeCredentials": true
+                    }
+                }),
+            )
+            .await?;
+
+        let resource = res.get("resource").ok_or_else(|| {
+            format!(
+                "Network.loadNetworkResource response missing 'resource': {}",
+                res
+            )
+        })?;
+
+        let stream_handle = resource
+            .get("stream")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let success = resource
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let http_status = resource
+            .get("httpStatusCode")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u16::try_from(n).ok());
+
+        if !success {
+            if let Some(handle) = &stream_handle {
+                let _ = self.call("IO.close", json!({ "handle": handle })).await;
+            }
+            let net_err = resource
+                .get("netErrorName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            return Err(format!(
+                "Network.loadNetworkResource failed (status={:?}, netError='{}')",
+                http_status, net_err
+            ));
+        }
+
+        if let Some(code) = http_status {
+            if !(200..300).contains(&code) {
+                if let Some(handle) = &stream_handle {
+                    let _ = self.call("IO.close", json!({ "handle": handle })).await;
+                }
+                return Err(format!(
+                    "Network.loadNetworkResource returned HTTP status {}",
+                    code
+                ));
+            }
+        }
+
+        let headers = resource.get("headers");
+        let content_type = headers.and_then(|h| extract_header_case_insensitive(h, "content-type"));
+        let declared_len = headers
+            .and_then(|h| extract_header_case_insensitive(h, "content-length"))
+            .and_then(|v| v.trim().parse::<usize>().ok());
+
+        let Some(handle) = stream_handle else {
+            return Err(
+                "Network.loadNetworkResource succeeded without returning an IO stream handle"
+                    .to_string(),
+            );
+        };
+
+        if let Some(len) = declared_len {
+            if len > max_bytes {
+                let _ = self.call("IO.close", json!({ "handle": handle })).await;
+                return Err(format!(
+                    "Resource content-length {} bytes exceeds {} byte limit",
+                    len, max_bytes
+                ));
+            }
+        }
+
+        // Read stream chunks and ALWAYS invoke `IO.close` regardless of outcome.
+        let read_result = self.read_io_stream_capped(&handle, max_bytes).await;
+        let _ = self.call("IO.close", json!({ "handle": handle })).await;
+
+        let bytes = read_result?;
+        Ok(LoadedNetworkResource {
+            bytes,
+            content_type,
+            http_status,
+        })
+    }
+
+    async fn read_io_stream_capped(
+        &mut self,
+        handle: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        loop {
+            let chunk = self
+                .call(
+                    "IO.read",
+                    json!({
+                        "handle": handle,
+                        "size": IO_READ_CHUNK_SIZE
+                    }),
+                )
+                .await?;
+
+            let data = chunk.get("data").and_then(|v| v.as_str()).unwrap_or("");
+            let base64_encoded = chunk
+                .get("base64Encoded")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let eof = chunk.get("eof").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            if !data.is_empty() {
+                if base64_encoded {
+                    let estimated = (data.len() / 4).saturating_mul(3);
+                    if out.len().saturating_add(estimated) > max_bytes.saturating_add(3) {
+                        return Err(format!(
+                            "Resource stream exceeds {} byte limit while reading base64 chunk",
+                            max_bytes
+                        ));
+                    }
+                    let decoded = crate::acp::decode_base64(data)?;
+                    if out.len().saturating_add(decoded.len()) > max_bytes {
+                        return Err(format!(
+                            "Resource stream size exceeds {} byte limit",
+                            max_bytes
+                        ));
+                    }
+                    out.extend_from_slice(&decoded);
+                } else {
+                    let raw = data.as_bytes();
+                    if out.len().saturating_add(raw.len()) > max_bytes {
+                        return Err(format!(
+                            "Resource stream size exceeds {} byte limit",
+                            max_bytes
+                        ));
+                    }
+                    out.extend_from_slice(raw);
+                }
+            }
+
+            if eof {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn extract_header_case_insensitive(headers: &Value, name: &str) -> Option<String> {
+    let obj = headers.as_object()?;
+    for (k, v) in obj {
+        if k.eq_ignore_ascii_case(name) {
+            if let Some(s) = v.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn parse_http_host_port(base_url: &str) -> Result<(String, u16), String> {

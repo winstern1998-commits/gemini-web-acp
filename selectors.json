@@ -144,6 +144,16 @@
     ".response-content .markdown",
     "structured-content-container .markdown"
   ],
+  "reply_image_containers": [
+    "[data-testid='image-media-container']",
+    "[data-test-id='image-media-container']",
+    "[data-stream-block$='_Image']",
+    "[data-stream-block$='_ImageGenerationOutput']",
+    "[data-stream-block$='_Carousel']",
+    "generated-image",
+    "single-image",
+    "image-carousel"
+  ],
   "response_exclude_selectors": [
     "[data-hide-from-message-actions]",
     "[data-testid='elicitation']",

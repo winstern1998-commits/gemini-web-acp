@@ -267,6 +267,7 @@ fn task_mode_selectors_and_dom_completion_state_machine() {
         response_html: String::new(),
         response_blocks_html: vec![],
         active_confirmation_card: None,
+        ..Default::default()
     };
     match machine.step(&thinking_snap) {
         StepOutcome::Continue(events) => {
@@ -292,6 +293,7 @@ fn task_mode_selectors_and_dom_completion_state_machine() {
             "<p><span>TASK_DOM_OK</span></p>".to_string(),
         ],
         active_confirmation_card: None,
+        ..Default::default()
     };
     let mut final_md = None;
     for _ in 0..DEFAULT_STABLE_POLLS {

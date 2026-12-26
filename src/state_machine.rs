@@ -8,6 +8,7 @@ pub const DEFAULT_STABLE_POLLS: usize = 10;
 pub const DEFAULT_UNCONFIRMED_SETTLE_POLLS: usize = 20;
 pub const DEFAULT_TRUNCATED_TAIL_EXTRA_POLLS: usize = 10;
 pub const DEFAULT_EMPTY_GRACE_POLLS: usize = 25;
+pub const DEFAULT_PENDING_MEDIA_GRACE_POLLS: usize = 60;
 pub const DEFAULT_MAX_CONFIRMATION_PROMPTS: usize = 20;
 pub const DEFAULT_POST_CONFIRM_GRACE_POLLS: usize = 25;
 
@@ -698,6 +699,15 @@ fn normalize_inline_space(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplyImageDescriptor {
+    pub src: String,
+    pub is_generated: bool,
+    pub complete: bool,
+    pub natural_width: u32,
+    pub natural_height: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DomSnapshot {
     pub url: String,
@@ -719,6 +729,13 @@ pub struct DomSnapshot {
     /// Ordered top-level block HTML snippets inside the latest response body container.
     /// Used for Safe Block-Boundary Streaming (Plan A).
     pub response_blocks_html: Vec<String>,
+    /// Parallel to `response_blocks_html`: `true` if block `i` contains an image container
+    /// whose `<img>` has not yet materialized or finished loading (`!complete || naturalWidth == 0`).
+    pub response_blocks_pending_media: Vec<bool>,
+    /// True if any reply image container in the current turn is still loading/materializing.
+    pub has_pending_media: bool,
+    /// Structured descriptors of reply `<img>` elements detected in the latest model response.
+    pub reply_images: Vec<ReplyImageDescriptor>,
     /// Active interactive confirmation card (`[ Cancel ] [ Confirm ]`) detected inside
     /// the latest model response turn, if visible and enabled.
     pub active_confirmation_card: Option<ConfirmationCard>,
@@ -751,6 +768,8 @@ pub struct ResponseCaptureMachine {
     stable_polls_required: usize,
     unconfirmed_settle_polls: usize,
     empty_grace_polls: usize,
+    pending_media_grace_polls: usize,
+    pending_media_wait_polls: usize,
     max_confirmation_prompts: usize,
     post_confirm_grace_polls: usize,
     seen_headings: HashSet<String>,
@@ -802,6 +821,8 @@ impl ResponseCaptureMachine {
             stable_polls_required: stable_polls_required.max(1),
             unconfirmed_settle_polls: DEFAULT_UNCONFIRMED_SETTLE_POLLS,
             empty_grace_polls: DEFAULT_EMPTY_GRACE_POLLS,
+            pending_media_grace_polls: DEFAULT_PENDING_MEDIA_GRACE_POLLS,
+            pending_media_wait_polls: 0,
             max_confirmation_prompts: DEFAULT_MAX_CONFIRMATION_PROMPTS,
             post_confirm_grace_polls: DEFAULT_POST_CONFIRM_GRACE_POLLS,
             seen_headings: HashSet::new(),
@@ -843,6 +864,11 @@ impl ResponseCaptureMachine {
         self
     }
 
+    pub fn with_pending_media_grace_polls(mut self, grace_polls: usize) -> Self {
+        self.pending_media_grace_polls = grace_polls.max(1);
+        self
+    }
+
     pub fn emitted_thoughts(&self) -> &[String] {
         &self.emitted_thoughts
     }
@@ -878,6 +904,7 @@ impl ResponseCaptureMachine {
         self.post_confirm_baseline_thoughts = self.emitted_thoughts.clone();
         self.post_confirm_baseline_turn_id = self.active_turn_id.clone();
         self.answer_streaming_started = false;
+        self.pending_media_wait_polls = 0;
         self.stable_poll_count = 0;
         self.last_observed_signature = None;
     }
@@ -972,19 +999,48 @@ impl ResponseCaptureMachine {
         }
 
         // Phase 2: Answer generation
+        let mut any_block_pending_media = false;
+        let mut first_pending_non_empty_idx: Option<usize> = None;
+
         if !snapshot.response_blocks_html.is_empty() {
             self.using_block_mode = true;
-            let blocks_md: Vec<String> = snapshot
-                .response_blocks_html
+            let mut kept_blocks: Vec<(String, bool)> =
+                Vec::with_capacity(snapshot.response_blocks_html.len());
+            for (idx, raw_html) in snapshot.response_blocks_html.iter().enumerate() {
+                let pending = snapshot
+                    .response_blocks_pending_media
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(false);
+                if pending {
+                    any_block_pending_media = true;
+                }
+                let cleaned = strip_confirmation_card_html(raw_html);
+                let md = html_to_markdown(&cleaned);
+                if !md.is_empty() || pending {
+                    kept_blocks.push((md, pending));
+                }
+            }
+
+            let first_pending_kept_idx = kept_blocks.iter().position(|(_, p)| *p);
+            if let Some(p_idx) = first_pending_kept_idx {
+                let non_empty_before = kept_blocks[..p_idx]
+                    .iter()
+                    .filter(|(m, _)| !m.is_empty())
+                    .count();
+                first_pending_non_empty_idx = Some(non_empty_before);
+            }
+
+            let blocks_md: Vec<String> = kept_blocks
                 .iter()
-                .map(|h| strip_confirmation_card_html(h))
-                .map(|h| html_to_markdown(&h))
-                .filter(|m| !m.is_empty())
+                .filter_map(|(m, _)| if m.is_empty() { None } else { Some(m.clone()) })
                 .collect();
 
-            if !blocks_md.is_empty() {
+            if !blocks_md.is_empty() || any_block_pending_media {
                 self.seen_activity = true;
+            }
 
+            if !blocks_md.is_empty() {
                 // Handle post-confirmation in-place card block replacement (even if block count also grew)
                 if self.post_confirm_active && !self.emitted_blocks_snapshot.is_empty() {
                     let common = self
@@ -1007,17 +1063,29 @@ impl ResponseCaptureMachine {
                 self.latest_blocks_md = blocks_md;
                 self.latest_markdown = self.latest_blocks_md.join("\n\n");
 
-                // Safe Block-Boundary Streaming (Plan A):
-                // While generating, ONLY emit finalized/sealed blocks [0 .. N-1]
-                // (those followed by a subsequent block). Keep the actively-growing
-                // last block buffered so mid-tag <b>/<code> and partial <table> headers
-                // are NEVER split or corrupted.
+                // Safe Block-Boundary Streaming (Plan A) with pending-media hold:
+                // While generating, ONLY emit finalized/sealed blocks [0 .. N-1] strictly
+                // before the first block with pending/unloaded media. Keep the actively-growing
+                // last block AND any pending-media block (plus blocks after it) buffered so
+                // async images materialize in exact DOM order.
                 if self.delivery_mode == DeliveryMode::Stream && snapshot.is_generating {
-                    let sealed_count = self.latest_blocks_md.len().saturating_sub(1);
+                    let base_sealable = kept_blocks.len().saturating_sub(1);
+                    let max_sealable_kept = match first_pending_kept_idx {
+                        Some(p) => base_sealable.min(p),
+                        None if snapshot.has_pending_media => 0,
+                        None => base_sealable,
+                    };
+                    let sealed_count = kept_blocks[..max_sealable_kept]
+                        .iter()
+                        .filter(|(m, _)| !m.is_empty())
+                        .count();
                     self.emit_blocks_up_to(sealed_count, &mut events);
                 }
             }
         } else if !self.using_block_mode {
+            if snapshot.has_pending_media {
+                self.seen_activity = true;
+            }
             let new_markdown = if snapshot.response_html.trim().is_empty() {
                 String::new()
             } else {
@@ -1029,7 +1097,7 @@ impl ResponseCaptureMachine {
                 self.seen_activity = true;
                 self.latest_markdown = new_markdown.clone();
 
-                if self.delivery_mode == DeliveryMode::Stream {
+                if self.delivery_mode == DeliveryMode::Stream && !snapshot.has_pending_media {
                     if self.emitted_markdown.is_empty() {
                         let chunk = if self.accumulated_prefix_markdown.is_empty() {
                             new_markdown.clone()
@@ -1125,9 +1193,35 @@ impl ResponseCaptureMachine {
         if snapshot.is_generating {
             self.seen_activity = true;
             self.stable_poll_count = 0;
+            self.pending_media_wait_polls = 0;
             self.last_observed_signature =
                 Some((snapshot.thought_items.clone(), self.latest_markdown.clone()));
             return StepOutcome::Continue(events);
+        }
+
+        // Bounded grace wait after text generation stops if an image skeleton/download is
+        // still materializing in the DOM. Never deadlocks on permanently broken images.
+        let effective_pending_media = snapshot.has_pending_media || any_block_pending_media;
+        if effective_pending_media {
+            self.seen_activity = true;
+            self.pending_media_wait_polls = self.pending_media_wait_polls.saturating_add(1);
+        } else {
+            self.pending_media_wait_polls = 0;
+        }
+        let waiting_for_pending_media =
+            effective_pending_media && self.pending_media_wait_polls < self.pending_media_grace_polls;
+        let pending_media_timed_out =
+            effective_pending_media && self.pending_media_wait_polls >= self.pending_media_grace_polls;
+
+        // While waiting for a pending image after text stops generating, still stream any
+        // finalized blocks strictly preceding the first pending image block.
+        if waiting_for_pending_media
+            && self.using_block_mode
+            && self.delivery_mode == DeliveryMode::Stream
+        {
+            if let Some(safe_prefix) = first_pending_non_empty_idx {
+                self.emit_blocks_up_to(safe_prefix, &mut events);
+            }
         }
 
         // Not actively generating: track stabilization across consecutive polls.
@@ -1149,6 +1243,10 @@ impl ResponseCaptureMachine {
 
         let base_required_polls = if self.post_confirm_waiting_for_change {
             self.post_confirm_grace_polls
+        } else if pending_media_timed_out {
+            // Bounded media wait expired: settle cleanly without deadlocking even if an
+            // image-only turn had `completion_confirmed == Some(false)` or empty text.
+            self.stable_polls_required
         } else if !has_markdown {
             if snapshot.completion_confirmed == Some(false) {
                 // Multi-step thinking / MCP tool pause before completion bar appears:
@@ -1172,7 +1270,10 @@ impl ResponseCaptureMachine {
             base_required_polls
         };
 
-        if has_meaningful_output && self.stable_poll_count >= required_polls {
+        if has_meaningful_output
+            && !waiting_for_pending_media
+            && self.stable_poll_count >= required_polls
+        {
             self.flush_unemitted_markdown(&mut events);
 
             return StepOutcome::Done {
@@ -1219,6 +1320,7 @@ impl ResponseCaptureMachine {
         self.emitted_heading = None;
         self.emitted_complete = false;
         self.answer_streaming_started = false;
+        self.pending_media_wait_polls = 0;
         self.prompted_card_fingerprints.clear();
         self.pending_card_signature = None;
         self.pending_card_stable_polls = 0;
