@@ -1,9 +1,11 @@
 use gemini_web_acp::acp::run_acp_stdio;
-use gemini_web_acp::cli::{help_text, parse_args, Command};
+use gemini_web_acp::autostart::run_autostart_cli;
+use gemini_web_acp::cli::{help_text_for, parse_args, Command};
 use gemini_web_acp::config::{persist_current_exe_path, version_string, AppConfig};
 use gemini_web_acp::gemini_web::{run_doctor, run_launch_chrome};
 use gemini_web_acp::sync_deletes::run_sync_deletes_cli;
 use gemini_web_acp::usage::run_usage;
+use gemini_web_acp::watch_deletes::run_watch_deletes_cli;
 use gemini_web_acp::window_ctrl::{hide_chrome_windows, show_chrome_windows};
 use std::process::ExitCode;
 
@@ -22,8 +24,8 @@ async fn main() -> ExitCode {
             println!("{}", version_string());
             ExitCode::SUCCESS
         }
-        Command::Help => {
-            print!("{}", help_text());
+        Command::Help(topic) => {
+            print!("{}", help_text_for(topic.as_deref()));
             ExitCode::SUCCESS
         }
         Command::LaunchChrome(args) => match run_launch_chrome(&args).await {
@@ -101,6 +103,23 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Command::WatchDeletes(args) => {
+            persist_current_exe_path(&args.data_dir);
+            match run_watch_deletes_cli(&args).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Command::Autostart(args) => match run_autostart_cli(&args).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                ExitCode::from(1)
+            }
+        },
         Command::Acp(args) => {
             let app_cfg: AppConfig = args.into();
             if !app_cfg.mock {

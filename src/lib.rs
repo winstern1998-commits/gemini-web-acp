@@ -1,4 +1,5 @@
 pub mod acp;
+pub mod autostart;
 pub mod cdp;
 pub mod cli;
 pub mod config;
@@ -13,5 +14,6 @@ pub mod state_machine;
 pub mod sync_deletes;
 pub mod tab_pool;
 pub mod usage;
+pub mod watch_deletes;
 pub mod window_ctrl;
 pub mod workspace_context;

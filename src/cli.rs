@@ -1,16 +1,21 @@
+use crate::autostart::{
+    DEFAULT_AUTOSTART_DELAY_SECS, DEFAULT_AUTOSTART_PORT, DEFAULT_AUTOSTART_TASK_NAME,
+};
+use crate::cdp::parse_http_host_port;
 use crate::config::{
-    default_data_dir, resolve_auto_sync_deletes, resolve_cdp_url, resolve_default_model,
-    resolve_default_session_mode, resolve_max_open_tabs, resolve_turn_idle_timeout_secs,
-    resolve_turn_timeout_secs, AppConfig, DeliveryMode, ModelChoice, SessionMode,
+    default_data_dir, load_persisted_config, resolve_auto_sync_deletes, resolve_cdp_url,
+    resolve_default_model, resolve_default_session_mode, resolve_max_open_tabs,
+    resolve_sync_delete_grace_secs, resolve_turn_idle_timeout_secs, resolve_turn_timeout_secs,
+    AppConfig, DeliveryMode, ModelChoice, SessionMode,
 };
 use crate::delete_audit::DEFAULT_HISTORY_LIMIT;
-use crate::sync_deletes::DEFAULT_SYNC_DELETE_GRACE_SECS;
-use std::path::PathBuf;
+use crate::watch_deletes::{DEFAULT_WATCH_DEBOUNCE_MS, DEFAULT_WATCH_FALLBACK_INTERVAL_SECS};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Version,
-    Help,
+    Help(Option<String>),
     Acp(AcpArgs),
     LaunchChrome(LaunchChromeArgs),
     HideChrome(WindowControlArgs),
@@ -18,6 +23,8 @@ pub enum Command {
     Doctor(DoctorArgs),
     Usage(UsageArgs),
     SyncDeletes(SyncDeletesArgs),
+    WatchDeletes(WatchDeletesArgs),
+    Autostart(AutostartArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +122,91 @@ pub struct SyncDeletesArgs {
     pub limit: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchDeletesArgs {
+    pub cdp_url: String,
+    pub selectors_path: Option<PathBuf>,
+    pub data_dir: PathBuf,
+    pub orca_db_path: Option<PathBuf>,
+    pub grace_secs: u64,
+    pub debounce_ms: u64,
+    pub fallback_interval_secs: u64,
+    pub ensure_chrome: bool,
+    pub background: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutostartArgs {
+    pub action: AutostartAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutostartAction {
+    Install(AutostartInstallArgs),
+    Uninstall(AutostartUninstallArgs),
+    Status(AutostartStatusArgs),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutostartInstallArgs {
+    pub data_dir: PathBuf,
+    pub port: u16,
+    pub delay_secs: u64,
+    pub no_watch_deletes: bool,
+    pub task_name: String,
+    pub exe_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutostartUninstallArgs {
+    pub data_dir: PathBuf,
+    pub task_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutostartStatusArgs {
+    pub data_dir: PathBuf,
+    pub task_name: String,
+    pub port: u16,
+    pub json: bool,
+}
+
+fn parse_port(val: &str) -> Result<u16, String> {
+    val.parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| format!("Invalid --port value '{}': expected 1..=65535", val))
+}
+
+fn resolve_autostart_port(
+    cli_port: Option<u16>,
+    cli_cdp_url: Option<&str>,
+    env_cdp_url: Option<&str>,
+    data_dir: &Path,
+) -> u16 {
+    if let Some(p) = cli_port {
+        return p;
+    }
+    if let Some(u) = cli_cdp_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok((_, p)) = parse_http_host_port(u) {
+            return p;
+        }
+    }
+    if let Some(u) = env_cdp_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok((_, p)) = parse_http_host_port(u) {
+            return p;
+        }
+    }
+    if let Some(cfg) = load_persisted_config(data_dir) {
+        if let Some(u) = cfg.cdp_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok((_, p)) = parse_http_host_port(u) {
+                return p;
+            }
+        }
+    }
+    DEFAULT_AUTOSTART_PORT
+}
+
 pub fn parse_args<I, S>(args: I) -> Result<Command, String>
 where
     I: IntoIterator<Item = S>,
@@ -188,7 +280,12 @@ where
             )
         });
 
+    let env_grace_secs = std::env::var("GEMINI_WEB_ACP_SYNC_DELETE_GRACE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+
     let mut cli_cdp_url: Option<String> = None;
+    let mut cli_port: Option<u16> = None;
     let mut delivery_mode = env_delivery;
     let mut cli_default_model: Option<ModelChoice> = None;
     let mut cli_session_mode: Option<SessionMode> = None;
@@ -212,16 +309,24 @@ where
     let mut history_flag = false;
     let mut history_limit = DEFAULT_HISTORY_LIMIT;
     let mut orca_db_path: Option<PathBuf> = None;
-    let mut grace_secs = DEFAULT_SYNC_DELETE_GRACE_SECS;
+    let mut cli_grace_secs: Option<u64> = None;
     let mut cli_auto_sync_deletes: Option<bool> = None;
+    let mut debounce_ms = DEFAULT_WATCH_DEBOUNCE_MS;
+    let mut fallback_interval_secs = DEFAULT_WATCH_FALLBACK_INTERVAL_SECS;
+    let mut ensure_chrome = false;
+    let mut delay_secs = DEFAULT_AUTOSTART_DELAY_SECS;
+    let mut no_watch_deletes = false;
+    let mut task_name = DEFAULT_AUTOSTART_TASK_NAME.to_string();
+    let mut exe_path: Option<PathBuf> = None;
     let mut subcommand: Option<String> = None;
+    let mut autostart_subaction: Option<String> = None;
 
     let mut i = 0;
     while i < tokens.len() {
         let tok = tokens[i].as_str();
         match tok {
             "-V" | "--version" => return Ok(Command::Version),
-            "-h" | "--help" => return Ok(Command::Help),
+            "-h" | "--help" => return Ok(Command::Help(subcommand)),
             "--acp" | "--experimental-acp" => {
                 acp_flag = true;
             }
@@ -261,6 +366,10 @@ where
             }
             "--cdp-url" => {
                 cli_cdp_url = Some(next_val(tokens, &mut i, "--cdp-url")?);
+            }
+            "--port" => {
+                let val = next_val(tokens, &mut i, "--port")?;
+                cli_port = Some(parse_port(&val)?);
             }
             "--delivery-mode" => {
                 let val = next_val(tokens, &mut i, "--delivery-mode")?;
@@ -325,9 +434,48 @@ where
             }
             "--grace-secs" => {
                 let val = next_val(tokens, &mut i, "--grace-secs")?;
-                grace_secs = val
+                cli_grace_secs = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| format!("Invalid --grace-secs value '{}'", val))?,
+                );
+            }
+            "--debounce-ms" => {
+                let val = next_val(tokens, &mut i, "--debounce-ms")?;
+                debounce_ms = val
                     .parse::<u64>()
-                    .map_err(|_| format!("Invalid --grace-secs value '{}'", val))?;
+                    .map_err(|_| format!("Invalid --debounce-ms value '{}'", val))?;
+            }
+            "--fallback-interval-secs" => {
+                let val = next_val(tokens, &mut i, "--fallback-interval-secs")?;
+                fallback_interval_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --fallback-interval-secs value '{}'", val))?;
+            }
+            "--ensure-chrome" => {
+                ensure_chrome = true;
+            }
+            "--delay-secs" => {
+                let val = next_val(tokens, &mut i, "--delay-secs")?;
+                delay_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --delay-secs value '{}'", val))?;
+            }
+            "--no-watch-deletes" => {
+                no_watch_deletes = true;
+            }
+            "--task-name" => {
+                let val = next_val(tokens, &mut i, "--task-name")?;
+                if val.trim().is_empty() {
+                    return Err("Invalid --task-name: must not be empty".to_string());
+                }
+                task_name = val;
+            }
+            "--exe-path" => {
+                let val = next_val(tokens, &mut i, "--exe-path")?;
+                if val.trim().is_empty() {
+                    return Err("Invalid --exe-path: must not be empty".to_string());
+                }
+                exe_path = Some(PathBuf::from(val));
             }
             "--no-auto-sync-deletes" => {
                 cli_auto_sync_deletes = Some(false);
@@ -353,11 +501,23 @@ where
             "sync-deletes" if subcommand.is_none() => {
                 subcommand = Some("sync-deletes".to_string());
             }
+            "watch-deletes" if subcommand.is_none() => {
+                subcommand = Some("watch-deletes".to_string());
+            }
+            "autostart" if subcommand.is_none() => {
+                subcommand = Some("autostart".to_string());
+            }
+            "install" | "uninstall" | "status"
+                if subcommand.as_deref() == Some("autostart") && autostart_subaction.is_none() =>
+            {
+                autostart_subaction = Some(tok.to_string());
+            }
             other => {
                 if let Some((flag, val)) = other.split_once('=') {
                     match flag {
                         "--approval-mode" => approval_mode = Some(val.to_string()),
                         "--cdp-url" => cli_cdp_url = Some(val.to_string()),
+                        "--port" => cli_port = Some(parse_port(val)?),
                         "--delivery-mode" => delivery_mode = DeliveryMode::parse(val)?,
                         "--default-model" => cli_default_model = Some(ModelChoice::parse(val)?),
                         "--session-mode" => cli_session_mode = Some(SessionMode::parse(val)?),
@@ -370,9 +530,37 @@ where
                         "--url" => launch_url = val.to_string(),
                         "--orca-db" => orca_db_path = Some(PathBuf::from(val)),
                         "--grace-secs" => {
-                            grace_secs = val
+                            cli_grace_secs = Some(
+                                val.parse::<u64>()
+                                    .map_err(|_| format!("Invalid --grace-secs value '{}'", val))?,
+                            );
+                        }
+                        "--debounce-ms" => {
+                            debounce_ms = val
                                 .parse::<u64>()
-                                .map_err(|_| format!("Invalid --grace-secs value '{}'", val))?;
+                                .map_err(|_| format!("Invalid --debounce-ms value '{}'", val))?;
+                        }
+                        "--fallback-interval-secs" => {
+                            fallback_interval_secs = val.parse::<u64>().map_err(|_| {
+                                format!("Invalid --fallback-interval-secs value '{}'", val)
+                            })?;
+                        }
+                        "--delay-secs" => {
+                            delay_secs = val
+                                .parse::<u64>()
+                                .map_err(|_| format!("Invalid --delay-secs value '{}'", val))?;
+                        }
+                        "--task-name" => {
+                            if val.trim().is_empty() {
+                                return Err("Invalid --task-name: must not be empty".to_string());
+                            }
+                            task_name = val.to_string();
+                        }
+                        "--exe-path" => {
+                            if val.trim().is_empty() {
+                                return Err("Invalid --exe-path: must not be empty".to_string());
+                            }
+                            exe_path = Some(PathBuf::from(val));
                         }
                         "--limit" => {
                             history_limit = val
@@ -421,15 +609,27 @@ where
                     );
                     if i + 1 < tokens.len()
                         && !tokens[i + 1].starts_with('-')
-                        && tokens[i + 1] != "launch-chrome"
-                        && tokens[i + 1] != "hide-chrome"
-                        && tokens[i + 1] != "show-chrome"
-                        && tokens[i + 1] != "doctor"
-                        && tokens[i + 1] != "usage"
-                        && tokens[i + 1] != "sync-deletes"
+                        && !matches!(
+                            tokens[i + 1].as_str(),
+                            "launch-chrome"
+                                | "hide-chrome"
+                                | "show-chrome"
+                                | "doctor"
+                                | "usage"
+                                | "sync-deletes"
+                                | "watch-deletes"
+                                | "autostart"
+                        )
                     {
                         i += 1;
                     }
+                } else if subcommand.as_deref() == Some("autostart")
+                    && autostart_subaction.is_none()
+                {
+                    return Err(format!(
+                        "Unknown autostart action '{}': expected 'install', 'uninstall', or 'status'",
+                        other
+                    ));
                 } else {
                     eprintln!(
                         "[gemini-web-acp] ignoring unknown positional arg: {}",
@@ -441,7 +641,11 @@ where
         i += 1;
     }
 
-    let cdp_url = resolve_cdp_url(cli_cdp_url.as_deref(), env_cdp.as_deref(), &data_dir);
+    let cdp_url = if let Some(port) = cli_port {
+        format!("http://127.0.0.1:{}", port)
+    } else {
+        resolve_cdp_url(cli_cdp_url.as_deref(), env_cdp.as_deref(), &data_dir)
+    };
     let max_open_tabs = resolve_max_open_tabs(cli_max_tabs, env_max_tabs, &data_dir);
     let default_model = resolve_default_model(cli_default_model, env_model, &data_dir);
     let default_session_mode =
@@ -452,6 +656,7 @@ where
         resolve_turn_idle_timeout_secs(cli_turn_idle_timeout_secs, env_turn_idle_timeout, &data_dir);
     let auto_sync_deletes =
         resolve_auto_sync_deletes(cli_auto_sync_deletes, env_auto_sync_deletes, &data_dir);
+    let grace_secs = resolve_sync_delete_grace_secs(cli_grace_secs, env_grace_secs, &data_dir);
 
     match subcommand.as_deref() {
         Some("launch-chrome") => Ok(Command::LaunchChrome(LaunchChromeArgs {
@@ -499,6 +704,58 @@ where
             history: history_flag,
             limit: history_limit,
         })),
+        Some("watch-deletes") => Ok(Command::WatchDeletes(WatchDeletesArgs {
+            cdp_url,
+            selectors_path,
+            data_dir,
+            orca_db_path,
+            grace_secs,
+            debounce_ms,
+            fallback_interval_secs,
+            ensure_chrome,
+            background,
+        })),
+        Some("autostart") => {
+            let port = resolve_autostart_port(
+                cli_port,
+                cli_cdp_url.as_deref(),
+                env_cdp.as_deref(),
+                &data_dir,
+            );
+            let action = match autostart_subaction.as_deref() {
+                Some("install") => AutostartAction::Install(AutostartInstallArgs {
+                    data_dir,
+                    port,
+                    delay_secs,
+                    no_watch_deletes,
+                    task_name,
+                    exe_path,
+                }),
+                Some("uninstall") => AutostartAction::Uninstall(AutostartUninstallArgs {
+                    data_dir,
+                    task_name,
+                }),
+                Some("status") => AutostartAction::Status(AutostartStatusArgs {
+                    data_dir,
+                    task_name,
+                    port,
+                    json: json_flag,
+                }),
+                None => {
+                    return Err(
+                        "Missing autostart action: expected 'install', 'uninstall', or 'status' (run 'gemini-web-acp autostart --help')"
+                            .to_string(),
+                    );
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "Unknown autostart action '{}': expected 'install', 'uninstall', or 'status'",
+                        other
+                    ));
+                }
+            };
+            Ok(Command::Autostart(AutostartArgs { action }))
+        }
         _ => {
             let _ = acp_flag;
             Ok(Command::Acp(AcpArgs {
@@ -532,6 +789,77 @@ fn next_val(tokens: &[String], i: &mut usize, flag: &str) -> Result<String, Stri
     Ok(tokens[*i].clone())
 }
 
+pub fn help_text_for(topic: Option<&str>) -> &'static str {
+    match topic {
+        Some("watch-deletes") => WATCH_DELETES_HELP,
+        Some("autostart") => AUTOSTART_HELP,
+        Some("sync-deletes") => SYNC_DELETES_HELP,
+        _ => help_text(),
+    }
+}
+
+const WATCH_DELETES_HELP: &str = r#"gemini-web-acp watch-deletes - Watch Orca's SQLite DB and sync deleted chats to Gemini Web
+
+USAGE:
+  gemini-web-acp watch-deletes [OPTIONS]
+
+OPTIONS:
+  -h, --help                         Print this help message
+      --grace-secs <SECS>            Grace window for confirmed missing sessions (default: 15)
+      --debounce-ms <MS>             Debounce window coalescing SQLite writes (default: 3000)
+      --fallback-interval-secs <N>   Periodic fallback sweep interval; 0 disables (default: 300)
+      --ensure-chrome                Probe CDP on startup; if offline, launch dedicated Chrome in --background
+      --background                   Re-spawn detached with no console window and exit 0 (idempotent)
+      --orca-db <PATH>               Override Orca agent-session-domain.db path (env: GEMINI_WEB_ACP_ORCA_DB)
+      --port <PORT>                  Chrome CDP port on 127.0.0.1 (overrides --cdp-url/config.json)
+      --cdp-url <URL>                Chrome CDP HTTP URL (default: from config.json or http://127.0.0.1:9222)
+      --data-dir <PATH>              Persistent state directory (default: %LOCALAPPDATA%\gemini-web-acp)
+      --selectors <PATH>             Override DOM selectors JSON file
+"#;
+
+const AUTOSTART_HELP: &str = r#"gemini-web-acp autostart - Manage silent logon autostart for Chrome CDP and watch-deletes
+
+USAGE:
+  gemini-web-acp autostart install [OPTIONS]
+  gemini-web-acp autostart uninstall [--task-name <NAME>] [--data-dir <PATH>]
+  gemini-web-acp autostart status [--task-name <NAME>] [--port <PORT>] [--json] [--data-dir <PATH>]
+
+ACTIONS:
+  install                            Generate silent launcher scripts and register logon Scheduled Task (Windows)
+  uninstall                          Unregister Scheduled Task (idempotent) and remove generated launcher scripts
+  status                             Show task state, launcher files, live CDP reachability, and watch-deletes state
+
+OPTIONS:
+  -h, --help                         Print this help message
+      --port <PORT>                  Dedicated Chrome CDP port (default: config.json port or 9223)
+      --delay-secs <SECS>            Logon trigger delay in seconds (default: 8)
+      --no-watch-deletes             Only autostart dedicated Chrome; skip launching watch-deletes
+      --task-name <NAME>             Windows Scheduled Task name (default: Orca-GeminiWeb-Autostart)
+      --exe-path <PATH>              Override gemini-web-acp executable path (default: current exe)
+      --data-dir <PATH>              Persistent state directory (default: %LOCALAPPDATA%\gemini-web-acp)
+      --json                         (status) Output machine-readable JSON
+"#;
+
+const SYNC_DELETES_HELP: &str = r#"gemini-web-acp sync-deletes - Reconcile deleted Orca sessions or inspect delete audit history
+
+USAGE:
+  gemini-web-acp sync-deletes [--dry-run] [--json] [--grace-secs <SECS>] [OPTIONS]
+  gemini-web-acp sync-deletes --history [--limit <N>] [--json] [--data-dir <PATH>]
+
+OPTIONS:
+  -h, --help                         Print this help message
+      --dry-run                      Report candidates without deleting or writing audit records
+      --grace-secs <SECS>            Grace window for confirmed missing sessions (default: 15)
+      --orca-db <PATH>               Override Orca agent-session-domain.db path (env: GEMINI_WEB_ACP_ORCA_DB)
+      --history                      Read-only view of persistent delete audit log (sync-deletes.jsonl)
+      --limit <N>                    Number of recent audit records to show with --history (default: 20)
+      --json                         Output machine-readable JSON
+      --port <PORT>                  Chrome CDP port on 127.0.0.1
+      --cdp-url <URL>                Chrome CDP HTTP URL (default: from config.json or http://127.0.0.1:9222)
+      --data-dir <PATH>              Persistent state directory (default: %LOCALAPPDATA%\gemini-web-acp)
+      --selectors <PATH>             Override DOM selectors JSON file
+"#;
+
 pub fn help_text() -> &'static str {
     r#"gemini-web-acp - Wrap Gemini Web as an ACP v1 stdio JSON-RPC 2.0 agent
 
@@ -544,14 +872,17 @@ USAGE:
   gemini-web-acp usage [--json] [--cached] [OPTIONS]
   gemini-web-acp sync-deletes [--dry-run] [--json] [--grace-secs <SECS>] [OPTIONS]
   gemini-web-acp sync-deletes --history [--limit <N>] [--json] [OPTIONS]
+  gemini-web-acp watch-deletes [--background] [--ensure-chrome] [OPTIONS]
+  gemini-web-acp autostart <install|uninstall|status> [OPTIONS]
   gemini-web-acp --version
 
 OPTIONS:
   -V, --version                     Print Orca-compatible version string
-  -h, --help                        Print this help message
+  -h, --help                        Print this help message (use `<subcommand> --help` for details)
       --acp                         Run ACP v1 stdio JSON-RPC 2.0 server
       --approval-mode <MODE>        Accepted for Orca compatibility (ignored)
       --cdp-url <URL>               Chrome CDP HTTP URL (default: http://127.0.0.1:9222, env: GEMINI_WEB_ACP_CDP_URL)
+      --port <PORT>                 Chrome CDP port on 127.0.0.1
       --delivery-mode <stream|final> Output delivery mode (default: stream, env: GEMINI_WEB_ACP_DELIVERY_MODE)
       --default-model <helium|neon|carbon> Default Gemini Web model (default: neon, env: GEMINI_WEB_ACP_DEFAULT_MODEL)
       --session-mode <task|chat>    Default Gemini Web conversation mode for new chats (default: task, env: GEMINI_WEB_ACP_SESSION_MODE)
@@ -559,12 +890,13 @@ OPTIONS:
       --workspace-contexts <PATH>   Optional workspace context rules JSON (env: GEMINI_WEB_ACP_WORKSPACE_CONTEXTS)
       --no-workspace-context        Disable all workspace context & per-turn prefix injection
                                     (env defaults: GEMINI_WEB_ACP_BRIDGE_NODE, GEMINI_WEB_ACP_PER_TURN_PREFIX)
-      --data-dir <PATH>             Persistent data directory (default: %LOCALAPPDATA%\gemini-web-acp)
-      --background                  (launch-chrome) Hide dedicated Chrome off-taskbar once CDP is ready
+      --data-dir <PATH>             Persistent data directory (default: %LOCALAPPDATA%\gemini-web-acp, env: GEMINI_WEB_ACP_DATA_DIR)
+      --background                  (launch-chrome / watch-deletes) Run in background without console/taskbar window
       --no-auto-launch              Disable automatic background Chrome launch (env: GEMINI_WEB_ACP_AUTO_LAUNCH=0)
       --turn-timeout-secs <SECS>      Max total seconds per turn (default: 3600, env: GEMINI_WEB_ACP_TURN_TIMEOUT_SECS)
       --turn-idle-timeout-secs <SECS> Max idle seconds without new progress; 0 disables (default: 600, env: GEMINI_WEB_ACP_TURN_IDLE_TIMEOUT_SECS)
       --max-open-tabs <N>           Max managed Gemini tabs before LRU recycling (default: 6, env: GEMINI_WEB_ACP_MAX_OPEN_TABS)
+      --grace-secs <SECS>           (sync-deletes / watch-deletes) Grace window for confirmed sessions (default: 15)
       --history                     (sync-deletes) Read-only view of persistent delete audit log (sync-deletes.jsonl)
       --limit <N>                   (sync-deletes --history) Number of recent audit records to show (default: 20)
       --mock                        Run built-in mock backend without Chrome
@@ -576,5 +908,7 @@ SUBCOMMANDS:
   doctor                            Check Chrome CDP connectivity, tabs, and login state
   usage                             Fetch (or read --cached) Gemini Web usage limits (--json)
   sync-deletes                      Reconcile deleted Orca sessions or inspect audit log (--dry-run, --history, --limit, --json)
+  watch-deletes                     Watch Orca's SQLite DB and sync deleted chats in near real time
+  autostart                         Install, uninstall, or inspect silent logon autostart (Chrome + watch-deletes)
 "#
 }

@@ -25,6 +25,7 @@ pub enum DeleteTrigger {
     AcpSessionDelete,
     AutoSyncDeletes,
     CliSyncDeletes,
+    WatchDeletes,
 }
 
 impl DeleteTrigger {
@@ -33,6 +34,7 @@ impl DeleteTrigger {
             DeleteTrigger::AcpSessionDelete => "acp_session_delete",
             DeleteTrigger::AutoSyncDeletes => "auto_sync_deletes",
             DeleteTrigger::CliSyncDeletes => "cli_sync_deletes",
+            DeleteTrigger::WatchDeletes => "watch_deletes",
         }
     }
 }

@@ -59,6 +59,50 @@ impl FileLock {
         }
     }
 
+    pub fn try_acquire(path: impl Into<PathBuf>) -> Result<Option<Self>, String> {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed to create lock directory '{}': {}",
+                    parent.display(),
+                    e
+                )
+            })?;
+        }
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&path)
+            .map_err(|e| format!("Failed to open lock file '{}': {}", path.display(), e))?;
+
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file, path })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(format!(
+                "Failed to acquire OS lock '{}': {}",
+                path.display(),
+                e
+            )),
+        }
+    }
+
+    /// Non-blocking probe reporting whether an OS lock is currently held on `path`.
+    /// Never creates the lock file if it does not already exist.
+    pub fn is_locked(path: &Path) -> bool {
+        let file = match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        match file.try_lock() {
+            Ok(()) => false,
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Error(_)) => false,
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

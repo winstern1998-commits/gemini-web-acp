@@ -195,6 +195,33 @@ impl SessionStore {
         Ok(Some(updated))
     }
 
+    /// Atomically mark `orca_confirmed_present = true` for `session_id` without advancing
+    /// `updated_at_secs`, returning `Ok(true)` if the flag transitioned from `false` to `true`.
+    pub fn mark_orca_confirmed_present(&self, session_id: &str) -> Result<bool, String> {
+        validate_session_id(session_id)?;
+        let _lock = FileLock::acquire(self.lock_path(), Duration::from_secs(5))?;
+        let mut index = self.read_index_unlocked()?;
+        if !index.sessions.contains_key(session_id) {
+            let legacy_path = self.sessions_dir.join(format!("{}.json", session_id));
+            if legacy_path.exists() {
+                if let Ok(raw) = std::fs::read_to_string(&legacy_path) {
+                    if let Ok(rec) = serde_json::from_str::<SessionRecord>(&raw) {
+                        index.sessions.insert(session_id.to_string(), rec);
+                    }
+                }
+            }
+        }
+        let Some(rec) = index.sessions.get_mut(session_id) else {
+            return Ok(false);
+        };
+        if rec.orca_confirmed_present {
+            return Ok(false);
+        }
+        rec.orca_confirmed_present = true;
+        self.write_index_unlocked(&index)?;
+        Ok(true)
+    }
+
     /// Atomically remove a session from `<data_dir>/sessions.json` (and any legacy per-session file).
     pub fn delete(&self, session_id: &str) -> Result<Option<SessionRecord>, String> {
         validate_session_id(session_id)?;

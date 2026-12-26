@@ -1,5 +1,5 @@
 use crate::cli::SyncDeletesArgs;
-use crate::config::DeliveryMode;
+use crate::config::{resolve_sync_delete_grace_secs, DeliveryMode};
 use crate::delete_audit::{
     extract_title_preview, format_audit_history, DeleteAuditLogger, DeleteAuditRecord,
     DeleteTrigger, DEFAULT_HISTORY_LIMIT,
@@ -18,12 +18,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
 
-/// Default grace period (5 minutes) before a session missing from Orca's store
+/// Default grace period (15 seconds) before a confirmed session missing from Orca's store
 /// becomes eligible for Gemini Web deletion.
-pub const DEFAULT_SYNC_DELETE_GRACE_SECS: u64 = 300;
+pub const DEFAULT_SYNC_DELETE_GRACE_SECS: u64 = 15;
 
 /// Default minimum interval (5 minutes) between automatic background reconciliations.
 pub const DEFAULT_BACKGROUND_SYNC_INTERVAL_SECS: u64 = 300;
+
+/// Cross-process execution lock filename serializing delete reconciliation runs
+/// across `watch-deletes`, ACP `auto_sync_deletes`, and CLI `sync-deletes`.
+pub const SYNC_DELETES_RUN_LOCK_FILE: &str = "sync-deletes-run.lock";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeleteCandidate {
@@ -45,6 +49,9 @@ pub struct SyncDeletesPlan {
     pub skipped_within_grace: usize,
     pub skipped_unconfirmed_present: usize,
     pub skipped_shared_chat_id: usize,
+    /// Minimum remaining grace seconds among confirmed, non-shared sessions that are
+    /// missing from Orca and skipped solely due to still being inside `grace_secs`.
+    pub next_grace_retry_secs: Option<u64>,
     pub aborted_reason: Option<String>,
 }
 
@@ -83,6 +90,8 @@ pub struct SyncDeletesReport {
     pub skipped_within_grace: usize,
     pub skipped_unconfirmed_present: usize,
     pub skipped_shared_chat_id: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_grace_retry_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aborted_reason: Option<String>,
 }
@@ -186,8 +195,16 @@ pub fn plan_sync_deletes(
         }
 
         let last_activity = rec.updated_at_secs.max(rec.created_at_secs);
-        if now.saturating_sub(last_activity) < grace_secs {
+        let elapsed = now.saturating_sub(last_activity);
+        if elapsed < grace_secs {
             plan.skipped_within_grace += 1;
+            if rec.orca_confirmed_present && !protected_chat_ids.contains(&chat_id) {
+                let remaining = grace_secs.saturating_sub(elapsed);
+                plan.next_grace_retry_secs = Some(match plan.next_grace_retry_secs {
+                    Some(cur) => cur.min(remaining),
+                    None => remaining,
+                });
+            }
             continue;
         }
 
@@ -297,6 +314,67 @@ pub fn query_orca_session_ids(db_path: &Path) -> Result<HashSet<String>, String>
         ));
     }
     Ok(ids)
+}
+
+/// Fast, strictly read-only single-row check verifying whether `orca_session_id` exists in
+/// Orca's `agent-session-domain.db` (`SELECT 1 FROM agent_session_records WHERE session_id = ?1 LIMIT 1`).
+///
+/// Returns `Ok(true)` if present, `Ok(false)` if absent, or `Err(...)` if the DB is missing/unreadable.
+pub fn check_orca_session_exists(db_path: &Path, orca_session_id: &str) -> Result<bool, String> {
+    let trimmed = orca_session_id.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    if !db_path.is_file() {
+        return Err(format!(
+            "Orca session DB not found at '{}'",
+            db_path.display()
+        ));
+    }
+    check_orca_session_exists_platform(db_path, trimmed)
+}
+
+/// Fail-open instant presence confirmation helper.
+///
+/// Given a session that already has a non-empty `orca_session_id` and `conversation_url`,
+/// verifies that exact `orca_session_id` in Orca's SQLite DB and immediately sets
+/// `orca_confirmed_present = true` in `SessionStore`. Never blocks or fails callers on DB errors.
+pub fn confirm_session_presence_now(
+    store: &SessionStore,
+    session_id: &str,
+    orca_session_id: &str,
+    orca_db_override: Option<&Path>,
+) -> bool {
+    let trimmed = orca_session_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(db_path) = resolve_orca_db_path(orca_db_override) else {
+        return false;
+    };
+    if !db_path.is_file() {
+        return false;
+    }
+    match check_orca_session_exists(&db_path, trimmed) {
+        Ok(true) => match store.mark_orca_confirmed_present(session_id) {
+            Ok(changed) => changed,
+            Err(e) => {
+                eprintln!(
+                    "[gemini-web-acp] warning: confirmed Orca session '{}' but failed updating sessions.json: {}",
+                    trimmed, e
+                );
+                false
+            }
+        },
+        Ok(false) => false,
+        Err(e) => {
+            eprintln!(
+                "[gemini-web-acp] warning: instant Orca presence check failed (fail-open) for '{}': {}",
+                trimmed, e
+            );
+            false
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -526,6 +604,230 @@ fn query_orca_session_ids_platform(db_path: &Path) -> Result<HashSet<String>, St
     Ok(ids)
 }
 
+#[cfg(windows)]
+fn check_orca_session_exists_platform(db_path: &Path, orca_session_id: &str) -> Result<bool, String> {
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_int, c_void};
+
+    const SQLITE_OK: c_int = 0;
+    const SQLITE_ROW: c_int = 100;
+    const SQLITE_DONE: c_int = 101;
+    const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
+    const SQLITE_OPEN_URI: c_int = 0x0000_0040;
+
+    type Sqlite3OpenV2 = unsafe extern "C" fn(
+        filename: *const c_char,
+        pp_db: *mut *mut c_void,
+        flags: c_int,
+        z_vfs: *const c_char,
+    ) -> c_int;
+    type Sqlite3BusyTimeout = unsafe extern "C" fn(db: *mut c_void, ms: c_int) -> c_int;
+    type Sqlite3PrepareV2 = unsafe extern "C" fn(
+        db: *mut c_void,
+        z_sql: *const c_char,
+        n_byte: c_int,
+        pp_stmt: *mut *mut c_void,
+        pz_tail: *mut *const c_char,
+    ) -> c_int;
+    type Sqlite3BindText = unsafe extern "C" fn(
+        stmt: *mut c_void,
+        idx: c_int,
+        val: *const c_char,
+        n_bytes: c_int,
+        destructor: isize,
+    ) -> c_int;
+    type Sqlite3Step = unsafe extern "C" fn(stmt: *mut c_void) -> c_int;
+    type Sqlite3Finalize = unsafe extern "C" fn(stmt: *mut c_void) -> c_int;
+    type Sqlite3Close = unsafe extern "C" fn(db: *mut c_void) -> c_int;
+    type Sqlite3Errmsg = unsafe extern "C" fn(db: *mut c_void) -> *const c_char;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    unsafe {
+        let dll_name = CString::new("winsqlite3.dll").unwrap();
+        let hmod = LoadLibraryA(dll_name.as_ptr());
+        if hmod.is_null() {
+            return Err("Failed to load Windows built-in winsqlite3.dll".to_string());
+        }
+        struct DllGuard(*mut c_void);
+        impl Drop for DllGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    FreeLibrary(self.0);
+                }
+            }
+        }
+        let _dll_guard = DllGuard(hmod);
+
+        macro_rules! load_sym {
+            ($name:literal, $ty:ty) => {{
+                let cname = CString::new($name).unwrap();
+                let ptr = GetProcAddress(hmod, cname.as_ptr());
+                if ptr.is_null() {
+                    return Err(format!("winsqlite3.dll missing symbol '{}'", $name));
+                }
+                std::mem::transmute::<*mut c_void, $ty>(ptr)
+            }};
+        }
+
+        let sqlite3_open_v2: Sqlite3OpenV2 = load_sym!("sqlite3_open_v2", Sqlite3OpenV2);
+        let sqlite3_busy_timeout: Sqlite3BusyTimeout =
+            load_sym!("sqlite3_busy_timeout", Sqlite3BusyTimeout);
+        let sqlite3_prepare_v2: Sqlite3PrepareV2 =
+            load_sym!("sqlite3_prepare_v2", Sqlite3PrepareV2);
+        let sqlite3_bind_text: Sqlite3BindText = load_sym!("sqlite3_bind_text", Sqlite3BindText);
+        let sqlite3_step: Sqlite3Step = load_sym!("sqlite3_step", Sqlite3Step);
+        let sqlite3_finalize: Sqlite3Finalize = load_sym!("sqlite3_finalize", Sqlite3Finalize);
+        let sqlite3_close: Sqlite3Close = load_sym!("sqlite3_close", Sqlite3Close);
+        let sqlite3_errmsg: Sqlite3Errmsg = load_sym!("sqlite3_errmsg", Sqlite3Errmsg);
+
+        let uri = encode_sqlite_uri_path(db_path);
+        let c_uri = CString::new(uri)
+            .map_err(|e| format!("Invalid Orca DB path '{}': {}", db_path.display(), e))?;
+
+        let mut db: *mut c_void = std::ptr::null_mut();
+        let rc = sqlite3_open_v2(
+            c_uri.as_ptr(),
+            &mut db,
+            SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
+            std::ptr::null(),
+        );
+        if rc != SQLITE_OK || db.is_null() {
+            let msg = if !db.is_null() {
+                let err = CStr::from_ptr(sqlite3_errmsg(db))
+                    .to_string_lossy()
+                    .into_owned();
+                sqlite3_close(db);
+                err
+            } else {
+                format!("sqlite3_open_v2 returned code {}", rc)
+            };
+            return Err(format!(
+                "Failed to open Orca DB '{}' read-only: {}",
+                db_path.display(),
+                msg
+            ));
+        }
+
+        struct DbGuard {
+            db: *mut c_void,
+            close: Sqlite3Close,
+        }
+        impl Drop for DbGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    (self.close)(self.db);
+                }
+            }
+        }
+        let _db_guard = DbGuard {
+            db,
+            close: sqlite3_close,
+        };
+
+        sqlite3_busy_timeout(db, 500);
+
+        let sql =
+            CString::new("SELECT 1 FROM agent_session_records WHERE session_id = ?1 LIMIT 1")
+                .unwrap();
+        let mut stmt: *mut c_void = std::ptr::null_mut();
+        let prep_rc = sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut());
+        if prep_rc != SQLITE_OK || stmt.is_null() {
+            let err = CStr::from_ptr(sqlite3_errmsg(db))
+                .to_string_lossy()
+                .into_owned();
+            return Err(format!(
+                "Failed to prepare presence query in '{}': {}",
+                db_path.display(),
+                err
+            ));
+        }
+
+        struct StmtGuard {
+            stmt: *mut c_void,
+            finalize: Sqlite3Finalize,
+        }
+        impl Drop for StmtGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    (self.finalize)(self.stmt);
+                }
+            }
+        }
+        let _stmt_guard = StmtGuard {
+            stmt,
+            finalize: sqlite3_finalize,
+        };
+
+        // SQLITE_TRANSIENT (-1) copies the bound string bytes safely
+        let bind_rc = sqlite3_bind_text(
+            stmt,
+            1,
+            orca_session_id.as_ptr() as *const c_char,
+            orca_session_id.len() as c_int,
+            -1isize,
+        );
+        if bind_rc != SQLITE_OK {
+            let err = CStr::from_ptr(sqlite3_errmsg(db))
+                .to_string_lossy()
+                .into_owned();
+            return Err(format!(
+                "Failed to bind session_id in '{}': {}",
+                db_path.display(),
+                err
+            ));
+        }
+
+        let step_rc = sqlite3_step(stmt);
+        if step_rc == SQLITE_ROW {
+            Ok(true)
+        } else if step_rc == SQLITE_DONE {
+            Ok(false)
+        } else {
+            let err = CStr::from_ptr(sqlite3_errmsg(db))
+                .to_string_lossy()
+                .into_owned();
+            Err(format!(
+                "SQLite step error checking presence in '{}': {} (rc={})",
+                db_path.display(),
+                err,
+                step_rc
+            ))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn check_orca_session_exists_platform(db_path: &Path, orca_session_id: &str) -> Result<bool, String> {
+    if orca_session_id.contains('\0') {
+        return Ok(false);
+    }
+    let escaped = orca_session_id.replace('\'', "''");
+    let query = format!(
+        "SELECT 1 FROM agent_session_records WHERE session_id = '{}' LIMIT 1;",
+        escaped
+    );
+    let out = std::process::Command::new("sqlite3")
+        .arg("-readonly")
+        .arg(db_path)
+        .arg(&query)
+        .output()
+        .map_err(|e| format!("Failed to invoke sqlite3 CLI: {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "sqlite3 exited with {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(!String::from_utf8_lossy(&out.stdout).trim().is_empty())
+}
+
 /// Run Orca -> Gemini Web delete reconciliation (CLI trigger by default).
 pub async fn execute_sync_deletes(
     args: &SyncDeletesArgs,
@@ -536,11 +838,39 @@ pub async fn execute_sync_deletes(
 }
 
 /// Run Orca -> Gemini Web delete reconciliation with an explicit audit `trigger`.
+/// Serializes live runs across processes via `sync-deletes-run.lock`.
 pub async fn execute_sync_deletes_with_trigger(
     args: &SyncDeletesArgs,
     extra_busy_sessions: &HashSet<String>,
     trigger: DeleteTrigger,
 ) -> Result<SyncDeletesReport, String> {
+    execute_sync_deletes_with_trigger_and_lock_timeout(
+        args,
+        extra_busy_sessions,
+        trigger,
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+/// Run Orca -> Gemini Web delete reconciliation with an explicit audit `trigger` and
+/// configurable cross-process execution lock wait timeout.
+pub async fn execute_sync_deletes_with_trigger_and_lock_timeout(
+    args: &SyncDeletesArgs,
+    extra_busy_sessions: &HashSet<String>,
+    trigger: DeleteTrigger,
+    lock_timeout: Duration,
+) -> Result<SyncDeletesReport, String> {
+    let _run_lock = if !args.dry_run {
+        let lock_path = args.data_dir.join(SYNC_DELETES_RUN_LOCK_FILE);
+        let lock = tokio::task::spawn_blocking(move || FileLock::acquire(lock_path, lock_timeout))
+            .await
+            .map_err(|e| format!("Sync-deletes lock task join error: {}", e))??;
+        Some(lock)
+    } else {
+        None
+    };
+
     let Some(orca_db_path) = resolve_orca_db_path(args.orca_db_path.as_deref()) else {
         return Err(
             "Could not resolve Orca agent-session-domain.db path (set --orca-db or GEMINI_WEB_ACP_ORCA_DB)"
@@ -609,6 +939,18 @@ where
     F: FnMut(String, String) -> Fut,
     Fut: Future<Output = Result<DeleteConversationOutcome, String>>,
 {
+    let _run_lock = if !args.dry_run {
+        let lock_path = args.data_dir.join(SYNC_DELETES_RUN_LOCK_FILE);
+        let lock = tokio::task::spawn_blocking(move || {
+            FileLock::acquire(lock_path, Duration::from_secs(5))
+        })
+        .await
+        .map_err(|e| format!("Sync-deletes lock task join error: {}", e))??;
+        Some(lock)
+    } else {
+        None
+    };
+
     let (store, sessions, plan, report) =
         prepare_sync_deletes_plan(args, orca_db_label, orca_ids, extra_busy_sessions)?;
 
@@ -653,9 +995,7 @@ fn prepare_sync_deletes_plan(
     let mut confirmed_present_marked = 0usize;
     if !args.dry_run {
         for sid in &plan.confirm_present_session_ids {
-            if let Ok(Some(_)) = store.update(sid, |r| {
-                r.orca_confirmed_present = true;
-            }) {
+            if let Ok(true) = store.mark_orca_confirmed_present(sid) {
                 confirmed_present_marked += 1;
             }
         }
@@ -677,6 +1017,7 @@ fn prepare_sync_deletes_plan(
         skipped_within_grace: plan.skipped_within_grace,
         skipped_unconfirmed_present: plan.skipped_unconfirmed_present,
         skipped_shared_chat_id: plan.skipped_shared_chat_id,
+        next_grace_retry_secs: plan.next_grace_retry_secs,
         aborted_reason: plan.aborted_reason.clone(),
     };
 
@@ -880,6 +1221,7 @@ pub async fn maybe_run_background_sync_deletes(
         return;
     }
 
+    let grace_secs = resolve_sync_delete_grace_secs(None, None, &data_dir);
     let args = SyncDeletesArgs {
         cdp_url,
         selectors_path,
@@ -887,15 +1229,16 @@ pub async fn maybe_run_background_sync_deletes(
         orca_db_path: None,
         dry_run: false,
         json: false,
-        grace_secs: DEFAULT_SYNC_DELETE_GRACE_SECS,
+        grace_secs,
         history: false,
         limit: DEFAULT_HISTORY_LIMIT,
     };
 
-    match execute_sync_deletes_with_trigger(
+    match execute_sync_deletes_with_trigger_and_lock_timeout(
         &args,
         &extra_busy_sessions,
         DeleteTrigger::AutoSyncDeletes,
+        Duration::from_millis(250),
     )
     .await
     {

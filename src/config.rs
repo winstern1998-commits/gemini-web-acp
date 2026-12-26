@@ -37,6 +37,8 @@ pub struct PersistedConfig {
     pub binary_path: Option<String>,
     #[serde(default = "default_true")]
     pub auto_sync_deletes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_delete_grace_secs: Option<u64>,
 }
 
 impl Default for PersistedConfig {
@@ -50,6 +52,7 @@ impl Default for PersistedConfig {
             turn_idle_timeout_secs: None,
             binary_path: None,
             auto_sync_deletes: true,
+            sync_delete_grace_secs: None,
         }
     }
 }
@@ -294,6 +297,30 @@ pub fn resolve_auto_sync_deletes(
         return cfg.auto_sync_deletes;
     }
     true
+}
+
+/// Resolve `sync_delete_grace_secs` with priority:
+/// 1. explicit `--grace-secs` CLI flag
+/// 2. `GEMINI_WEB_ACP_SYNC_DELETE_GRACE_SECS` environment variable
+/// 3. `<data_dir>/config.json` (`sync_delete_grace_secs`)
+/// 4. default `15` seconds
+pub fn resolve_sync_delete_grace_secs(
+    cli_val: Option<u64>,
+    env_val: Option<u64>,
+    data_dir: &Path,
+) -> u64 {
+    if let Some(v) = cli_val {
+        return v;
+    }
+    if let Some(v) = env_val {
+        return v;
+    }
+    if let Some(cfg) = load_persisted_config(data_dir) {
+        if let Some(v) = cfg.sync_delete_grace_secs {
+            return v;
+        }
+    }
+    crate::sync_deletes::DEFAULT_SYNC_DELETE_GRACE_SECS
 }
 
 /// Pick an available local TCP port for Chrome CDP.
@@ -626,6 +653,11 @@ pub struct AppConfig {
 }
 
 pub fn default_data_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("GEMINI_WEB_ACP_DATA_DIR") {
+        if !explicit.trim().is_empty() {
+            return PathBuf::from(explicit.trim());
+        }
+    }
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         if !local_app_data.trim().is_empty() {
             return PathBuf::from(local_app_data).join("gemini-web-acp");

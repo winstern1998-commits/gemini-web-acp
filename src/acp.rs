@@ -6,7 +6,8 @@ use crate::gemini_web::{
     extract_gemini_chat_id, DeleteConversationOutcome, GeminiError, GeminiWebManager,
 };
 use crate::sync_deletes::{
-    maybe_run_background_sync_deletes, DEFAULT_BACKGROUND_SYNC_INTERVAL_SECS,
+    confirm_session_presence_now, maybe_run_background_sync_deletes,
+    DEFAULT_BACKGROUND_SYNC_INTERVAL_SECS,
 };
 use crate::selectors::SelectorsConfig;
 use crate::session::{now_secs, SessionStore, TurnRecord};
@@ -1218,14 +1219,44 @@ impl AcpServer {
                         let store = Arc::clone(&store_for_url);
                         let sid = sid_for_url.clone();
                         tokio::spawn(async move {
-                            let s = store.lock().await;
-                            let _ = s.update(&sid, |r| {
-                                r.conversation_url = Some(new_url);
-                                if injected_first_turn_context {
-                                    r.context_injected = true;
-                                    r.context_deferred = false;
+                            let updated = {
+                                let s = store.lock().await;
+                                s.update(&sid, |r| {
+                                    r.conversation_url = Some(new_url);
+                                    if injected_first_turn_context {
+                                        r.context_injected = true;
+                                        r.context_deferred = false;
+                                    }
+                                })
+                                .ok()
+                                .flatten()
+                            };
+                            if let Some(rec) = updated {
+                                if !rec.orca_confirmed_present {
+                                    if let Some(orca_id) = rec
+                                        .orca_session_id
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                    {
+                                        let store_clone = {
+                                            let s = store.lock().await;
+                                            s.clone()
+                                        };
+                                        let sid_confirm = rec.session_id.clone();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            confirm_session_presence_now(
+                                                &store_clone,
+                                                &sid_confirm,
+                                                &orca_id,
+                                                None,
+                                            );
+                                        })
+                                        .await;
+                                    }
                                 }
-                            });
+                            }
                         });
                     },
                     move |card, mut perm_cancel_rx| {
@@ -1364,9 +1395,9 @@ impl AcpServer {
 
         match outcome {
             Ok(result) => {
-                {
+                let updated_rec = {
                     let store = self.store.lock().await;
-                    if let Err(e) = store.update(&session_id, |r| {
+                    match store.update(&session_id, |r| {
                         if injected_first_turn_context {
                             r.context_injected = true;
                             r.context_deferred = false;
@@ -1383,7 +1414,53 @@ impl AcpServer {
                             timestamp_secs: now_secs(),
                         });
                     }) {
-                        eprintln!("[gemini-web-acp] failed to save session history: {}", e);
+                        Ok(rec) => rec,
+                        Err(e) => {
+                            eprintln!("[gemini-web-acp] failed to save session history: {}", e);
+                            None
+                        }
+                    }
+                };
+
+                // Fast, fail-open instant confirmation against Orca's SQLite DB so short-lived
+                // sessions become eligible for delete sync right after their 15s grace window.
+                if let Some(rec) = updated_rec {
+                    let has_url = rec
+                        .conversation_url
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|u| !u.is_empty());
+                    let orca_id = rec
+                        .orca_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let explicit_orca_db = std::env::var("GEMINI_WEB_ACP_ORCA_DB")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty());
+                    let allow_check = !self.config.mock || explicit_orca_db.is_some();
+
+                    if allow_check && has_url && !rec.orca_confirmed_present {
+                        if let Some(oid) = orca_id {
+                            let store_clone = {
+                                let s = self.store.lock().await;
+                                s.clone()
+                            };
+                            let sid_confirm = rec.session_id.clone();
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(1500),
+                                tokio::task::spawn_blocking(move || {
+                                    confirm_session_presence_now(
+                                        &store_clone,
+                                        &sid_confirm,
+                                        &oid,
+                                        None,
+                                    );
+                                }),
+                            )
+                            .await;
+                        }
                     }
                 }
 
