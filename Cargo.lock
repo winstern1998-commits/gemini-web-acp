@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "gemini-web-acp"
-version = "26.1226.1"
+version = "26.1226.2"
 dependencies = [
  "futures-util",
  "serde",

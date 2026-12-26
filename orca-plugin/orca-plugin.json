@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "gemini-web-usage",
   "name": "Gemini Web Usage",
-  "version": "26.1226.1",
+  "version": "26.1226.2",
   "description": "Displays Gemini Web 5-hour and weekly usage limits in Orca's status bar and sidebar panel via gemini-web-acp.",
   "repository": "https://github.com/winstern1998-commits/gemini-web-acp",
   "engines": {
