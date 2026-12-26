@@ -69,7 +69,8 @@ struct AsyncRpcClient {
 impl AsyncRpcClient {
     fn spawn(data_dir: &Path, mock_delay_ms: u64) -> Self {
         let mut cmd = Command::new(BIN);
-        cmd.arg("--acp")
+        cmd.env_remove("GEMINI_WEB_ACP_CDP_URL")
+            .arg("--acp")
             .arg("--approval-mode")
             .arg("default")
             .arg("--mock")

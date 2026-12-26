@@ -794,36 +794,53 @@ impl GeminiWebManager {
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<(String, CdpConnection, bool, BusyTabGuard), GeminiError> {
         let targets = cdp.list_targets().await.map_err(GeminiError::Transport)?;
-        let live_page_ids: HashSet<String> = targets
+        let mut live_page_ids: HashSet<String> = targets
             .iter()
             .filter(|t| t.target_type == "page")
             .map(|t| t.id.clone())
             .collect();
 
-        // Check in-memory mapping first, then cross-process managed-tabs.json
-        let existing_id = {
+        let in_memory_id = {
             let map = self.session_tabs.lock().await;
             map.get(session_id).cloned()
-        }
-        .or_else(|| {
-            self.tab_store
-                .find_live_tab_for_session(session_id, &live_page_ids)
-                .map(|t| t.target_id)
-        });
+        };
+        let managed_snapshot = self.tab_store.list();
+        let plan = crate::tab_pool::select_reusable_tab_for_session(
+            &targets,
+            &managed_snapshot,
+            session_id,
+            in_memory_id.as_deref(),
+            target_url,
+        );
 
-        if let Some(tid) = existing_id {
+        // Opportunistically close extra idle duplicates for the same chat_id and redundant bare /app tabs
+        // (guaranteed never to close busy tabs, the chosen tab, or the last remaining page tab).
+        let mut closed_extra: Vec<String> = Vec::new();
+        for dup_id in plan
+            .duplicate_chat_tabs_to_close
+            .iter()
+            .chain(plan.extra_bare_app_tabs_to_close.iter())
+        {
+            if live_page_ids.len() <= 1 {
+                break;
+            }
+            if cdp.close_tab(dup_id).await.is_ok() {
+                live_page_ids.remove(dup_id);
+                closed_extra.push(dup_id.clone());
+            }
+        }
+        if !closed_extra.is_empty() {
+            let _ = self.tab_store.remove_targets(&closed_extra);
+        }
+
+        if let Some(tid) = plan.reuse_target_id {
             if let Some(target) = targets.iter().find(|t| t.id == tid && t.target_type == "page") {
                 let mut conn = cdp
                     .connect_to_target(&tid)
                     .await
                     .map_err(GeminiError::Transport)?;
                 let mut navigated = false;
-                if is_conversation_url(target_url) && !target.url.starts_with(target_url) {
-                    conn.navigate(target_url)
-                        .await
-                        .map_err(GeminiError::Transport)?;
-                    navigated = true;
-                } else if !target.url.contains("gemini.google.com") {
+                if plan.needs_navigate {
                     conn.navigate(target_url)
                         .await
                         .map_err(GeminiError::Transport)?;
@@ -841,6 +858,37 @@ impl GeminiWebManager {
                     true,
                     Some(&live_page_ids),
                 );
+                // If adopting an unmanaged tab pushed managed count above max_open_tabs,
+                // evict oldest idle managed tabs (excluding this active tab).
+                let mut protected = HashSet::new();
+                protected.insert(tid.clone());
+                if let Ok(to_evict) = self.tab_store.plan_evictions_excluding(
+                    &live_page_ids,
+                    self.max_open_tabs,
+                    &protected,
+                    false,
+                ) {
+                    if !to_evict.is_empty() {
+                        eprintln!(
+                            "[gemini-web-acp] recycling {} oldest idle managed tab(s) (max_open_tabs={})",
+                            to_evict.len(),
+                            self.max_open_tabs
+                        );
+                        let mut closed = Vec::new();
+                        for old_tid in &to_evict {
+                            if live_page_ids.len() <= 1 {
+                                break;
+                            }
+                            if cdp.close_tab(old_tid).await.is_ok() {
+                                live_page_ids.remove(old_tid);
+                                closed.push(old_tid.clone());
+                            }
+                        }
+                        if !closed.is_empty() {
+                            let _ = self.tab_store.remove_targets(&closed);
+                        }
+                    }
+                }
                 let guard = BusyTabGuard {
                     tab_store: self.tab_store.clone(),
                     target_id: tid.clone(),
@@ -865,10 +913,19 @@ impl GeminiWebManager {
                     to_evict.len(),
                     self.max_open_tabs
                 );
+                let mut closed = Vec::new();
                 for old_tid in &to_evict {
-                    let _ = cdp.close_tab(old_tid).await;
+                    if live_page_ids.len() <= 1 {
+                        break;
+                    }
+                    if cdp.close_tab(old_tid).await.is_ok() {
+                        live_page_ids.remove(old_tid);
+                        closed.push(old_tid.clone());
+                    }
                 }
-                let _ = self.tab_store.remove_targets(&to_evict);
+                if !closed.is_empty() {
+                    let _ = self.tab_store.remove_targets(&closed);
+                }
             }
         }
 
@@ -876,6 +933,7 @@ impl GeminiWebManager {
             .create_tab(target_url)
             .await
             .map_err(GeminiError::Transport)?;
+        live_page_ids.insert(tid.clone());
         // Connect BEFORE marking busy=true so a connect_to_target failure never strands a busy tab
         let conn = match cdp.connect_to_target(&tid).await {
             Ok(c) => c,
@@ -3829,6 +3887,35 @@ pub fn extract_gemini_chat_id(url: &str) -> Option<String> {
 
 pub fn is_conversation_url(url: &str) -> bool {
     extract_gemini_chat_id(url).is_some()
+}
+
+/// Return true if `url` is a bare Gemini home / new-chat tab (e.g.
+/// `https://gemini.google.com/app` or `https://gemini.google.com/u/0/app`,
+/// with optional trailing slash/query/hash) and NOT a specific conversation
+/// (`/app/<chat_id>`, `/gem/<gem>/<chat_id>`) or `/usage`.
+pub fn is_bare_gemini_app_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !trimmed.contains("gemini.google.com") || extract_gemini_chat_id(trimmed).is_some() {
+        return false;
+    }
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or("");
+    let path_only = without_query.trim_end_matches('/');
+    if let Some(before_app) = path_only.strip_suffix("/app") {
+        if before_app.ends_with("gemini.google.com") {
+            return true;
+        }
+        if let Some(u_idx) = before_app.rfind("/u/") {
+            let host_part = &before_app[..u_idx];
+            let acct_part = &before_app[u_idx + 3..];
+            if host_part.ends_with("gemini.google.com")
+                && !acct_part.is_empty()
+                && acct_part.chars().all(|c| c.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn auth_required_error(url: &str, reason: &str) -> GeminiError {

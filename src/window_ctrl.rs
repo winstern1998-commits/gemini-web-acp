@@ -1,10 +1,14 @@
-use crate::cdp::{parse_http_host_port, CdpClient, CdpTarget};
+use crate::cdp::{CdpClient, CdpTarget};
 use crate::cli::ShowChromeArgs;
+use crate::config::resolve_max_open_tabs;
 use crate::gemini_web::{extract_gemini_chat_id, is_valid_gemini_chat_id};
 use crate::session::{load_sessions_readonly, SessionRecord};
 use crate::sync_deletes::{query_orca_session_activity_ms, resolve_orca_db_path};
+use crate::tab_pool::{
+    find_idle_bare_app_tab, plan_extra_bare_app_tabs_to_close, ManagedTabStore,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_WIN_X: i32 = 120;
@@ -203,8 +207,13 @@ pub struct WindowActionSummary {
 #[cfg(windows)]
 mod win32 {
     use super::*;
+    use crate::cdp::parse_http_host_port;
     use std::collections::HashSet;
+    use std::ffi::c_void;
+    use std::os::raw::c_char;
+    use std::os::windows::process::CommandExt;
     use std::process::Command as StdCommand;
+    use std::time::Duration;
 
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
@@ -222,6 +231,7 @@ mod win32 {
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
     const SWP_NOSENDCHANGING: u32 = 0x0400;
     const GW_OWNER: u32 = 4;
     const SM_XVIRTUALSCREEN: i32 = 76;
@@ -229,6 +239,14 @@ mod win32 {
     const SM_CXVIRTUALSCREEN: i32 = 78;
     const SM_CYVIRTUALSCREEN: i32 = 79;
     const SPI_GETWORKAREA: u32 = 0x0030;
+    const ASFW_ANY: u32 = 0xFFFF_FFFF;
+    const INPUT_KEYBOARD: u32 = 1;
+    const VK_MENU: u16 = 0x12;
+    const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
 
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
@@ -238,6 +256,56 @@ mod win32 {
         right: i32,
         bottom: i32,
     }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MouseInput {
+        dx: i32,
+        dy: i32,
+        mouse_data: u32,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KeybdInput {
+        w_vk: u16,
+        w_scan: u16,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union InputUnion {
+        mi: MouseInput,
+        ki: KeybdInput,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Input {
+        input_type: u32,
+        u: InputUnion,
+    }
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+
+    type NtQueryInformationProcessFn = unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *mut u8,
+        u32,
+        *mut u32,
+    ) -> i32;
 
     #[link(name = "user32")]
     extern "system" {
@@ -266,6 +334,9 @@ mod win32 {
         fn SetForegroundWindow(hwnd: isize) -> i32;
         fn GetForegroundWindow() -> isize;
         fn BringWindowToTop(hwnd: isize) -> i32;
+        fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+        fn SwitchToThisWindow(hwnd: isize, f_alt_tab: i32);
+        fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
         fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn SystemParametersInfoW(
@@ -279,46 +350,127 @@ mod win32 {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentThreadId() -> u32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetModuleHandleA(lp_module_name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
     }
 
-    unsafe fn force_foreground_window(hwnd: isize) {
-        let fg = GetForegroundWindow();
-        if fg == hwnd {
-            return;
+    unsafe fn send_alt_key_event(key_up: bool) {
+        let mut flags = KEYEVENTF_EXTENDEDKEY;
+        if key_up {
+            flags |= KEYEVENTF_KEYUP;
         }
-        let cur_tid = GetCurrentThreadId();
-        let fg_tid = if fg != 0 {
-            GetWindowThreadProcessId(fg, std::ptr::null_mut())
-        } else {
-            0
+        let input = Input {
+            input_type: INPUT_KEYBOARD,
+            u: InputUnion {
+                ki: KeybdInput {
+                    w_vk: VK_MENU,
+                    w_scan: 0,
+                    dw_flags: flags,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
         };
-        let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+        SendInput(1, &input as *const Input, std::mem::size_of::<Input>() as i32);
+    }
 
-        let mut attached_fg = false;
-        let mut attached_target = false;
-        if fg_tid != 0 && fg_tid != cur_tid {
-            attached_fg = AttachThreadInput(cur_tid, fg_tid, 1) != 0;
-        }
-        if target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid {
-            attached_target = AttachThreadInput(cur_tid, target_tid, 1) != 0;
+    unsafe fn force_foreground_window(hwnd: isize) -> bool {
+        if GetForegroundWindow() == hwnd {
+            return true;
         }
 
-        BringWindowToTop(hwnd);
-        SetForegroundWindow(hwnd);
+        let mut target_pid: u32 = 0;
+        let target_tid = GetWindowThreadProcessId(hwnd, &mut target_pid as *mut u32);
+        if target_pid != 0 {
+            AllowSetForegroundWindow(target_pid);
+        }
+        AllowSetForegroundWindow(ASFW_ANY);
 
-        if GetForegroundWindow() != hwnd {
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+
+        for attempt in 0..3 {
+            let fg = GetForegroundWindow();
+            if fg == hwnd {
+                return true;
+            }
+
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if fg != 0 {
+                GetWindowThreadProcessId(fg, std::ptr::null_mut())
+            } else {
+                0
+            };
+
+            let mut attached_fg = false;
+            let mut attached_target = false;
+            if fg_tid != 0 && fg_tid != cur_tid {
+                attached_fg = AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            }
+            if target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid {
+                attached_target = AttachThreadInput(cur_tid, target_tid, 1) != 0;
+            }
+
             BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
+
+            if GetForegroundWindow() != hwnd {
+                // Bypass Windows foreground-lock timeout (e.g. SPI_GETFOREGROUNDLOCKTIMEOUT=2147483647)
+                // by dispatching a harmless synthetic Alt tap while raising & calling SetForegroundWindow
+                // BEFORE clearing HWND_TOPMOST -> HWND_NOTOPMOST.
+                send_alt_key_event(false);
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                BringWindowToTop(hwnd);
+                SwitchToThisWindow(hwnd, 1);
+                SetForegroundWindow(hwnd);
+                send_alt_key_event(true);
+
+                SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                if GetForegroundWindow() != hwnd {
+                    BringWindowToTop(hwnd);
+                    SetForegroundWindow(hwnd);
+                }
+            }
+
+            if attached_target {
+                AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
+                AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+
+            if GetForegroundWindow() == hwnd {
+                return true;
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
 
-        if attached_target {
-            AttachThreadInput(cur_tid, target_tid, 0);
-        }
-        if attached_fg {
-            AttachThreadInput(cur_tid, fg_tid, 0);
-        }
+        GetForegroundWindow() == hwnd
     }
 
     fn get_virtual_screen() -> WorkArea {
@@ -356,8 +508,130 @@ mod win32 {
         }
     }
 
+    fn read_process_cmdline_native(pid: u32) -> Option<String> {
+        unsafe {
+            let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr() as *const c_char);
+            if ntdll.is_null() {
+                return None;
+            }
+            let sym = GetProcAddress(
+                ntdll,
+                b"NtQueryInformationProcess\0".as_ptr() as *const c_char,
+            );
+            if sym.is_null() {
+                return None;
+            }
+            let nt_query: NtQueryInformationProcessFn = std::mem::transmute(sym);
+
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+
+            let word_size = std::mem::size_of::<usize>();
+            let mut buf: Vec<usize> = vec![0usize; 4096 / word_size];
+            let mut buf_bytes = buf.len() * word_size;
+            let mut ret_len: u32 = 0;
+            let mut status = nt_query(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr() as *mut u8,
+                buf_bytes as u32,
+                &mut ret_len as *mut u32,
+            );
+            if status < 0 && ret_len > buf_bytes as u32 && ret_len <= 1_048_576 {
+                let needed_bytes = ret_len as usize + 64;
+                let needed_words = needed_bytes.div_ceil(word_size);
+                buf.resize(needed_words, 0usize);
+                buf_bytes = buf.len() * word_size;
+                status = nt_query(
+                    handle,
+                    PROCESS_COMMAND_LINE_INFORMATION,
+                    buf.as_mut_ptr() as *mut u8,
+                    buf_bytes as u32,
+                    &mut ret_len as *mut u32,
+                );
+            }
+            CloseHandle(handle);
+
+            if status < 0 || buf_bytes < std::mem::size_of::<UnicodeString>() {
+                return None;
+            }
+
+            let us = std::ptr::read_unaligned(buf.as_ptr() as *const UnicodeString);
+            if us.buffer.is_null() || us.length == 0 || (us.length as usize) % 2 != 0 {
+                return None;
+            }
+
+            let base_addr = buf.as_ptr() as usize;
+            let end_addr = base_addr + buf_bytes;
+            let str_start = us.buffer as usize;
+            let str_bytes = us.length as usize;
+            if str_start < base_addr || str_start.saturating_add(str_bytes) > end_addr {
+                return None;
+            }
+
+            let offset = str_start - base_addr;
+            let raw_bytes = std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf_bytes);
+            let utf16_units: Vec<u16> = raw_bytes[offset..offset + str_bytes]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            Some(String::from_utf16_lossy(&utf16_units))
+        }
+    }
+
+    unsafe extern "system" fn collect_chrome_window_pids_cb(hwnd: isize, l_param: isize) -> i32 {
+        let pids = &mut *(l_param as *mut HashSet<u32>);
+        if GetWindow(hwnd, GW_OWNER) != 0 {
+            return 1;
+        }
+        let mut class_buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if len <= 0 {
+            return 1;
+        }
+        if String::from_utf16_lossy(&class_buf[..len as usize]) != "Chrome_WidgetWin_1" {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid as *mut u32);
+        if pid > 0 {
+            pids.insert(pid);
+        }
+        1
+    }
+
+    fn find_dedicated_browser_pids_native(port: u16, profile_dir: &Path) -> Vec<u32> {
+        let mut candidate_pids: HashSet<u32> = HashSet::new();
+        unsafe {
+            EnumWindows(
+                collect_chrome_window_pids_cb,
+                &mut candidate_pids as *mut HashSet<u32> as isize,
+            );
+        }
+        let mut matched: Vec<u32> = candidate_pids
+            .into_iter()
+            .filter(|&pid| {
+                read_process_cmdline_native(pid)
+                    .map(|cmd| matches_dedicated_browser_cmdline(&cmd, port, profile_dir))
+                    .unwrap_or(false)
+            })
+            .collect();
+        matched.sort_unstable();
+        matched
+    }
+
     fn find_dedicated_browser_pids(port: u16, profile_dir: &Path) -> Result<Vec<u32>, String> {
+        // Fast, zero-subprocess Win32 path (~1ms, no console flash or PowerShell startup overhead)
+        let native_pids = find_dedicated_browser_pids_native(port, profile_dir);
+        if !native_pids.is_empty() {
+            return Ok(native_pids);
+        }
+
+        // Fallback to hidden PowerShell CIM query (with CREATE_NO_WINDOW so no console ever flashes)
         let output = StdCommand::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -465,6 +739,18 @@ mod win32 {
             y: r.top,
             width: r.right - r.left,
             height: r.bottom - r.top,
+        }
+    }
+
+    pub fn raise_chrome_windows_foreground(pids: &[u32]) {
+        if pids.is_empty() {
+            return;
+        }
+        let hwnds = find_target_hwnds(pids);
+        for &hwnd in &hwnds {
+            unsafe {
+                let _ = force_foreground_window(hwnd);
+            }
         }
     }
 
@@ -590,11 +876,12 @@ mod win32 {
             unsafe {
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                 let is_hidden_style = (ex & WS_EX_TOOLWINDOW) != 0;
+                // Check IsIconic BEFORE any ShowWindow call so minimized windows are restored cleanly
                 let iconic = IsIconic(hwnd) != 0;
                 let cur_rect = read_window_rect(hwnd);
                 let on_screen = is_rect_on_screen(cur_rect, virtual_screen);
 
-                if is_hidden_style || !on_screen {
+                if is_hidden_style {
                     any_was_hidden = true;
                     ShowWindow(hwnd, SW_HIDE);
                     let new_ex = (ex & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
@@ -606,21 +893,56 @@ mod win32 {
                         restored.y,
                         restored.width,
                         restored.height,
-                        SWP_FRAMECHANGED,
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                     );
                     ShowWindow(hwnd, if iconic { SW_RESTORE } else { SW_SHOWNORMAL });
+                    // Re-apply SetWindowPos AFTER ShowWindow so Chromium cannot snap back to
+                    // off-screen placement (e.g. (2120, 0))
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOP,
+                        restored.x,
+                        restored.y,
+                        restored.width,
+                        restored.height,
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
                 } else if iconic {
                     ShowWindow(hwnd, SW_RESTORE);
-                    if idx == 0 {
-                        final_rect = read_window_rect(hwnd);
+                    let after_rect = read_window_rect(hwnd);
+                    if !is_rect_on_screen(after_rect, virtual_screen) {
+                        any_was_hidden = true;
+                        SetWindowPos(
+                            hwnd,
+                            HWND_TOP,
+                            restored.x,
+                            restored.y,
+                            restored.width,
+                            restored.height,
+                            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                        );
+                    } else if idx == 0 {
+                        final_rect = after_rect;
                     }
+                } else if !on_screen {
+                    any_was_hidden = true;
+                    ShowWindow(hwnd, SW_SHOWNORMAL);
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOP,
+                        restored.x,
+                        restored.y,
+                        restored.width,
+                        restored.height,
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
                 } else {
                     ShowWindow(hwnd, SW_SHOW);
                     if idx == 0 {
                         final_rect = cur_rect;
                     }
                 }
-                force_foreground_window(hwnd);
+                let _ = force_foreground_window(hwnd);
             }
         }
 
@@ -640,6 +962,11 @@ mod win32 {
             target_rect: final_rect,
         })
     }
+
+    #[cfg(test)]
+    pub(super) fn win32_input_struct_size() -> usize {
+        std::mem::size_of::<Input>()
+    }
 }
 
 #[cfg(windows)]
@@ -652,6 +979,11 @@ pub fn show_chrome_windows(cdp_url: &str, data_dir: &Path) -> Result<WindowActio
     win32::show_chrome_windows(cdp_url, data_dir)
 }
 
+#[cfg(windows)]
+fn raise_chrome_windows_foreground(pids: &[u32]) {
+    win32::raise_chrome_windows_foreground(pids);
+}
+
 #[cfg(not(windows))]
 pub fn hide_chrome_windows(_cdp_url: &str, _data_dir: &Path) -> Result<WindowActionSummary, String> {
     Err("hide-chrome is only supported on Windows".to_string())
@@ -661,6 +993,9 @@ pub fn hide_chrome_windows(_cdp_url: &str, _data_dir: &Path) -> Result<WindowAct
 pub fn show_chrome_windows(_cdp_url: &str, _data_dir: &Path) -> Result<WindowActionSummary, String> {
     Err("show-chrome is only supported on Windows".to_string())
 }
+
+#[cfg(not(windows))]
+fn raise_chrome_windows_foreground(_pids: &[u32]) {}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -932,6 +1267,167 @@ pub async fn activate_or_open_cdp_tab(
     Ok((ShowChromeTabAction::Opened, new_target_id))
 }
 
+/// Activate an existing matching Gemini Web tab via CDP, or reuse an idle bare `/app` tab /
+/// open a new tab while registering it in [`ManagedTabStore`] and enforcing LRU eviction +
+/// bare `/app` hygiene (never closing busy tabs or the last remaining page tab in Chrome).
+pub async fn activate_or_open_cdp_tab_managed(
+    cdp: &CdpClient,
+    conversation_url: &str,
+    chat_id: Option<&str>,
+    session_key: &str,
+    tab_store: &ManagedTabStore,
+    max_open_tabs: usize,
+) -> Result<(ShowChromeTabAction, String), String> {
+    let targets = cdp.list_targets().await?;
+    let mut live_page_ids: HashSet<String> = targets
+        .iter()
+        .filter(|t| t.target_type == "page")
+        .map(|t| t.id.clone())
+        .collect();
+    let managed = tab_store.list();
+
+    // 1. Existing matching tab -> focus it and touch in ManagedTabStore (preserving busy=true!)
+    if let Some(target) = find_matching_cdp_target(&targets, conversation_url, chat_id) {
+        cdp.focus_tab(&target.id, target.web_socket_debugger_url.as_deref())
+            .await?;
+        let _ = tab_store.touch_or_register_idle(
+            &target.id,
+            session_key,
+            &target.url,
+            Some(&live_page_ids),
+        );
+        let mut protected = HashSet::new();
+        protected.insert(target.id.clone());
+        let extra_bare =
+            plan_extra_bare_app_tabs_to_close(&targets, &managed, &protected, 0, 1);
+        let mut closed = Vec::new();
+        for tid in &extra_bare {
+            if live_page_ids.len() <= 1 {
+                break;
+            }
+            if cdp.close_tab(tid).await.is_ok() {
+                live_page_ids.remove(tid);
+                closed.push(tid.clone());
+            }
+        }
+        if !closed.is_empty() {
+            let _ = tab_store.remove_targets(&closed);
+        }
+        return Ok((ShowChromeTabAction::Activated, target.id.clone()));
+    }
+
+    // 2. Missing tab -> prefer reusing an idle bare https://gemini.google.com/app tab by navigating it
+    if let Some(idle_bare) = find_idle_bare_app_tab(&targets, &managed) {
+        if let Ok(mut conn) = cdp.connect_to_target(&idle_bare.id).await {
+            if conn.navigate(conversation_url).await.is_ok() {
+                let _ = cdp
+                    .focus_tab(&idle_bare.id, idle_bare.web_socket_debugger_url.as_deref())
+                    .await;
+                let _ = tab_store.touch_or_register_idle(
+                    &idle_bare.id,
+                    session_key,
+                    conversation_url,
+                    Some(&live_page_ids),
+                );
+                let mut protected = HashSet::new();
+                protected.insert(idle_bare.id.clone());
+                if let Ok(to_evict) = tab_store.plan_evictions_excluding(
+                    &live_page_ids,
+                    max_open_tabs,
+                    &protected,
+                    false,
+                ) {
+                    let mut closed = Vec::new();
+                    for old_tid in &to_evict {
+                        if live_page_ids.len() <= 1 {
+                            break;
+                        }
+                        if cdp.close_tab(old_tid).await.is_ok() {
+                            live_page_ids.remove(old_tid);
+                            closed.push(old_tid.clone());
+                        }
+                    }
+                    if !closed.is_empty() {
+                        let _ = tab_store.remove_targets(&closed);
+                    }
+                }
+                let extra_bare = plan_extra_bare_app_tabs_to_close(
+                    &targets,
+                    &tab_store.list(),
+                    &protected,
+                    0,
+                    1,
+                );
+                let mut closed_bare = Vec::new();
+                for tid in &extra_bare {
+                    if !live_page_ids.contains(tid) || live_page_ids.len() <= 1 {
+                        continue;
+                    }
+                    if cdp.close_tab(tid).await.is_ok() {
+                        live_page_ids.remove(tid);
+                        closed_bare.push(tid.clone());
+                    }
+                }
+                if !closed_bare.is_empty() {
+                    let _ = tab_store.remove_targets(&closed_bare);
+                }
+                return Ok((ShowChromeTabAction::Opened, idle_bare.id.clone()));
+            }
+        }
+    }
+
+    // 3. No reusable bare /app tab -> run LRU eviction before opening a new tab
+    if let Ok(to_evict) = tab_store.plan_evictions(&live_page_ids, max_open_tabs) {
+        let mut closed = Vec::new();
+        for old_tid in &to_evict {
+            if live_page_ids.len() <= 1 {
+                break;
+            }
+            if cdp.close_tab(old_tid).await.is_ok() {
+                live_page_ids.remove(old_tid);
+                closed.push(old_tid.clone());
+            }
+        }
+        if !closed.is_empty() {
+            let _ = tab_store.remove_targets(&closed);
+        }
+    }
+
+    let new_target_id = cdp.open_and_activate_tab(conversation_url).await?;
+    live_page_ids.insert(new_target_id.clone());
+    let _ = tab_store.touch_or_register_idle(
+        &new_target_id,
+        session_key,
+        conversation_url,
+        Some(&live_page_ids),
+    );
+
+    let mut protected = HashSet::new();
+    protected.insert(new_target_id.clone());
+    let extra_bare = plan_extra_bare_app_tabs_to_close(
+        &targets,
+        &tab_store.list(),
+        &protected,
+        0,
+        1,
+    );
+    let mut closed_bare = Vec::new();
+    for tid in &extra_bare {
+        if !live_page_ids.contains(tid) || live_page_ids.len() <= 1 {
+            continue;
+        }
+        if cdp.close_tab(tid).await.is_ok() {
+            live_page_ids.remove(tid);
+            closed_bare.push(tid.clone());
+        }
+    }
+    if !closed_bare.is_empty() {
+        let _ = tab_store.remove_targets(&closed_bare);
+    }
+
+    Ok((ShowChromeTabAction::Opened, new_target_id))
+}
+
 /// Pick the best session among multiple candidate IDs (e.g. multiple `done` Gemini chats in a
 /// multi-chat workspace/Bot folder) by cross-checking `sessions.json` (`conversation_url` +
 /// `updated_at_secs`) against Orca's read-only `agent-session-domain.db` activity timestamps (ms).
@@ -1022,9 +1518,13 @@ pub fn resolve_show_target_from_candidates(
 
 /// Execute `gemini-web-acp show-chrome`:
 /// 1. Read-only lookup of target URL (from `--url` / `--session` / `--cwd`) without mutating
-///    `config.json` or `sessions.json`.
-/// 2. If a target URL was resolved, activate its existing CDP tab or open it in a new tab.
-/// 3. Restore and foreground the dedicated Chrome window.
+///    `config.json` or `sessions.json`. When `--require-target` is set and no valid target URL
+///    resolves, return early (`ok: true, window_shown: false`) WITHOUT showing Chrome.
+/// 2. Reveal and restore the dedicated Chrome window FIRST (so it is visible, on-screen, and has
+///    `WS_EX_APPWINDOW` rather than `WS_EX_TOOLWINDOW`).
+/// 3. If a target URL was resolved, activate its existing CDP tab or open/reuse a managed tab on
+///    the already-visible window (`/json/activate/<id>` + `Page.bringToFront`).
+/// 4. Perform a final foreground raise so Chrome reliably stays in front of maximized Orca.
 pub async fn run_show_chrome(args: &ShowChromeArgs) -> ShowChromeResult {
     let sessions = match load_sessions_readonly(&args.data_dir) {
         Ok(list) => list,
@@ -1068,7 +1568,110 @@ pub async fn run_show_chrome(args: &ShowChromeArgs) -> ShowChromeResult {
         &orca_activity_ms,
     );
 
-    let (matched_session_id, orca_session_id, conversation_url, tab_action, mut tab_note) =
+    // 1. Honor --require-target: if no valid conversation URL resolved, do NOT pop Chrome.
+    if args.require_target {
+        match &resolved {
+            ResolvedShowTarget::Url { .. } => {}
+            ResolvedShowTarget::NoConversationUrl {
+                matched_session_id,
+                orca_session_id,
+            } => {
+                return ShowChromeResult {
+                    ok: true,
+                    window_shown: false,
+                    matched_session_id: matched_session_id.clone(),
+                    orca_session_id: orca_session_id.clone(),
+                    conversation_url: None,
+                    tab_action: ShowChromeTabAction::NoConversationUrl,
+                    message: "Matched session has no Gemini conversation URL yet; Chrome window kept hidden (--require-target).".to_string(),
+                };
+            }
+            ResolvedShowTarget::NotFound { query } => {
+                return ShowChromeResult {
+                    ok: true,
+                    window_shown: false,
+                    matched_session_id: None,
+                    orca_session_id: None,
+                    conversation_url: None,
+                    tab_action: ShowChromeTabAction::NotFound,
+                    message: format!(
+                        "No matching Gemini session found for {}; Chrome window kept hidden (--require-target).",
+                        query
+                    ),
+                };
+            }
+            ResolvedShowTarget::NoTarget => {
+                return ShowChromeResult {
+                    ok: true,
+                    window_shown: false,
+                    matched_session_id: None,
+                    orca_session_id: None,
+                    conversation_url: None,
+                    tab_action: ShowChromeTabAction::NotFound,
+                    message: "No target Gemini session or URL resolved; Chrome window kept hidden (--require-target).".to_string(),
+                };
+            }
+        }
+    }
+
+    // 2. Reveal & restore dedicated Chrome window FIRST (on-screen with WS_EX_APPWINDOW)
+    let summary = match show_chrome_windows(&args.cdp_url, &args.data_dir) {
+        Ok(s) => s,
+        Err(err) => {
+            let (matched_session_id, orca_session_id, conversation_url, tab_action, note) =
+                match resolved {
+                    ResolvedShowTarget::Url {
+                        matched_session_id,
+                        orca_session_id,
+                        conversation_url,
+                        ..
+                    } => (
+                        matched_session_id,
+                        orca_session_id,
+                        Some(conversation_url),
+                        ShowChromeTabAction::None,
+                        String::new(),
+                    ),
+                    ResolvedShowTarget::NoConversationUrl {
+                        matched_session_id,
+                        orca_session_id,
+                    } => (
+                        matched_session_id,
+                        orca_session_id,
+                        None,
+                        ShowChromeTabAction::NoConversationUrl,
+                        "Matched session has no Gemini conversation URL yet".to_string(),
+                    ),
+                    ResolvedShowTarget::NotFound { query } => (
+                        None,
+                        None,
+                        None,
+                        ShowChromeTabAction::NotFound,
+                        format!("No matching Gemini session found for {}", query),
+                    ),
+                    ResolvedShowTarget::NoTarget => {
+                        (None, None, None, ShowChromeTabAction::None, String::new())
+                    }
+                };
+            let message = if note.is_empty() {
+                err
+            } else {
+                format!("{} ({})", err, note)
+            };
+            return ShowChromeResult {
+                ok: false,
+                window_shown: false,
+                matched_session_id,
+                orca_session_id,
+                conversation_url,
+                tab_action,
+                message,
+            };
+        }
+    };
+
+    // 3. Activate or open the target CDP tab on the already-visible Chrome window
+    let (matched_session_id, orca_session_id, conversation_url, tab_action, tab_note) =
         match resolved {
             ResolvedShowTarget::Url {
                 matched_session_id,
@@ -1077,14 +1680,37 @@ pub async fn run_show_chrome(args: &ShowChromeArgs) -> ShowChromeResult {
                 chat_id,
             } => {
                 let cdp = CdpClient::new(args.cdp_url.clone());
-                match activate_or_open_cdp_tab(&cdp, &conversation_url, chat_id.as_deref()).await {
+                let env_max_tabs = std::env::var("GEMINI_WEB_ACP_MAX_OPEN_TABS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|&v| v > 0);
+                let max_open_tabs = resolve_max_open_tabs(None, env_max_tabs, &args.data_dir);
+                let tab_store = ManagedTabStore::new(&args.data_dir);
+                let session_key = matched_session_id
+                    .as_deref()
+                    .or(orca_session_id.as_deref())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| match chat_id.as_deref() {
+                        Some(cid) => format!("show-chrome:{}", cid),
+                        None => "show-chrome".to_string(),
+                    });
+                match activate_or_open_cdp_tab_managed(
+                    &cdp,
+                    &conversation_url,
+                    chat_id.as_deref(),
+                    &session_key,
+                    &tab_store,
+                    max_open_tabs,
+                )
+                .await
+                {
                     Ok((action, _target_id)) => {
                         let note = match action {
                             ShowChromeTabAction::Activated => {
                                 format!("Activated existing tab for {}", conversation_url)
                             }
                             ShowChromeTabAction::Opened => {
-                                format!("Opened new tab for {}", conversation_url)
+                                format!("Opened tab for {}", conversation_url)
                             }
                             _ => String::new(),
                         };
@@ -1131,47 +1757,38 @@ pub async fn run_show_chrome(args: &ShowChromeArgs) -> ShowChromeResult {
             ),
         };
 
-    match show_chrome_windows(&args.cdp_url, &args.data_dir) {
-        Ok(summary) => {
-            let win_msg = format!(
-                "Restored {} dedicated Chrome window(s) (PID {:?}) on-screen at ({}, {}, {}x{}).",
-                summary.affected_windows,
-                summary.matched_pids,
-                summary.target_rect.x,
-                summary.target_rect.y,
-                summary.target_rect.width,
-                summary.target_rect.height
-            );
-            let message = if tab_note.is_empty() {
-                win_msg
-            } else {
-                format!("{} {}", win_msg, tab_note)
-            };
-            ShowChromeResult {
-                ok: true,
-                window_shown: true,
-                matched_session_id,
-                orca_session_id,
-                conversation_url,
-                tab_action,
-                message,
-            }
-        }
-        Err(err) => {
-            if tab_note.is_empty() {
-                tab_note = err;
-            } else {
-                tab_note = format!("{} ({})", err, tab_note);
-            }
-            ShowChromeResult {
-                ok: false,
-                window_shown: false,
-                matched_session_id,
-                orca_session_id,
-                conversation_url,
-                tab_action,
-                message: tab_note,
-            }
-        }
+    // 4. Final foreground raise after CDP tab activation so Chrome reliably stays in front of Orca
+    raise_chrome_windows_foreground(&summary.matched_pids);
+
+    let win_msg = format!(
+        "Restored {} dedicated Chrome window(s) (PID {:?}) on-screen at ({}, {}, {}x{}).",
+        summary.affected_windows,
+        summary.matched_pids,
+        summary.target_rect.x,
+        summary.target_rect.y,
+        summary.target_rect.width,
+        summary.target_rect.height
+    );
+    let message = if tab_note.is_empty() {
+        win_msg
+    } else {
+        format!("{} {}", win_msg, tab_note)
+    };
+    ShowChromeResult {
+        ok: true,
+        window_shown: true,
+        matched_session_id,
+        orca_session_id,
+        conversation_url,
+        tab_action,
+        message,
+    }
+}
+
+#[cfg(all(test, windows, target_pointer_width = "64"))]
+mod win32_abi_tests {
+    #[test]
+    fn win32_input_struct_matches_x64_abi() {
+        assert_eq!(super::win32::win32_input_struct_size(), 40);
     }
 }

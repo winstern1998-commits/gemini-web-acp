@@ -2,19 +2,24 @@ use gemini_web_acp::autostart::{
     decode_utf16_le_with_bom, encode_utf16_le_with_bom, render_launcher_ps1,
     write_launcher_scripts, AutostartScriptOptions,
 };
-use gemini_web_acp::cdp::CdpClient;
+use gemini_web_acp::cdp::{CdpClient, CdpTarget};
 use gemini_web_acp::cli::{parse_args, Command};
 use gemini_web_acp::config::{ModelChoice, SessionMode};
-use gemini_web_acp::gemini_web::extract_gemini_chat_id;
+use gemini_web_acp::gemini_web::{extract_gemini_chat_id, is_bare_gemini_app_url};
 use gemini_web_acp::session::{load_sessions_readonly, SessionRecord, SessionStore};
 use gemini_web_acp::sync_deletes::{
     query_orca_session_activity_ms, resolve_background_sync_delete_grace_secs,
 };
-use gemini_web_acp::window_ctrl::{
-    activate_or_open_cdp_tab, normalize_cwd_for_match, resolve_show_target,
-    resolve_show_target_from_candidates, ResolvedShowTarget, ShowChromeTabAction,
+use gemini_web_acp::tab_pool::{
+    plan_extra_bare_app_tabs_to_close, select_reusable_tab_for_session, ManagedTab,
+    ManagedTabStore,
 };
-use std::collections::HashMap;
+use gemini_web_acp::window_ctrl::{
+    activate_or_open_cdp_tab, activate_or_open_cdp_tab_managed, normalize_cwd_for_match,
+    resolve_show_target, resolve_show_target_from_candidates, ResolvedShowTarget,
+    ShowChromeTabAction,
+};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -461,6 +466,7 @@ fn read_only_subcommands_never_create_or_mutate_config_or_sessions_json() {
 
     // 1. On an empty data_dir, none of these read-only subcommands may create config.json
     let _ = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "doctor",
             "--cdp-url",
@@ -476,6 +482,7 @@ fn read_only_subcommands_never_create_or_mutate_config_or_sessions_json() {
     );
 
     let _ = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args(["sync-deletes", "--history", "--data-dir", &data_dir_str])
         .output()
         .expect("run sync-deletes --history");
@@ -485,6 +492,7 @@ fn read_only_subcommands_never_create_or_mutate_config_or_sessions_json() {
     );
 
     let _ = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "sync-deletes",
             "--dry-run",
@@ -501,6 +509,7 @@ fn read_only_subcommands_never_create_or_mutate_config_or_sessions_json() {
     );
 
     let _ = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "autostart",
             "status",
@@ -520,6 +529,7 @@ fn read_only_subcommands_never_create_or_mutate_config_or_sessions_json() {
     );
 
     let show_out = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "show-chrome",
             "--port",
@@ -563,12 +573,16 @@ fn read_only_subcommands_never_create_or_mutate_config_or_sessions_json() {
     assert_eq!(load_sessions_readonly(dir.path()).unwrap().len(), 1);
 
     let _ = StdCommand::new(BIN)
-        .args(["doctor", "--data-dir", &data_dir_str])
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
+        .args(["doctor", "--port", "1", "--data-dir", &data_dir_str])
         .output()
         .unwrap();
     let _ = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "show-chrome",
+            "--port",
+            "1",
             "--session",
             "orca-ro-1",
             "--json",
@@ -695,4 +709,429 @@ fn multi_session_candidates_cross_check_orca_sqlite_activity_read_only() {
     // Ensure HashMap import is used on Windows too
     let _empty: HashMap<String, u64> = HashMap::new();
     let _ = resolve_show_target_from_candidates(&sessions, None, &candidates, None, &_empty);
+}
+
+#[test]
+fn show_chrome_require_target_flag_and_early_exit_without_showing_chrome() {
+    let cmd = parse_args([
+        "gemini-web-acp",
+        "show-chrome",
+        "--session",
+        "orca-missing",
+        "--require-target",
+        "--json",
+    ])
+    .expect("parse --require-target");
+    match cmd {
+        Command::ShowChrome(a) => {
+            assert!(a.require_target);
+            assert!(a.json);
+        }
+        other => panic!("expected ShowChrome, got {:?}", other),
+    }
+
+    let dir = tempdir().unwrap();
+    let data_dir_str = dir.path().to_string_lossy().into_owned();
+    let store = SessionStore::new(dir.path()).unwrap();
+    store
+        .save(&make_session(
+            "s-no-url",
+            Some("orca-no-url"),
+            r"C:\Workspaces\Empty",
+            None,
+            1000,
+        ))
+        .unwrap();
+
+    // 1. Missing session with --require-target -> exit 0, ok: true, window_shown: false, tab_action: not_found
+    let out_not_found = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
+        .args([
+            "show-chrome",
+            "--port",
+            "1",
+            "--session",
+            "orca-does-not-exist",
+            "--require-target",
+            "--json",
+            "--data-dir",
+            &data_dir_str,
+        ])
+        .output()
+        .expect("run show-chrome --require-target not_found");
+    assert!(
+        out_not_found.status.success(),
+        "expected exit 0, stderr: {}",
+        String::from_utf8_lossy(&out_not_found.stderr)
+    );
+    let j1: serde_json::Value =
+        serde_json::from_slice(&out_not_found.stdout).expect("valid JSON");
+    assert_eq!(j1["ok"], true);
+    assert_eq!(j1["window_shown"], false);
+    assert_eq!(j1["tab_action"], "not_found");
+
+    // 2. Matched session with no conversation_url + --require-target -> exit 0, ok: true, window_shown: false, no_conversation_url
+    let out_no_url = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
+        .args([
+            "show-chrome",
+            "--port",
+            "1",
+            "--session",
+            "orca-no-url",
+            "--require-target",
+            "--json",
+            "--data-dir",
+            &data_dir_str,
+        ])
+        .output()
+        .expect("run show-chrome --require-target no_conversation_url");
+    assert!(out_no_url.status.success());
+    let j2: serde_json::Value = serde_json::from_slice(&out_no_url.stdout).expect("valid JSON");
+    assert_eq!(j2["ok"], true);
+    assert_eq!(j2["window_shown"], false);
+    assert_eq!(j2["tab_action"], "no_conversation_url");
+    assert_eq!(j2["matched_session_id"], "s-no-url");
+
+    // 3. No flags at all + --require-target -> exit 0, ok: true, window_shown: false, not_found
+    let out_no_target = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
+        .args([
+            "show-chrome",
+            "--port",
+            "1",
+            "--require-target",
+            "--json",
+            "--data-dir",
+            &data_dir_str,
+        ])
+        .output()
+        .expect("run show-chrome --require-target no_target");
+    assert!(out_no_target.status.success());
+    let j3: serde_json::Value =
+        serde_json::from_slice(&out_no_target.stdout).expect("valid JSON");
+    assert_eq!(j3["ok"], true);
+    assert_eq!(j3["window_shown"], false);
+    assert_eq!(j3["tab_action"], "not_found");
+}
+
+#[test]
+fn load_sessions_readonly_treats_sessions_json_as_authoritative_over_legacy_files() {
+    let dir = tempdir().unwrap();
+    let legacy_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_rec = make_session(
+        "legacy-ghost",
+        Some("orca-legacy-ghost"),
+        r"C:\Workspaces\Bot",
+        Some("https://gemini.google.com/app/deleted_ghost_chat"),
+        500,
+    );
+    std::fs::write(
+        legacy_dir.join("legacy-ghost.json"),
+        serde_json::to_string_pretty(&legacy_rec).unwrap(),
+    )
+    .unwrap();
+
+    // Before sessions.json exists, legacy fallback still works
+    let before = load_sessions_readonly(dir.path()).unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].session_id, "legacy-ghost");
+
+    // Once sessions.json exists, it is authoritative and deleted/ancient legacy files do NOT hijack
+    let store = SessionStore::new(dir.path()).unwrap();
+    store
+        .save(&make_session(
+            "live-sess",
+            Some("orca-live"),
+            r"C:\Workspaces\Bot",
+            Some("https://gemini.google.com/app/live_chat"),
+            1000,
+        ))
+        .unwrap();
+    let after = load_sessions_readonly(dir.path()).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].session_id, "live-sess");
+}
+
+#[test]
+fn bare_app_url_detection_and_strict_chat_id_tab_reuse_and_hygiene() {
+    assert!(is_bare_gemini_app_url("https://gemini.google.com/app"));
+    assert!(is_bare_gemini_app_url("https://gemini.google.com/app/"));
+    assert!(is_bare_gemini_app_url("https://gemini.google.com/app?hl=zh"));
+    assert!(is_bare_gemini_app_url("https://gemini.google.com/u/0/app"));
+    assert!(is_bare_gemini_app_url("https://gemini.google.com/u/2/app/"));
+    assert!(!is_bare_gemini_app_url(
+        "https://gemini.google.com/app/5974790c716c410c"
+    ));
+    assert!(!is_bare_gemini_app_url(
+        "https://gemini.google.com/gem/mygem/abc123"
+    ));
+    assert!(!is_bare_gemini_app_url("https://gemini.google.com/usage"));
+    assert!(!is_bare_gemini_app_url("https://example.com/app"));
+
+    let make_target = |id: &str, url: &str| CdpTarget {
+        id: id.to_string(),
+        target_type: "page".to_string(),
+        title: "Gemini".to_string(),
+        url: url.to_string(),
+        web_socket_debugger_url: None,
+    };
+
+    // 1. Strict chat_id deduplication adopts unmanaged tab + schedules idle duplicate & extra bare /app closure
+    let targets = vec![
+        make_target("t-unmanaged-chat", "https://gemini.google.com/app/chat_dup"),
+        make_target("t-dup-chat-2", "https://gemini.google.com/app/chat_dup"),
+        make_target("t-bare-1", "https://gemini.google.com/app"),
+        make_target("t-bare-2", "https://gemini.google.com/app"),
+        make_target("t-bare-busy", "https://gemini.google.com/app"),
+    ];
+    let managed = vec![ManagedTab {
+        target_id: "t-bare-busy".to_string(),
+        session_id: "other-active".to_string(),
+        url: "https://gemini.google.com/app".to_string(),
+        last_used_ms: 999,
+        busy: true,
+    }];
+    let plan = select_reusable_tab_for_session(
+        &targets,
+        &managed,
+        "sess-1",
+        None,
+        "https://gemini.google.com/app/chat_dup",
+    );
+    assert_eq!(plan.reuse_target_id.as_deref(), Some("t-unmanaged-chat"));
+    assert!(!plan.needs_navigate);
+    assert_eq!(plan.duplicate_chat_tabs_to_close, vec!["t-dup-chat-2"]);
+    // Keeps t-bare-1 (1 idle bare /app) and t-bare-busy (busy), closes only t-bare-2
+    assert_eq!(plan.extra_bare_app_tabs_to_close, vec!["t-bare-2"]);
+
+    // 2. Starting a new chat (/app) reuses idle bare /app tab and NEVER steals a busy bare /app tab
+    let new_chat_targets = vec![
+        make_target("t-bare-busy", "https://gemini.google.com/app"),
+        make_target("t-bare-idle", "https://gemini.google.com/app"),
+    ];
+    let plan_new = select_reusable_tab_for_session(
+        &new_chat_targets,
+        &managed,
+        "sess-new",
+        None,
+        "https://gemini.google.com/app",
+    );
+    assert_eq!(plan_new.reuse_target_id.as_deref(), Some("t-bare-idle"));
+    assert!(!plan_new.needs_navigate);
+    assert!(plan_new.extra_bare_app_tabs_to_close.is_empty());
+
+    // 3. If user manually closed a session's tab and no bare /app tab exists -> returns None so caller creates fresh tab
+    let other_only = vec![make_target(
+        "t-other-chat",
+        "https://gemini.google.com/app/unrelated_chat",
+    )];
+    let stale_managed = vec![ManagedTab {
+        target_id: "t-closed-by-user".to_string(),
+        session_id: "sess-resumed".to_string(),
+        url: "https://gemini.google.com/app/resumed_chat".to_string(),
+        last_used_ms: 500,
+        busy: false,
+    }];
+    let plan_reopen = select_reusable_tab_for_session(
+        &other_only,
+        &stale_managed,
+        "sess-resumed",
+        Some("t-closed-by-user"),
+        "https://gemini.google.com/app/resumed_chat",
+    );
+    assert_eq!(plan_reopen.reuse_target_id, None);
+
+    // 4. Bare /app hygiene NEVER closes the last remaining page tab in Chrome
+    let single_bare = vec![make_target("t-only", "https://gemini.google.com/app")];
+    assert!(plan_extra_bare_app_tabs_to_close(&single_bare, &[], &HashSet::new(), 0, 0).is_empty());
+}
+
+#[tokio::test]
+async fn activate_or_open_cdp_tab_managed_registers_tab_and_preserves_busy_flag() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen_requests);
+
+    let server = std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first_line = req.lines().next().unwrap_or("").to_string();
+            seen_clone.lock().unwrap().push(first_line.clone());
+
+            let (status, body) = if first_line.starts_with("GET /json/list ") {
+                (
+                    "200 OK",
+                    r#"[
+                        {"id":"tab-busy-1","type":"page","title":"Busy","url":"https://gemini.google.com/app/busy_chat"},
+                        {"id":"tab-old-idle","type":"page","title":"Old","url":"https://gemini.google.com/app/old_chat"}
+                    ]"#
+                    .to_string(),
+                )
+            } else if first_line.starts_with("GET /json/activate/") {
+                ("200 OK", "Target activated".to_string())
+            } else if first_line.starts_with("GET /json/version ") {
+                (
+                    "200 OK",
+                    r#"{"Browser":"Chrome/159.0.0.0","webSocketDebuggerUrl":""}"#.to_string(),
+                )
+            } else if first_line.starts_with("PUT /json/new?") {
+                (
+                    "200 OK",
+                    r#"{"id":"tab-opened-1","type":"page","url":"https://gemini.google.com/app/new_chat"}"#
+                        .to_string(),
+                )
+            } else {
+                ("404 Not Found", "not found".to_string())
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status,
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let store = ManagedTabStore::new(dir.path());
+    store
+        .upsert(
+            "tab-busy-1",
+            "sess-busy",
+            "https://gemini.google.com/app/busy_chat",
+            true,
+            None,
+        )
+        .unwrap();
+    store
+        .upsert(
+            "tab-old-idle",
+            "sess-old",
+            "https://gemini.google.com/app/old_chat",
+            false,
+            None,
+        )
+        .unwrap();
+
+    let cdp = CdpClient::new(format!("http://127.0.0.1:{}", port));
+
+    // Phase 1: Activating a busy tab must preserve busy=true
+    let (act1, id1) = activate_or_open_cdp_tab_managed(
+        &cdp,
+        "https://gemini.google.com/app/busy_chat",
+        Some("busy_chat"),
+        "sess-busy",
+        &store,
+        2,
+    )
+    .await
+    .expect("activate busy tab");
+    assert_eq!(act1, ShowChromeTabAction::Activated);
+    assert_eq!(id1, "tab-busy-1");
+    let tabs_after_1 = store.list();
+    let busy_tab = tabs_after_1.iter().find(|t| t.target_id == "tab-busy-1").unwrap();
+    assert!(busy_tab.busy, "focusing an active tab must NOT clear busy=true");
+
+    // Phase 2: Opening a new tab with max_open_tabs=2 evicts tab-old-idle (NOT tab-busy-1) and registers tab-opened-1 with busy=false
+    let (act2, id2) = activate_or_open_cdp_tab_managed(
+        &cdp,
+        "https://gemini.google.com/app/new_chat",
+        Some("new_chat"),
+        "sess-new",
+        &store,
+        2,
+    )
+    .await
+    .expect("open new managed tab");
+    assert_eq!(act2, ShowChromeTabAction::Opened);
+    assert_eq!(id2, "tab-opened-1");
+    let tabs_after_2 = store.list();
+    assert!(tabs_after_2.iter().any(|t| t.target_id == "tab-busy-1" && t.busy));
+    assert!(tabs_after_2.iter().any(|t| t.target_id == "tab-opened-1" && !t.busy));
+    assert!(
+        !tabs_after_2.iter().any(|t| t.target_id == "tab-old-idle"),
+        "oldest idle managed tab should be evicted from ManagedTabStore"
+    );
+
+    drop(server);
+}
+
+#[test]
+fn orca_sqlite_activity_query_fails_open_when_journal_chat_state_absent() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("agent-session-domain-only-records.db");
+
+    #[cfg(windows)]
+    {
+        use std::ffi::CString;
+        use std::os::raw::{c_char, c_int, c_void};
+        const SQLITE_OK: c_int = 0;
+        type Sqlite3Open = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int;
+        type Sqlite3Exec = unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *mut c_void,
+            *mut c_void,
+            *mut *mut c_char,
+        ) -> c_int;
+        type Sqlite3Close = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
+            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+            fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+        }
+
+        unsafe {
+            let hmod = LoadLibraryA(CString::new("winsqlite3.dll").unwrap().as_ptr());
+            assert!(!hmod.is_null());
+            let open: Sqlite3Open = std::mem::transmute(GetProcAddress(
+                hmod,
+                CString::new("sqlite3_open").unwrap().as_ptr(),
+            ));
+            let exec: Sqlite3Exec = std::mem::transmute(GetProcAddress(
+                hmod,
+                CString::new("sqlite3_exec").unwrap().as_ptr(),
+            ));
+            let close: Sqlite3Close = std::mem::transmute(GetProcAddress(
+                hmod,
+                CString::new("sqlite3_close").unwrap().as_ptr(),
+            ));
+            let mut db: *mut c_void = std::ptr::null_mut();
+            let path_c = CString::new(db_path.to_string_lossy().as_ref()).unwrap();
+            assert_eq!(open(path_c.as_ptr(), &mut db), SQLITE_OK);
+            let sql = CString::new(
+                "CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL);\
+                 INSERT INTO agent_session_records VALUES ('orca-only-rec', '{\"updatedAt\": 1700000555000}');",
+            )
+            .unwrap();
+            assert_eq!(
+                exec(
+                    db,
+                    sql.as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            close(db);
+            FreeLibrary(hmod);
+        }
+
+        let res = query_orca_session_activity_ms(&db_path, &["orca-only-rec".to_string()])
+            .expect("query without journal_chat_state");
+        assert_eq!(res.get("orca-only-rec").copied(), Some(1_700_000_555_000));
+    }
 }

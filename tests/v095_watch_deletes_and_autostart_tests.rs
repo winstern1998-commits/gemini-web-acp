@@ -354,6 +354,7 @@ fn acp_prompt_completion_instantly_confirms_orca_presence_and_fails_open() {
 
     // Case 1: Orca DB contains ORCA_AGENT_SESSION_ID -> promoted to true right after session/prompt
     let mut child = StdCommand::new(bin)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args(["--acp", "--mock", "--data-dir"])
         .arg(dir.path())
         .env("ORCA_AGENT_SESSION_ID", "orca-live-confirm-1")
@@ -432,6 +433,7 @@ fn acp_prompt_completion_instantly_confirms_orca_presence_and_fails_open() {
     let dir2 = tempdir().unwrap();
     let missing_db = dir2.path().join("missing-orca.db");
     let mut child2 = StdCommand::new(bin)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args(["--acp", "--mock", "--data-dir"])
         .arg(dir2.path())
         .env("ORCA_AGENT_SESSION_ID", "orca-missing-db-1")
@@ -578,6 +580,7 @@ fn watch_deletes_single_instance_lock_exits_0_when_duplicate() {
 
     // Foreground duplicate exits 0 cleanly and promptly
     let out = StdCommand::new(bin)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args(["watch-deletes", "--data-dir"])
         .arg(dir.path())
         .arg("--orca-db")
@@ -594,6 +597,7 @@ fn watch_deletes_single_instance_lock_exits_0_when_duplicate() {
 
     // Background duplicate also exits 0 cleanly without spawning
     let out_bg = StdCommand::new(bin)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args(["watch-deletes", "--background", "--data-dir"])
         .arg(dir.path())
         .arg("--orca-db")

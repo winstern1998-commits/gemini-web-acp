@@ -692,6 +692,7 @@ fn cli_sync_deletes_history_handles_empty_populated_limit_and_json() {
 
     // 1. Empty log (text): friendly message, exit 0, strictly read-only (no config.json created)
     let out_empty = StdCommand::new(bin)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args(["sync-deletes", "--history", "--data-dir"])
         .arg(dir.path())
         .output()
@@ -710,6 +711,7 @@ fn cli_sync_deletes_history_handles_empty_populated_limit_and_json() {
 
     // 2. Empty log (--json): valid empty JSON array `[]`, exit 0
     let out_empty_json = StdCommand::new(bin)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args(["sync-deletes", "--history", "--json", "--data-dir"])
         .arg(dir.path())
         .output()
@@ -759,6 +761,7 @@ fn cli_sync_deletes_history_handles_empty_populated_limit_and_json() {
 
     // 4. Text output with default limit -> shows all 5
     let out_all = StdCommand::new(bin)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args(["sync-deletes", "--history", "--data-dir"])
         .arg(dir.path())
         .output()
@@ -773,6 +776,7 @@ fn cli_sync_deletes_history_handles_empty_populated_limit_and_json() {
 
     // 5. Truncated with --limit 2 (text) -> only latest 2 (hist-sess-4 + sync_run)
     let out_lim = StdCommand::new(bin)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args(["sync-deletes", "--history", "--limit", "2", "--data-dir"])
         .arg(dir.path())
         .output()
@@ -787,6 +791,7 @@ fn cli_sync_deletes_history_handles_empty_populated_limit_and_json() {
 
     // 6. Truncated with --limit 2 --json -> JSON array with 2 deserializable records
     let out_json = StdCommand::new(bin)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "sync-deletes",
             "--history",
@@ -891,6 +896,7 @@ async fn fail_open_unwritable_audit_log_never_blocks_sync_deletes_or_acp_delete(
 
     let bin = env!("CARGO_BIN_EXE_gemini-web-acp");
     let mut child = StdCommand::new(bin)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "--acp",
             "--no-auto-launch",
@@ -951,6 +957,7 @@ fn acp_subprocess_session_delete_writes_real_audit_record_on_cdp_failure() {
 
     let bin = env!("CARGO_BIN_EXE_gemini-web-acp");
     let mut child = StdCommand::new(bin)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "--acp",
             "--no-auto-launch",

@@ -311,6 +311,7 @@ fn acp_mock_session_delete_persists_orca_id_and_deletes_cleanly() {
     let bin = env!("CARGO_BIN_EXE_gemini-web-acp");
 
     let mut child = StdCommand::new(bin)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args(["--acp", "--mock", "--data-dir"])
         .arg(dir.path())
         .env("ORCA_AGENT_SESSION_ID", "orca-test-session-42")

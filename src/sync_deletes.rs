@@ -1086,20 +1086,31 @@ fn query_orca_session_activity_ms_platform(
             continue;
         }
         let escaped = trimmed.replace('\'', "''");
-        let query = format!(
-            "SELECT MAX(ts) FROM (SELECT COALESCE(last_activity_at, 0) AS ts FROM journal_chat_state WHERE session_id = '{0}' UNION ALL SELECT COALESCE(CAST(json_extract(record_json, '$.updatedAt') AS INTEGER), 0) AS ts FROM agent_session_records WHERE session_id = '{0}');",
-            escaped
-        );
-        if let Ok(res) = std::process::Command::new("sqlite3")
-            .arg("-readonly")
-            .arg(db_path)
-            .arg(&query)
-            .output()
-        {
-            if res.status.success() {
-                if let Ok(ts) = String::from_utf8_lossy(&res.stdout).trim().parse::<u64>() {
-                    if ts > 0 {
-                        out.insert(trimmed.to_string(), ts);
+        // Run both table queries independently (fail-open if journal_chat_state is absent on
+        // synthetic test DBs) to match the exact Windows winsqlite3 behavior.
+        let queries = [
+            format!(
+                "SELECT COALESCE(last_activity_at, 0) FROM journal_chat_state WHERE session_id = '{}' LIMIT 1;",
+                escaped
+            ),
+            format!(
+                "SELECT COALESCE(CAST(json_extract(record_json, '$.updatedAt') AS INTEGER), 0) FROM agent_session_records WHERE session_id = '{}' LIMIT 1;",
+                escaped
+            ),
+        ];
+        for query in &queries {
+            if let Ok(res) = std::process::Command::new("sqlite3")
+                .arg("-readonly")
+                .arg(db_path)
+                .arg(query)
+                .output()
+            {
+                if res.status.success() {
+                    if let Ok(ts) = String::from_utf8_lossy(&res.stdout).trim().parse::<u64>() {
+                        if ts > 0 {
+                            let entry = out.entry(trimmed.to_string()).or_insert(0u64);
+                            *entry = (*entry).max(ts);
+                        }
                     }
                 }
             }

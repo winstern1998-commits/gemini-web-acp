@@ -388,6 +388,7 @@ fn mock_acp_injects_workspace_context_only_on_first_turn() {
 
     let bin = env!("CARGO_BIN_EXE_gemini-web-acp");
     let mut child = StdCommand::new(bin)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "--acp",
             "--mock",

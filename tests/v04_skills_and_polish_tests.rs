@@ -427,6 +427,7 @@ fn minor_8_slash_command_turn_1_defers_context_injected_until_turn_2_and_keeps_h
     .unwrap();
 
     let mut child = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "--acp",
             "--mock",

@@ -442,7 +442,7 @@ test('selectBestGeminiSession prefers active state, then URL + newest activity a
   assert.equal(pickedHistory.sessionId, 'orca-done-newer')
   assert.deepEqual(pickedHistory.candidateSessionIds, ['orca-done-newer', 'orca-done-older'])
 
-  // 3. Non-Gemini workspace returns null sessionId + hasNonGeminiAgents=true
+  // 3. Pure non-Gemini workspace returns null sessionId + hasGeminiAgents=false + nonGeminiDominant=true
   const pickedNonGemini = main.selectBestGeminiSession(
     [
       {
@@ -460,10 +460,101 @@ test('selectBestGeminiSession prefers active state, then URL + newest activity a
     new Map()
   )
   assert.equal(pickedNonGemini.sessionId, null)
+  assert.equal(pickedNonGemini.hasGeminiAgents, false)
   assert.equal(pickedNonGemini.hasNonGeminiAgents, true)
+  assert.equal(pickedNonGemini.nonGeminiDominant, true)
+
+  // 4. Mixed Bot folder: active Antigravity vs done Gemini -> nonGeminiDominant=true
+  const mixedActiveAgy = main.selectBestGeminiSession(
+    [
+      {
+        terminalId: 't-gem',
+        title: 'Gemini',
+        agent: 'gemini',
+        state: 'done',
+        stateStartedAt: 900_000,
+        sessionId: 'orca-done-newer'
+      },
+      {
+        terminalId: 't-agy',
+        title: 'Home',
+        agent: 'antigravity',
+        state: 'working',
+        stateStartedAt: 100_000,
+        sessionId: 'agy-home'
+      }
+    ],
+    [{ id: 't-gem' }, { id: 't-agy' }],
+    [],
+    localMap,
+    new Map()
+  )
+  assert.equal(mixedActiveAgy.sessionId, null)
+  assert.equal(mixedActiveAgy.nonGeminiDominant, true)
+  assert.equal(mixedActiveAgy.reason, 'mixed-non-gemini-active')
+
+  // 5. Mixed Bot folder: all done, Antigravity more recent (via recentActivityMs) -> nonGeminiDominant=true
+  const mixedRecentAgy = main.selectBestGeminiSession(
+    [
+      {
+        terminalId: 't-gem',
+        title: 'Gemini',
+        agent: 'gemini',
+        state: 'done',
+        stateStartedAt: 200_000,
+        sessionId: 'orca-done-newer'
+      },
+      {
+        terminalId: 't-agy',
+        title: 'Home',
+        agent: 'antigravity',
+        state: 'done',
+        stateStartedAt: 100_000,
+        sessionId: 'agy-home'
+      }
+    ],
+    [{ id: 't-gem' }, { id: 't-agy' }],
+    [],
+    localMap,
+    new Map([
+      ['orca-done-newer', 300_000],
+      ['agy-home', 800_000]
+    ])
+  )
+  assert.equal(mixedRecentAgy.sessionId, null)
+  assert.equal(mixedRecentAgy.nonGeminiDominant, true)
+  assert.equal(mixedRecentAgy.reason, 'mixed-non-gemini-more-recent')
+
+  // 6. Mixed Bot folder: active or more-recent Gemini vs older done Antigravity -> picks Gemini
+  const mixedRecentGem = main.selectBestGeminiSession(
+    [
+      {
+        terminalId: 't-gem',
+        title: 'Gemini',
+        agent: 'gemini',
+        state: 'done',
+        stateStartedAt: 900_000,
+        sessionId: 'orca-done-newer'
+      },
+      {
+        terminalId: 't-agy',
+        title: 'Home',
+        agent: 'antigravity',
+        state: 'done',
+        stateStartedAt: 400_000,
+        sessionId: 'agy-home'
+      }
+    ],
+    [{ id: 't-gem' }, { id: 't-agy' }],
+    [],
+    localMap,
+    new Map()
+  )
+  assert.equal(mixedRecentGem.sessionId, 'orca-done-newer')
+  assert.equal(mixedRecentGem.nonGeminiDominant, false)
 })
 
-test('chrome.openCurrentSession and open-current-session command pass --session, --cwd fallback, and handle non-Gemini gracefully', async () => {
+test('chrome.openCurrentSession forwards --require-target, guards non-Gemini/mixed Bot folders, and surfaces real CDP errors', async () => {
   const cliInvocations: string[][] = []
   main.setCommandRunner(async (_file, args) => {
     cliInvocations.push(args)
@@ -483,18 +574,49 @@ test('chrome.openCurrentSession and open-current-session command pass --session,
           })
         }
       }
-      if (args.includes('--cwd') && args.includes('C:\\Workspaces\\FallbackRepo')) {
+      if (args.includes('orca-gem-cdp-err')) {
         return {
           exitCode: 0,
           stderr: '',
           stdout: JSON.stringify({
             ok: true,
             window_shown: true,
-            matched_session_id: 'int-cwd-1',
-            orca_session_id: 'orca-cwd-1',
-            conversation_url: 'https://gemini.google.com/app/chat_cwd',
-            tab_action: 'opened',
-            message: 'Restored Chrome and opened tab'
+            matched_session_id: 'int-cdp-1',
+            orca_session_id: 'orca-gem-cdp-err',
+            conversation_url: 'https://gemini.google.com/app/chat_cdp_err',
+            tab_action: 'none',
+            message:
+              'Restored 1 dedicated Chrome window(s). Tab switch skipped (CDP error: connection refused on 127.0.0.1:9223)'
+          })
+        }
+      }
+      if (args.includes('orca-gem-offline')) {
+        return {
+          exitCode: 1,
+          stderr: '',
+          stdout: JSON.stringify({
+            ok: false,
+            window_shown: false,
+            matched_session_id: 'int-off-1',
+            orca_session_id: 'orca-gem-offline',
+            conversation_url: 'https://gemini.google.com/app/chat_off',
+            tab_action: 'none',
+            message: 'No dedicated gemini-web-acp Chrome process found for port 9223.'
+          })
+        }
+      }
+      if (args.includes('orca-gem-unmatched')) {
+        return {
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            ok: true,
+            window_shown: false,
+            matched_session_id: null,
+            orca_session_id: null,
+            conversation_url: null,
+            tab_action: 'not_found',
+            message: 'No matching Gemini session found; Chrome window kept hidden (--require-target).'
           })
         }
       }
@@ -503,19 +625,19 @@ test('chrome.openCurrentSession and open-current-session command pass --session,
         stderr: '',
         stdout: JSON.stringify({
           ok: true,
-          window_shown: true,
+          window_shown: false,
           matched_session_id: null,
           orca_session_id: null,
           conversation_url: null,
           tab_action: 'not_found',
-          message: 'Restored Chrome; no session matched'
+          message: 'No matching Gemini session found (--require-target)'
         })
       }
     }
     return { exitCode: 0, stderr: '', stdout: '' }
   })
 
-  // Case 1: Active Gemini session -> --session + --cwd + --json -> activated
+  // Case 1: Active Gemini session -> passes --session, --cwd, --require-target, --json -> activated
   const host1 = mockHost({
     results: {
       'statusBar.update': { ok: true },
@@ -536,24 +658,6 @@ test('chrome.openCurrentSession and open-current-session command pass --session,
             sessionId: 'orca-gem-active'
           }
         ]
-      },
-      'agent.listSessions': {
-        sessions: [
-          {
-            sessionId: 'orca-gem-active',
-            agent: 'gemini',
-            title: 'Gemini Chat',
-            workspaceId: 'ws-1',
-            hostId: 'local',
-            branch: 'main',
-            createdAt: 1_700_000_000_000,
-            updatedAt: 1_700_000_100_000,
-            messageCount: 2,
-            totalTokens: 100,
-            running: true
-          }
-        ],
-        truncated: false
       },
       'workspace.list': {
         workspaces: [
@@ -583,6 +687,7 @@ test('chrome.openCurrentSession and open-current-session command pass --session,
     'orca-gem-active',
     '--cwd',
     'C:\\Workspaces\\Demo',
+    '--require-target',
     '--json'
   ])
 
@@ -591,53 +696,13 @@ test('chrome.openCurrentSession and open-current-session command pass --session,
   assert.deepEqual(worker1.refusals, [])
   await worker1.deactivate()
 
-  // Case 2: No Gemini session in agents.list -> falls back to --cwd from workspace.list() -> opened
+  // Case 2: Pure Antigravity workspace (0 Gemini agents) -> NEVER calls show-chrome, never pops Chrome
+  const callsBefore2 = cliInvocations.length
   const host2 = mockHost({
     results: {
       'statusBar.update': { ok: true },
       'workspace.readContext': {
-        workspaceId: 'ws-2',
-        branch: 'main',
-        displayName: 'FallbackRepo',
-        terminals: []
-      },
-      'agents.list': { agents: [] },
-      'agent.listSessions': { sessions: [], truncated: false },
-      'workspace.list': {
-        workspaces: [
-          {
-            id: 'ws-2',
-            kind: 'folder',
-            name: 'FallbackRepo',
-            path: 'C:\\Workspaces\\FallbackRepo',
-            branch: null,
-            hostId: 'local'
-          }
-        ],
-        truncated: false
-      }
-    }
-  })
-  const worker2 = await mountWorker(main, { host: host2 })
-  const res2 = await worker2.request('chrome.openCurrentSession')
-  assert.equal(res2.ok, true)
-  assert.equal(res2.tabAction, 'opened')
-  assert.equal(res2.message, '已在新标签页打开当前会话')
-  assert.deepEqual(cliInvocations[cliInvocations.length - 1], [
-    'show-chrome',
-    '--cwd',
-    'C:\\Workspaces\\FallbackRepo',
-    '--json'
-  ])
-  assert.deepEqual(worker2.refusals, [])
-  await worker2.deactivate()
-
-  // Case 3: Non-Gemini chat (Antigravity) with no matching workspace session -> shows Chrome with honest hint
-  const host3 = mockHost({
-    results: {
-      'statusBar.update': { ok: true },
-      'workspace.readContext': {
-        workspaceId: 'ws-3',
+        workspaceId: 'ws-agy',
         branch: 'main',
         displayName: 'AgyOnly',
         terminals: [{ id: 'term-agy', title: 'Antigravity' }]
@@ -654,16 +719,250 @@ test('chrome.openCurrentSession and open-current-session command pass --session,
           }
         ]
       },
-      'agent.listSessions': { sessions: [], truncated: false },
-      'workspace.list': { workspaces: [], truncated: false }
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-agy',
+            kind: 'folder',
+            name: 'AgyOnly',
+            path: 'C:\\Workspaces\\AgyOnly',
+            branch: null,
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      }
+    }
+  })
+  const worker2 = await mountWorker(main, { host: host2 })
+  const res2 = await worker2.request('chrome.openCurrentSession')
+  assert.equal(res2.ok, true)
+  assert.equal(res2.windowShown, false)
+  assert.equal(res2.tabAction, 'not_found')
+  assert.equal(res2.message, '当前不是 Gemini Web 会话（如需查看后台浏览器，请点「显示 Chrome」）')
+  assert.equal(
+    cliInvocations.length,
+    callsBefore2,
+    'pure non-Gemini workspace must NOT invoke show-chrome or fall back to --cwd'
+  )
+  await worker2.deactivate()
+
+  // Case 3: Mixed Bot folder (active/recent Antigravity + older done Gemini) -> NEVER calls show-chrome
+  const callsBefore3 = cliInvocations.length
+  const host3 = mockHost({
+    results: {
+      'statusBar.update': { ok: true },
+      'workspace.readContext': {
+        workspaceId: 'ws-bot',
+        branch: 'main',
+        displayName: 'Bot A',
+        terminals: [
+          { id: 't-agy', title: 'Home' },
+          { id: 't-gem', title: 'Chat' }
+        ]
+      },
+      'agents.list': {
+        agents: [
+          {
+            terminalId: 't-agy',
+            title: 'Home',
+            agent: 'antigravity',
+            state: 'done',
+            stateStartedAt: 1_700_000_900_000,
+            sessionId: 'agy-home-bot'
+          },
+          {
+            terminalId: 't-gem',
+            title: 'Chat',
+            agent: 'gemini',
+            state: 'done',
+            stateStartedAt: 1_700_000_100_000,
+            sessionId: 'orca-gem-old'
+          }
+        ]
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-bot',
+            kind: 'folder',
+            name: 'Bot A',
+            path: 'C:\\Workspaces\\BotA',
+            branch: null,
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      }
     }
   })
   const worker3 = await mountWorker(main, { host: host3 })
   const res3 = await worker3.request('chrome.openCurrentSession')
   assert.equal(res3.ok, true)
-  assert.equal(res3.windowShown, true)
-  assert.equal(res3.message, '当前非 Gemini 会话，已显示 Chrome')
-  assert.deepEqual(cliInvocations[cliInvocations.length - 1], ['show-chrome', '--json'])
-  assert.deepEqual(worker3.refusals, [])
+  assert.equal(res3.windowShown, false)
+  assert.equal(res3.tabAction, 'not_found')
+  assert.equal(
+    res3.message,
+    '当前活跃会话为非 Gemini 会话，未弹出 Chrome（切到 Gemini 会话后再点，或点「显示 Chrome」）'
+  )
+  assert.equal(
+    cliInvocations.length,
+    callsBefore3,
+    'mixed Bot folder dominated by Antigravity must NOT invoke show-chrome'
+  )
   await worker3.deactivate()
+
+  // Case 4: Mixed Bot folder where Gemini is active -> invokes show-chrome with --require-target
+  const host4 = mockHost({
+    results: {
+      'statusBar.update': { ok: true },
+      'workspace.readContext': {
+        workspaceId: 'ws-bot-2',
+        branch: 'main',
+        displayName: 'Bot B',
+        terminals: [
+          { id: 't-agy', title: 'Home' },
+          { id: 't-gem', title: 'Gemini' }
+        ]
+      },
+      'agents.list': {
+        agents: [
+          {
+            terminalId: 't-agy',
+            title: 'Home',
+            agent: 'antigravity',
+            state: 'done',
+            stateStartedAt: 1_700_000_900_000,
+            sessionId: 'agy-home-2'
+          },
+          {
+            terminalId: 't-gem',
+            title: 'Gemini',
+            agent: 'gemini',
+            state: 'working',
+            stateStartedAt: 1_700_000_100_000,
+            sessionId: 'orca-gem-active'
+          }
+        ]
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-bot-2',
+            kind: 'folder',
+            name: 'Bot B',
+            path: 'C:\\Workspaces\\BotB',
+            branch: null,
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      }
+    }
+  })
+  const worker4 = await mountWorker(main, { host: host4 })
+  const res4 = await worker4.request('chrome.openCurrentSession')
+  assert.equal(res4.ok, true)
+  assert.equal(res4.windowShown, true)
+  assert.equal(res4.tabAction, 'activated')
+  assert.ok(cliInvocations[cliInvocations.length - 1].includes('--require-target'))
+  await worker4.deactivate()
+
+  // Case 5: CDP error during tab switch -> MUST surface real CDP error, never "当前非 Gemini 会话"
+  const host5 = mockHost({
+    results: {
+      'statusBar.update': { ok: true },
+      'workspace.readContext': {
+        workspaceId: 'ws-cdp',
+        branch: 'main',
+        displayName: 'CdpErr',
+        terminals: [{ id: 't-gem', title: 'Gemini' }]
+      },
+      'agents.list': {
+        agents: [
+          {
+            terminalId: 't-gem',
+            title: 'Gemini',
+            agent: 'gemini',
+            state: 'working',
+            stateStartedAt: 1_700_000_100_000,
+            sessionId: 'orca-gem-cdp-err'
+          }
+        ]
+      },
+      'workspace.list': { workspaces: [], truncated: false }
+    }
+  })
+  const worker5 = await mountWorker(main, { host: host5 })
+  const res5 = await worker5.request('chrome.openCurrentSession')
+  assert.equal(res5.ok, false)
+  assert.match(res5.message, /CDP/)
+  assert.doesNotMatch(res5.message, /非 Gemini/)
+  await worker5.deactivate()
+
+  // Case 6: Chrome offline (ok: false) -> surfaces real error, never "当前非 Gemini 会话"
+  const host6 = mockHost({
+    results: {
+      'statusBar.update': { ok: true },
+      'workspace.readContext': {
+        workspaceId: 'ws-off',
+        branch: 'main',
+        displayName: 'Offline',
+        terminals: [{ id: 't-gem', title: 'Gemini' }]
+      },
+      'agents.list': {
+        agents: [
+          {
+            terminalId: 't-gem',
+            title: 'Gemini',
+            agent: 'gemini',
+            state: 'working',
+            stateStartedAt: 1_700_000_100_000,
+            sessionId: 'orca-gem-offline'
+          }
+        ]
+      },
+      'workspace.list': { workspaces: [], truncated: false }
+    }
+  })
+  const worker6 = await mountWorker(main, { host: host6 })
+  const res6 = await worker6.request('chrome.openCurrentSession')
+  assert.equal(res6.ok, false)
+  assert.equal(res6.windowShown, false)
+  assert.match(res6.message, /9223/)
+  assert.doesNotMatch(res6.message, /非 Gemini/)
+  await worker6.deactivate()
+
+  // Case 7: --require-target returns window_shown: false / not_found -> reports honest hidden hint
+  const host7 = mockHost({
+    results: {
+      'statusBar.update': { ok: true },
+      'workspace.readContext': {
+        workspaceId: 'ws-unmatched',
+        branch: 'main',
+        displayName: 'Unmatched',
+        terminals: [{ id: 't-gem', title: 'Gemini' }]
+      },
+      'agents.list': {
+        agents: [
+          {
+            terminalId: 't-gem',
+            title: 'Gemini',
+            agent: 'gemini',
+            state: 'working',
+            stateStartedAt: 1_700_000_100_000,
+            sessionId: 'orca-gem-unmatched'
+          }
+        ]
+      },
+      'workspace.list': { workspaces: [], truncated: false }
+    }
+  })
+  const worker7 = await mountWorker(main, { host: host7 })
+  const res7 = await worker7.request('chrome.openCurrentSession')
+  assert.equal(res7.ok, true)
+  assert.equal(res7.windowShown, false)
+  assert.equal(res7.tabAction, 'not_found')
+  assert.match(res7.message, /未弹出 Chrome/)
+  await worker7.deactivate()
 })

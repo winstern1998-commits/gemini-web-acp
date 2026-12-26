@@ -157,6 +157,7 @@ fn usage_atomic_persistence_and_unreachable_cdp_returns_stale_cache() {
 
     // 1. `--cached --json` reads directly without touching Chrome
     let out_cached = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "usage",
             "--cached",
@@ -176,6 +177,7 @@ fn usage_atomic_persistence_and_unreachable_cdp_returns_stale_cache() {
     drop(listener);
 
     let out_stale = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "usage",
             "--json",

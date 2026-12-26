@@ -360,6 +360,7 @@ fn mock_acp_end_to_end_verifies_bridge_injection_history_cleanliness_and_secret_
     .unwrap();
 
     let mut child = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "--acp",
             "--mock",
@@ -522,6 +523,7 @@ fn cancelled_first_turn_does_not_mark_context_injected_and_retry_still_injects()
     .unwrap();
 
     let mut child = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "--acp",
             "--mock",

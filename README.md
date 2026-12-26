@@ -110,7 +110,7 @@ orca plugin install <path-to-repo>\orca-plugin
 | --- | --- | --- |
 | `gemini-web-acp --acp` | `--cdp-url`, `--default-model`, `--session-mode`, `--delivery-mode`, `--mock` | 启动 ACP v1 stdio JSON-RPC 2.0 服务端（供 Orca 调用） |
 | `launch-chrome` | `--cdp-url <URL>`, `--background`, `--chrome-path <PATH>` | 启动独立 profile 的专属 Chrome（防节流），`--background` 就绪后自动隐身 |
-| `hide-chrome` / `show-chrome` | `--cdp-url <URL>`, `--session <ID>`, `--url <URL>`, `--cwd <PATH>`, `--json` | 将专属 Chrome 移出任务栏/Alt+Tab，或随时唤回桌面并直接聚焦/打开指定 Gemini Web 会话标签页 |
+| `hide-chrome` / `show-chrome` | `--cdp-url <URL>`, `--session <ID>`, `--url <URL>`, `--cwd <PATH>`, `--require-target`, `--json` | 将专属 Chrome 移出任务栏/Alt+Tab，或随时唤回前置并按 `chat_id` 复用/打开指定 Gemini Web 会话标签页（`--require-target` 无命中时不弹窗） |
 | `doctor` | `--cdp-url <URL>`, `--selectors <PATH>` | 诊断 CDP 连通性、Gemini 标签页、登录状态与选择器加载来源 |
 | `usage` | `--json`, `--cached` | 抓取 `gemini.google.com/usage` 5h/周用量（永不自动拉起 Chrome） |
 | `sync-deletes` | `--dry-run`, `--grace-secs <N>`, `--history`, `--limit <N>`, `--json` | 手动对账清理 Orca 已删会话，或只读查看 `sync-deletes.jsonl` 审计历史 |

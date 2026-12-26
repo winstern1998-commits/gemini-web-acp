@@ -2,6 +2,20 @@
 
 本文件记录 `gemini-web-acp` 各版本的主要功能与修复历史。自 `v26.1226.1` 起采用 **CalVer (`YY.(M)DD.R`)** 版本号规范（如 `26.1226.1` 表示 2026 年 12 月 26 日第 1 个发布版本）。
 
+## v26.1226.2
+
+- **彻底修复 `show-chrome` 唤出 Chrome 约 1 秒后被最大化 Orca 遮挡消失的问题**：
+  - 调整 `run_show_chrome` 执行顺序为「解析校验目标 -> 先恢复可见窗口 -> 再激活/打开 CDP 标签页 -> 最终强制前置」，避免在隐藏 `WS_EX_TOOLWINDOW` 状态下执行 `Page.bringToFront`；
+  - 加固 Win32 `force_foreground_window` 以突破 `SPI_GETFOREGROUNDLOCKTIMEOUT = 2147483647` 前台锁（`AllowSetForegroundWindow` + `IsIconic` 前置判断 + `ShowWindow` 后重设 `SetWindowPos` + 合成 Alt 轻触配合 `BringWindowToTop` / `SwitchToThisWindow` / `SetForegroundWindow` 并在置前后再清除 `HWND_TOPMOST` + 有界重试验证）；
+  - `find_dedicated_browser_pids` 优先采用原生 Win32 `EnumWindows` + `NtQueryInformationProcess`（毫秒级无子进程），PowerShell 兜底补齐 `CREATE_NO_WINDOW`，彻底消除控制台闪窗与延迟。
+- **严格非 Gemini 会话守卫与混合 Bot 文件夹识别（`show-chrome --require-target` + `orca-plugin/`）**：
+  - `show-chrome` 新增 `--require-target` 标志：未解析到有效 `conversation_url` 时直接退出 0 并返回 `window_shown: false`，不再误弹 Chrome；`load_sessions_readonly` 在 `sessions.json` 存在时以其为权威来源，避免残留旧 `sessions/*.json` 劫持；
+  - `orca-plugin/` 在 `agent.status.changed` 中跟踪全量 Agent（含非 Gemini）活跃时间戳：无 Gemini 会话或混合 Bot 文件夹中非 Gemini 会话处于活跃/更近活跃时直接内联提示、不回退 `--cwd` 且不弹出 Chrome；调用 `show-chrome` 始终携带 `--require-target` 并记录结构化日志，同时修复 CDP 异常被误报为非 Gemini 会话的问题（v26.1226.1 QA Minor #3）。
+- **严格 `chat_id` 标签页复用、空闲 `/app` 复用、受管账本统一与测试隔离**：
+  - `ensure_session_tab` 跨全部实时 `page` 目标按 `chat_id` 严格查重收编（自动关闭同 `chat_id` 多余空闲重复页），新会话/缺失会话优先复用空闲裸 `/app` 页，并机会性保持最多 1 个空闲裸 `/app` 页（绝不关闭 `busy` 页或最后 1 个标签页）；
+  - `show-chrome` 打开/复用标签页同步纳入 `ManagedTabStore` 账本与 LRU 回收（聚焦活跃页时保留 `busy: true`）；
+  - 全量 CLI 集成测试移除继承的 `GEMINI_WEB_ACP_CDP_URL`，杜绝 `cargo test` 向宿主机 9223 Chrome 泄漏标签页；对齐非 Windows 平台 `query_orca_session_activity_ms` 双表 fail-open 查询（v26.1226.1 QA Minor #4）。
+
 ## v26.1226.1
 
 - **版本号切换至 CalVer (`YY.(M)DD.R`)**：Rust CLI（`Cargo.toml`）与 `orca-plugin/` 同步从传统 SemVer（`0.9.5` / `0.7.0`）切换为日历版本号 `26.1226.1`，移除测试中硬编码旧版本号假设，确保两者平滑兼容。

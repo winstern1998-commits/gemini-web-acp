@@ -313,12 +313,14 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Strictly read-only loader for `<data_dir>/sessions.json` (plus any legacy
-/// `<data_dir>/sessions/*.json` files). Never creates directories, lock files,
-/// or mutates `sessions.json`.
+/// Strictly read-only loader for `<data_dir>/sessions.json`.
+/// When `sessions.json` exists, it is authoritative for live sessions (preventing
+/// deleted/ancient legacy `<data_dir>/sessions/*.json` files from hijacking lookups).
+/// Legacy `sessions/*.json` files are only read as a fallback when `sessions.json`
+/// does not exist yet. Never creates directories, lock files, or mutates `sessions.json`.
 pub fn load_sessions_readonly(data_dir: &Path) -> Result<Vec<SessionRecord>, String> {
     let index_path = data_dir.join("sessions.json");
-    let mut index = if index_path.is_file() {
+    if index_path.is_file() {
         let raw = std::fs::read_to_string(&index_path).map_err(|e| {
             format!(
                 "Failed to read sessions index '{}': {}",
@@ -326,7 +328,7 @@ pub fn load_sessions_readonly(data_dir: &Path) -> Result<Vec<SessionRecord>, Str
                 e
             )
         })?;
-        if raw.trim().is_empty() {
+        let index = if raw.trim().is_empty() {
             SessionsIndex::default()
         } else {
             serde_json::from_str::<SessionsIndex>(&raw).map_err(|e| {
@@ -336,11 +338,11 @@ pub fn load_sessions_readonly(data_dir: &Path) -> Result<Vec<SessionRecord>, Str
                     e
                 )
             })?
-        }
-    } else {
-        SessionsIndex::default()
-    };
+        };
+        return Ok(index.sessions.into_values().collect());
+    }
 
+    let mut index = SessionsIndex::default();
     let legacy_dir = data_dir.join("sessions");
     if legacy_dir.is_dir() {
         if let Ok(entries) = std::fs::read_dir(&legacy_dir) {

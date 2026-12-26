@@ -90,6 +90,7 @@ fn gemini_error_mapping_uses_32603_for_internal_and_32000_for_auth_required() {
 fn acp_stdio_wire_returns_32603_on_timeout_and_32000_on_auth_required() {
     let tmp = TempDir::new().unwrap();
     let mut child = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "--acp",
             "--mock",

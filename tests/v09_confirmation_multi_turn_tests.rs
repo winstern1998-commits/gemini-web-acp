@@ -465,7 +465,8 @@ struct MockClient {
 impl MockClient {
     fn spawn(data_dir: &Path) -> Self {
         let mut cmd = Command::new(BIN);
-        cmd.arg("--acp")
+        cmd.env_remove("GEMINI_WEB_ACP_CDP_URL")
+            .arg("--acp")
             .arg("--mock")
             .arg("--data-dir")
             .arg(data_dir)

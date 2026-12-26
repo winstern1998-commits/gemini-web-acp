@@ -20,7 +20,7 @@
 | `--no-auto-launch` | `GEMINI_WEB_ACP_AUTO_LAUNCH=0` | 默认启用自动拉起 | 关闭 CDP 不可达时的后台自动拉起 Chrome |
 | `--turn-timeout-secs <N>` | `GEMINI_WEB_ACP_TURN_TIMEOUT_SECS` | `3600`（可在 `config.json` 设 `turn_timeout_secs`） | 单轮硬性总时长上限，适配超长 Task 模式工作流 |
 | `--turn-idle-timeout-secs <N>` | `GEMINI_WEB_ACP_TURN_IDLE_TIMEOUT_SECS` | `600`（`0` 禁用，可在 `config.json` 设 `turn_idle_timeout_secs`） | 基于活跃度的空闲超时：有新思考/工具/正文或等待确认即续期，超时返回 `-32603` |
-| `--max-open-tabs <N>` | `GEMINI_WEB_ACP_MAX_OPEN_TABS` | `6`（可在 `config.json` 设 `max_open_tabs`） | 受管标签页 LRU 上限，超出时仅关闭最旧空闲受管标签 |
+| `--max-open-tabs <N>` | `GEMINI_WEB_ACP_MAX_OPEN_TABS` | `6`（可在 `config.json` 设 `max_open_tabs`） | 受管标签页 LRU 上限；按 `chat_id` 严格去重复用、复用空闲 `/app` 页并最多保留 1 个空闲 `/app` 页，超出时仅关闭最旧空闲受管标签 |
 | `--auto-sync-deletes` / `--no-auto-sync-deletes` | `GEMINI_WEB_ACP_AUTO_SYNC_DELETES` | 默认启用（可在 `config.json` 设 `auto_sync_deletes`） | ACP 进程内在 `session/new` 与每轮 `session/prompt` 后按 5 分钟跨进程节流后台对账 |
 | `--grace-secs <N>` | `GEMINI_WEB_ACP_SYNC_DELETE_GRACE_SECS` | `15`（可在 `config.json` 设 `sync_delete_grace_secs`） | 已确认存在会话从 Orca 移除后的宽限期（秒） |
 | `--orca-db <PATH>` | `GEMINI_WEB_ACP_ORCA_DB` | `%APPDATA%\orca\agent-session-domain.db` | 指定 Orca 本地 SQLite 数据库路径 |
@@ -118,7 +118,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\test-acp-mock.ps1
 .\target\release\gemini-web-acp.exe usage --cached --json
 
 # 唤出隐藏 Chrome 并直接激活（或新开）指定会话对应的 Gemini Web 标签页（严格只读 sessions.json / config.json）
-.\target\release\gemini-web-acp.exe show-chrome --session <orca_session_id_or_internal_id> --json
+.\target\release\gemini-web-acp.exe show-chrome --session <orca_session_id_or_internal_id> --require-target --json
 .\target\release\gemini-web-acp.exe show-chrome --url https://gemini.google.com/app/<chat_id> --json
 .\target\release\gemini-web-acp.exe show-chrome --cwd <workspace_path> --json
 
@@ -128,8 +128,8 @@ orca plugin test .\orca-plugin
 orca plugin check .\orca-plugin
 ```
 
-- **`show-chrome` 解析优先级**：`--url`（完整 URL 或裸 chat ID，兼容 `/app/<id>` 与 `/gem/<gem_id>/<id>`）> `--session <id>`（优先匹配 `orca_session_id`，其次内部 `session_id`；传入多个 `--session` 候选时会结合 Orca 只读 `agent-session-domain.db` 活跃时间择优）> `--cwd <path>`（按规范化路径匹配最近更新且含 `conversation_url` 的会话）。未找到映射或尚未生成链接时仍会优雅唤出 Chrome，并在 `--json` 中返回 `tab_action: "not_found"` / `"no_conversation_url"`。
-- **Orca 插件一键「打开当前会话」**：在 `Gemini Web Usage` 右侧栏点击 **「打开当前会话」** 按钮（或在命令面板执行 `Show Chrome & Open Current Gemini Session`），插件会通过 `workspace.readContext`、`agents.list`、`workspace.list` 及只读 `sessions.json` 自动识别当前聚焦工作区的 Gemini 会话并调用 `show-chrome --json` 跳转对应标签页；若当前为非 Gemini 会话仍会显示 Chrome 并给出明确提示。
+- **`show-chrome` 解析优先级与 `--require-target`**：`--url`（完整 URL 或裸 chat ID，兼容 `/app/<id>` 与 `/gem/<gem_id>/<id>`）> `--session <id>`（优先匹配 `orca_session_id`，其次内部 `session_id`；传入多个 `--session` 候选时会结合 Orca 只读 `agent-session-domain.db` 活跃时间择优）> `--cwd <path>`（按规范化路径匹配最近更新且含 `conversation_url` 的会话）。`sessions.json` 存在时作为实时会话权威来源（不被残留旧 `sessions/*.json` 劫持）。传入 `--require-target` 且未命中有效会话链接时直接返回 `window_shown: false` 而不弹出 Chrome；不传 `--require-target`（如「显示 Chrome」按钮）则无条件恢复并可靠前置窗口。打开/复用标签页同时纳入 `managed-tabs.json` LRU 回收管理。
+- **Orca 插件一键「打开当前会话」**：在 `Gemini Web Usage` 右侧栏点击 **「打开当前会话」** 按钮（或在命令面板执行 `Show Chrome & Open Current Gemini Session`），插件结合 `workspace.readContext`、`agents.list`、`agent.status.changed` 全量活跃时间与只读 `sessions.json` 自动判定当前会话：若当前工作区无 Gemini 会话、或混合 Bot 文件夹中当前活跃/最近会话为非 Gemini（如 Antigravity），则直接内联提示且绝不误弹 Chrome；命中 Gemini 会话时通过 `show-chrome --require-target --json` 跳转对应标签页，CDP 异常时直接呈现真实错误。
 
 > `usage` 使用独立 `usage.lock` 锁与原子写入 `usage.json`，抓取后无条件关闭临时标签页，绝不自动拉起 Chrome。`doctor`、`sync-deletes --dry-run`、`sync-deletes --history`、`autostart status` 与 `show-chrome` 均严格只读，不会创建或修改 `config.json`。
 

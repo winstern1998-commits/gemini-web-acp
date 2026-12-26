@@ -15,7 +15,8 @@ struct RpcClient {
 impl RpcClient {
     fn spawn(data_dir: &Path, extra_args: &[&str], mock_delay_ms: u64) -> Self {
         let mut cmd = Command::new(BIN);
-        cmd.arg("--acp")
+        cmd.env_remove("GEMINI_WEB_ACP_CDP_URL")
+            .arg("--acp")
             .arg("--approval-mode")
             .arg("default")
             .arg("--mock")
@@ -73,6 +74,7 @@ impl RpcClient {
 #[test]
 fn version_satisfies_orca_minimum_0_68_0() {
     let out = Command::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .arg("--version")
         .output()
         .expect("run --version");
@@ -352,7 +354,8 @@ fn cdp_unreachable_returns_non_401_transport_error_code() {
     drop(listener);
 
     let mut cmd = Command::new(BIN);
-    cmd.arg("--acp")
+    cmd.env_remove("GEMINI_WEB_ACP_CDP_URL")
+        .arg("--acp")
         .arg("--approval-mode")
         .arg("default")
         .arg("--no-auto-launch")

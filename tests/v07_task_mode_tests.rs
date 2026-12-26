@@ -153,6 +153,7 @@ fn acp_exposes_and_updates_session_mode_config_option() {
 
     let tmp = TempDir::new().unwrap();
     let mut child = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "--acp",
             "--mock",

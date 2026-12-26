@@ -96,6 +96,7 @@ pub struct ShowChromeArgs {
     pub url: Option<String>,
     pub cwd: Option<String>,
     pub json: bool,
+    pub require_target: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,6 +319,7 @@ where
     let mut cli_cwd: Option<String> = None;
     let mut background = false;
     let mut json_flag = false;
+    let mut require_target_flag = false;
     let mut cached_flag = false;
     let mut dry_run_flag = false;
     let mut history_flag = false;
@@ -430,6 +432,9 @@ where
             }
             "--json" => {
                 json_flag = true;
+            }
+            "--require-target" => {
+                require_target_flag = true;
             }
             "--cached" => {
                 cached_flag = true;
@@ -700,6 +705,7 @@ where
             url: cli_url,
             cwd: cli_cwd,
             json: json_flag,
+            require_target: require_target_flag,
         })),
         Some("doctor") => Ok(Command::Doctor(DoctorArgs {
             cdp_url,
@@ -836,6 +842,7 @@ OPTIONS:
       --session <ID>                 Focus/open tab for matching orca_session_id or internal session_id
       --url <URL_OR_CHAT_ID>         Explicit Gemini conversation URL or bare chat ID
       --cwd <PATH>                   Fallback: match most recently updated session with URL for this workspace path
+      --require-target               Do not show Chrome if no matching session with a valid conversation URL resolves
       --json                         Output machine-readable JSON result
       --port <PORT>                  Chrome CDP port on 127.0.0.1 (overrides --cdp-url/config.json)
       --cdp-url <URL>                Chrome CDP HTTP URL (default: from config.json or http://127.0.0.1:9222)
@@ -911,7 +918,7 @@ USAGE:
   gemini-web-acp --acp [OPTIONS]
   gemini-web-acp launch-chrome [--background] [OPTIONS]
   gemini-web-acp hide-chrome [OPTIONS]
-  gemini-web-acp show-chrome [--session <ID>] [--url <URL>] [--cwd <PATH>] [--json] [OPTIONS]
+  gemini-web-acp show-chrome [--session <ID>] [--url <URL>] [--cwd <PATH>] [--require-target] [--json] [OPTIONS]
   gemini-web-acp doctor [OPTIONS]
   gemini-web-acp usage [--json] [--cached] [OPTIONS]
   gemini-web-acp sync-deletes [--dry-run] [--json] [--grace-secs <SECS>] [OPTIONS]

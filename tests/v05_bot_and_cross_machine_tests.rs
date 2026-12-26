@@ -303,6 +303,7 @@ fn v04_minor_2_legacy_resumed_session_does_not_receive_surprise_turn1_injection(
     .unwrap();
 
     let mut child = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
         .args([
             "--acp",
             "--mock",
