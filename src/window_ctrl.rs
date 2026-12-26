@@ -151,6 +151,23 @@ pub fn is_rect_on_screen(rect: SavedWindowRect, virtual_screen: WorkArea) -> boo
         && rect.y < virtual_screen.bottom
 }
 
+/// Pure helper evaluating whether a top-level dedicated Chrome Win32 window is currently
+/// visible on-screen to the user (i.e. visible, not minimized, without `WS_EX_TOOLWINDOW`,
+/// and intersecting the virtual desktop).
+pub fn is_win32_window_considered_visible(
+    is_visible: bool,
+    ex_style: isize,
+    is_iconic: bool,
+    rect: SavedWindowRect,
+    virtual_screen: WorkArea,
+) -> bool {
+    const WS_EX_TOOLWINDOW_FLAG: isize = 0x0000_0080;
+    is_visible
+        && (ex_style & WS_EX_TOOLWINDOW_FLAG) == 0
+        && !is_iconic
+        && is_rect_on_screen(rect, virtual_screen)
+}
+
 /// Strictly match ONLY the dedicated gemini-web-acp Chrome/Edge main browser process.
 /// Rejects child processes (`--type=...`) and any personal browser instances.
 pub fn matches_dedicated_browser_cmdline(cmdline: &str, port: u16, profile_dir: &Path) -> bool {
@@ -317,6 +334,7 @@ mod win32 {
         fn GetClassNameW(hwnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
         fn GetWindowTextLengthW(hwnd: isize) -> i32;
         fn GetWindow(hwnd: isize, u_cmd: u32) -> isize;
+        fn IsWindowVisible(hwnd: isize) -> i32;
         fn IsIconic(hwnd: isize) -> i32;
         fn GetWindowRect(hwnd: isize, lp_rect: *mut WinRect) -> i32;
         fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
@@ -754,6 +772,32 @@ mod win32 {
         }
     }
 
+    /// Lightweight, zero-subprocess Win32 check: returns true if any top-level window of the
+    /// dedicated Chrome process (matching `cdp_url` port or `<data_dir>/chrome-profile`) is
+    /// currently visible on-screen without `WS_EX_TOOLWINDOW`.
+    pub fn is_dedicated_chrome_window_visible_live(cdp_url: &str, data_dir: &Path) -> bool {
+        let Ok((_, port)) = parse_http_host_port(cdp_url) else {
+            return false;
+        };
+        let profile_dir = data_dir.join("chrome-profile");
+        let pids = find_dedicated_browser_pids_native(port, &profile_dir);
+        if pids.is_empty() {
+            return false;
+        }
+        let hwnds = find_target_hwnds(&pids);
+        if hwnds.is_empty() {
+            return false;
+        }
+        let virtual_screen = get_virtual_screen();
+        hwnds.into_iter().any(|hwnd| unsafe {
+            let visible = IsWindowVisible(hwnd) != 0;
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let iconic = IsIconic(hwnd) != 0;
+            let rect = read_window_rect(hwnd);
+            is_win32_window_considered_visible(visible, ex, iconic, rect, virtual_screen)
+        })
+    }
+
     pub fn hide_chrome_windows(cdp_url: &str, data_dir: &Path) -> Result<WindowActionSummary, String> {
         let (_, port) = parse_http_host_port(cdp_url)?;
         let profile_dir = data_dir.join("chrome-profile");
@@ -996,6 +1040,27 @@ pub fn show_chrome_windows(_cdp_url: &str, _data_dir: &Path) -> Result<WindowAct
 
 #[cfg(not(windows))]
 fn raise_chrome_windows_foreground(_pids: &[u32]) {}
+
+/// Returns `true` if the dedicated Chrome instance appears visible to the user, meaning
+/// background idle tab cleanup should pause for this sweep:
+/// 1. `<data_dir>/window-state.json` exists with `hidden == false`.
+/// 2. On Windows, any live top-level `Chrome_WidgetWin_1` window belonging to this dedicated
+///    Chrome process (matching `cdp_url` port / `<data_dir>/chrome-profile`) is visible on-screen
+///    without `WS_EX_TOOLWINDOW`.
+pub fn is_dedicated_chrome_visible(cdp_url: &str, data_dir: &Path) -> bool {
+    if let Some(state) = load_window_state(data_dir) {
+        if !state.hidden {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if win32::is_dedicated_chrome_window_visible_live(cdp_url, data_dir) {
+            return true;
+        }
+    }
+    false
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

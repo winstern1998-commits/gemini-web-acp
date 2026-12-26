@@ -348,6 +348,119 @@ pub fn select_reusable_tab_for_session(
     }
 }
 
+/// Pure plan produced by [`plan_idle_tab_sweep`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdleTabSweepPlan {
+    /// True when closing all `tabs_to_close` would otherwise leave 0 live page tabs in Chrome.
+    /// Callers MUST open and verify a bare `https://gemini.google.com/app` keep-alive tab BEFORE
+    /// closing any expired tabs when this is true.
+    pub need_keepalive_bare_tab: bool,
+    /// Ordered list of expired idle conversation tabs and excess idle bare `/app` tabs to close.
+    pub tabs_to_close: Vec<String>,
+}
+
+/// Pure, deterministic planner for automatic idle tab cleanup in dedicated Chrome.
+///
+/// Safety guarantees:
+/// - `idle_ttl_secs == 0` disables cleanup completely (returns empty plan).
+/// - Never schedules any tab with `busy == true` in `managed`.
+/// - Managed conversation tabs (`/app/<chat_id>` or `/gem/<gem>/<chat_id>`) expire only when
+///   `busy == false` and `now_ms - last_used_ms >= idle_ttl_secs * 1000`.
+/// - Unmanaged conversation tabs are recorded in `unmanaged_first_seen_ms` on first observation
+///   and expire only after remaining untouched for at least `idle_ttl_secs`.
+/// - Keeps at most 1 idle bare `https://gemini.google.com/app` tab (schedules excess bare `/app`
+///   tabs beyond 1 for closure).
+/// - Leaves non-Gemini / auth / `/usage` tabs untouched.
+/// - Sets `need_keepalive_bare_tab = true` whenever closing `tabs_to_close` would leave 0 live
+///   page tabs in Chrome.
+pub fn plan_idle_tab_sweep(
+    targets: &[CdpTarget],
+    managed: &[ManagedTab],
+    unmanaged_first_seen_ms: &mut HashMap<String, u64>,
+    now_ms: u64,
+    idle_ttl_secs: u64,
+) -> IdleTabSweepPlan {
+    if idle_ttl_secs == 0 {
+        return IdleTabSweepPlan::default();
+    }
+
+    let ttl_ms = idle_ttl_secs.saturating_mul(1000);
+    let page_targets: Vec<&CdpTarget> = targets
+        .iter()
+        .filter(|t| t.target_type == "page")
+        .collect();
+    if page_targets.is_empty() {
+        unmanaged_first_seen_ms.clear();
+        return IdleTabSweepPlan::default();
+    }
+
+    let managed_by_id: HashMap<&str, &ManagedTab> = managed
+        .iter()
+        .map(|t| (t.target_id.as_str(), t))
+        .collect();
+    let live_page_ids: HashSet<&str> = page_targets.iter().map(|t| t.id.as_str()).collect();
+
+    // Prune closed or now-managed entries from the in-memory unmanaged tracker.
+    unmanaged_first_seen_ms.retain(|id, _| {
+        live_page_ids.contains(id.as_str()) && !managed_by_id.contains_key(id.as_str())
+    });
+
+    let mut idle_bare_tabs: Vec<(usize, &CdpTarget, u64)> = Vec::new();
+    let mut expired_conversation_tabs: Vec<(&CdpTarget, u64)> = Vec::new();
+
+    for (idx, t) in page_targets.iter().copied().enumerate() {
+        let managed_entry = managed_by_id.get(t.id.as_str()).copied();
+        if managed_entry.map(|m| m.busy).unwrap_or(false) {
+            continue;
+        }
+
+        if is_bare_gemini_app_url(&t.url) {
+            let last_used = managed_entry.map(|m| m.last_used_ms).unwrap_or(0);
+            idle_bare_tabs.push((idx, t, last_used));
+            unmanaged_first_seen_ms.remove(&t.id);
+        } else if is_conversation_url(&t.url) {
+            if let Some(m) = managed_entry {
+                if now_ms.saturating_sub(m.last_used_ms) >= ttl_ms {
+                    expired_conversation_tabs.push((t, m.last_used_ms));
+                }
+            } else {
+                let first_seen = *unmanaged_first_seen_ms
+                    .entry(t.id.clone())
+                    .or_insert(now_ms);
+                if now_ms.saturating_sub(first_seen) >= ttl_ms {
+                    expired_conversation_tabs.push((t, first_seen));
+                }
+            }
+        }
+    }
+
+    // Oldest-first deterministic ordering for expired conversation tabs.
+    expired_conversation_tabs.sort_by_key(|(t, ts)| (*ts, t.id.as_str()));
+
+    let mut tabs_to_close: Vec<String> = expired_conversation_tabs
+        .into_iter()
+        .map(|(t, _)| t.id.clone())
+        .collect();
+
+    // Keep 1 idle bare /app tab (preferring the most recently used one); close excess bare /app tabs.
+    if idle_bare_tabs.len() > 1 {
+        idle_bare_tabs.sort_by_key(|(idx, _, last_used)| (std::cmp::Reverse(*last_used), *idx));
+        for (_, t, _) in idle_bare_tabs.into_iter().skip(1) {
+            tabs_to_close.push(t.id.clone());
+        }
+    }
+
+    if tabs_to_close.is_empty() {
+        return IdleTabSweepPlan::default();
+    }
+
+    let remaining_after_close = page_targets.len().saturating_sub(tabs_to_close.len());
+    IdleTabSweepPlan {
+        need_keepalive_bare_tab: remaining_after_close == 0,
+        tabs_to_close,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ManagedTabStore {
     data_dir: PathBuf,

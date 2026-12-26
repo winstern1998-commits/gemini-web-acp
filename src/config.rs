@@ -13,6 +13,7 @@ pub const DEFAULT_CDP_URL: &str = "http://127.0.0.1:9222";
 pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 3600;
 pub const DEFAULT_TURN_IDLE_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_MAX_OPEN_TABS: usize = 6;
+pub const DEFAULT_IDLE_TAB_TTL_SECS: u64 = 300;
 pub const GEMINI_APP_URL: &str = "https://gemini.google.com/app";
 
 fn default_true() -> bool {
@@ -39,6 +40,8 @@ pub struct PersistedConfig {
     pub auto_sync_deletes: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_delete_grace_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_tab_ttl_secs: Option<u64>,
 }
 
 impl Default for PersistedConfig {
@@ -53,6 +56,7 @@ impl Default for PersistedConfig {
             binary_path: None,
             auto_sync_deletes: true,
             sync_delete_grace_secs: None,
+            idle_tab_ttl_secs: None,
         }
     }
 }
@@ -321,6 +325,30 @@ pub fn resolve_sync_delete_grace_secs(
         }
     }
     crate::sync_deletes::DEFAULT_SYNC_DELETE_GRACE_SECS
+}
+
+/// Resolve `idle_tab_ttl_secs` (automatic idle tab auto-close TTL in seconds) with priority:
+/// 1. explicit `--idle-tab-ttl-secs` CLI flag (`0` disables idle tab closing)
+/// 2. `GEMINI_WEB_ACP_IDLE_TAB_TTL_SECS` environment variable (`0` disables)
+/// 3. `<data_dir>/config.json` (`idle_tab_ttl_secs`; `0` disables)
+/// 4. default `300` seconds (5 minutes)
+pub fn resolve_idle_tab_ttl_secs(
+    cli_val: Option<u64>,
+    env_val: Option<u64>,
+    data_dir: &Path,
+) -> u64 {
+    if let Some(v) = cli_val {
+        return v;
+    }
+    if let Some(v) = env_val {
+        return v;
+    }
+    if let Some(cfg) = load_persisted_config(data_dir) {
+        if let Some(v) = cfg.idle_tab_ttl_secs {
+            return v;
+        }
+    }
+    DEFAULT_IDLE_TAB_TTL_SECS
 }
 
 /// Pick an available local TCP port for Chrome CDP.

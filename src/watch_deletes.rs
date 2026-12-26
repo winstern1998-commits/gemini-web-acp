@@ -2,17 +2,20 @@ use crate::cdp::CdpClient;
 use crate::cli::{LaunchChromeArgs, SyncDeletesArgs, WatchDeletesArgs};
 use crate::config::GEMINI_APP_URL;
 use crate::delete_audit::{DeleteTrigger, DEFAULT_HISTORY_LIMIT};
-use crate::gemini_web::run_launch_chrome;
+use crate::gemini_web::{is_bare_gemini_app_url, run_launch_chrome};
 use crate::lock::FileLock;
 use crate::sync_deletes::{
     execute_sync_deletes_with_trigger_and_lock_timeout, resolve_orca_db_path, SyncDeletesReport,
 };
-use std::collections::HashSet;
+use crate::tab_pool::{now_millis, plan_idle_tab_sweep, ManagedTabStore};
+use crate::window_ctrl::is_dedicated_chrome_visible;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Mutex};
 
 /// Single-instance OS lock filename held for the lifetime of `watch-deletes`.
 pub const WATCH_DELETES_LOCK_FILE: &str = "watch-deletes.lock";
@@ -20,6 +23,8 @@ pub const WATCH_DELETES_LOCK_FILE: &str = "watch-deletes.lock";
 pub const DEFAULT_WATCH_DEBOUNCE_MS: u64 = 3000;
 /// Default periodic fallback reconciliation interval (5 minutes; 0 disables).
 pub const DEFAULT_WATCH_FALLBACK_INTERVAL_SECS: u64 = 300;
+/// Default periodic idle-tab sweep interval inside `watch-deletes` (60 seconds; 0 disables).
+pub const DEFAULT_IDLE_TAB_SWEEP_SECS: u64 = 60;
 
 pub fn watch_deletes_lock_path(data_dir: &Path) -> PathBuf {
     data_dir.join(WATCH_DELETES_LOCK_FILE)
@@ -72,10 +77,172 @@ pub struct WatchLoopConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleSweepSkipReason {
+    Disabled,
+    ChromeVisible,
+    SetupLockBusy,
+    CdpUnreachable,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdleSweepReport {
+    pub skipped: Option<IdleSweepSkipReason>,
+    pub keepalive_created: bool,
+    pub closed_target_ids: Vec<String>,
+    pub failed_target_ids: Vec<String>,
+}
+
+/// Run a single fail-open idle-tab cleanup sweep against dedicated Chrome using current system time.
+pub async fn run_idle_tab_sweep_once(
+    cdp: &CdpClient,
+    data_dir: &Path,
+    idle_ttl_secs: u64,
+    unmanaged_first_seen_ms: &mut HashMap<String, u64>,
+) -> IdleSweepReport {
+    run_idle_tab_sweep_at(
+        cdp,
+        data_dir,
+        idle_ttl_secs,
+        now_millis(),
+        unmanaged_first_seen_ms,
+    )
+    .await
+}
+
+/// Deterministic timestamp-injected variant of [`run_idle_tab_sweep_once`] for unit & integration tests.
+pub async fn run_idle_tab_sweep_at(
+    cdp: &CdpClient,
+    data_dir: &Path,
+    idle_ttl_secs: u64,
+    now_ms: u64,
+    unmanaged_first_seen_ms: &mut HashMap<String, u64>,
+) -> IdleSweepReport {
+    if idle_ttl_secs == 0 {
+        return IdleSweepReport {
+            skipped: Some(IdleSweepSkipReason::Disabled),
+            ..Default::default()
+        };
+    }
+
+    // Guard 1: Pause completely while dedicated Chrome is visible to the user.
+    // Also reset unmanaged first-seen timestamps so tabs viewed while visible get a full fresh TTL
+    // after the user hides Chrome again.
+    if is_dedicated_chrome_visible(cdp.base_url(), data_dir) {
+        unmanaged_first_seen_ms.clear();
+        return IdleSweepReport {
+            skipped: Some(IdleSweepSkipReason::ChromeVisible),
+            ..Default::default()
+        };
+    }
+
+    // Coordinate with ensure_session_tab via non-blocking cdp-setup.lock so we never race with
+    // active turn setup or block ACP prompt startup.
+    let setup_lock_path = data_dir.join("cdp-setup.lock");
+    let _setup_lock = match FileLock::try_acquire(&setup_lock_path) {
+        Ok(Some(lock)) => lock,
+        Ok(None) | Err(_) => {
+            return IdleSweepReport {
+                skipped: Some(IdleSweepSkipReason::SetupLockBusy),
+                ..Default::default()
+            };
+        }
+    };
+
+    // Fail-open when Chrome CDP is offline/unreachable (zero log spam).
+    let targets = match cdp.list_targets().await {
+        Ok(t) => t,
+        Err(_) => {
+            return IdleSweepReport {
+                skipped: Some(IdleSweepSkipReason::CdpUnreachable),
+                ..Default::default()
+            };
+        }
+    };
+
+    let tab_store = ManagedTabStore::new(data_dir);
+    let managed = tab_store.list();
+    let plan = plan_idle_tab_sweep(
+        &targets,
+        &managed,
+        unmanaged_first_seen_ms,
+        now_ms,
+        idle_ttl_secs,
+    );
+
+    if plan.tabs_to_close.is_empty() {
+        return IdleSweepReport::default();
+    }
+
+    let mut remaining_page_count = targets.iter().filter(|t| t.target_type == "page").count();
+    let mut keepalive_created = false;
+
+    // Guard 3: Keep-alive invariant — before closing tabs such that 0 page tabs would remain,
+    // FIRST open 1 bare https://gemini.google.com/app tab and verify it exists in /json/list!
+    if plan.need_keepalive_bare_tab {
+        let closing_set: HashSet<&str> = plan.tabs_to_close.iter().map(String::as_str).collect();
+        if let Ok(new_tid) = cdp.create_tab_with_fallback(GEMINI_APP_URL).await {
+            if let Ok(refreshed) = cdp.list_targets().await {
+                let keepalive_verified = refreshed.iter().any(|t| {
+                    t.target_type == "page"
+                        && (t.id == new_tid
+                            || (is_bare_gemini_app_url(&t.url)
+                                && !closing_set.contains(t.id.as_str())))
+                });
+                if keepalive_verified {
+                    remaining_page_count = refreshed
+                        .iter()
+                        .filter(|t| t.target_type == "page")
+                        .count();
+                    keepalive_created = true;
+                }
+            }
+        }
+    }
+
+    let mut closed_target_ids = Vec::new();
+    let mut failed_target_ids = Vec::new();
+
+    for tid in &plan.tabs_to_close {
+        // Hard safety invariant: NEVER close the last remaining page tab in Chrome!
+        if remaining_page_count <= 1 {
+            break;
+        }
+        match cdp.close_tab_verified(tid).await {
+            Ok(()) => {
+                remaining_page_count = remaining_page_count.saturating_sub(1);
+                unmanaged_first_seen_ms.remove(tid);
+                closed_target_ids.push(tid.clone());
+            }
+            Err(_) => {
+                failed_target_ids.push(tid.clone());
+            }
+        }
+    }
+
+    if !closed_target_ids.is_empty() {
+        let _ = tab_store.remove_targets(&closed_target_ids);
+        eprintln!(
+            "[gemini-web-acp] watch-deletes: closed {} idle tab(s) (ttl={}s, keepalive_created={})",
+            closed_target_ids.len(),
+            idle_ttl_secs,
+            keepalive_created
+        );
+    }
+
+    IdleSweepReport {
+        skipped: None,
+        keepalive_created,
+        closed_target_ids,
+        failed_target_ids,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScheduledTimer {
     Debounce,
     GraceFollowup,
     Fallback,
+    IdleTabSweep,
 }
 
 async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
@@ -93,18 +260,46 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
 /// Testable with injected `fs_rx`, `shutdown_rx`, and `run_sync_pass`.
 pub async fn run_watch_deletes_loop<F, Fut>(
     cfg: WatchLoopConfig,
-    mut fs_rx: mpsc::UnboundedReceiver<()>,
-    mut shutdown_rx: watch::Receiver<bool>,
-    mut run_sync_pass: F,
+    fs_rx: mpsc::UnboundedReceiver<()>,
+    shutdown_rx: watch::Receiver<bool>,
+    run_sync_pass: F,
 ) where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<SyncDeletesReport, String>>,
+{
+    run_watch_deletes_loop_with_idle_sweep(
+        cfg,
+        None,
+        fs_rx,
+        shutdown_rx,
+        run_sync_pass,
+        || async {},
+    )
+    .await;
+}
+
+/// Extended `watch-deletes` event loop that also drives an independent periodic idle-tab sweep
+/// timer without interfering with delete-sync debounce, grace follow-up, or fallback timers.
+pub async fn run_watch_deletes_loop_with_idle_sweep<F, Fut, I, IFut>(
+    cfg: WatchLoopConfig,
+    idle_sweep_interval: Option<Duration>,
+    mut fs_rx: mpsc::UnboundedReceiver<()>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut run_sync_pass: F,
+    mut run_idle_sweep: I,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<SyncDeletesReport, String>>,
+    I: FnMut() -> IFut,
+    IFut: Future<Output = ()>,
 {
     let mut debounce_deadline: Option<tokio::time::Instant> = None;
     let mut grace_followup_deadline: Option<tokio::time::Instant> = None;
     let mut fallback_deadline: Option<tokio::time::Instant> = cfg
         .fallback_interval
         .map(|d| tokio::time::Instant::now() + d);
+    let mut idle_sweep_deadline: Option<tokio::time::Instant> =
+        idle_sweep_interval.map(|d| tokio::time::Instant::now() + d);
     let mut last_error: Option<String> = None;
     let mut fs_channel_open = true;
 
@@ -158,12 +353,13 @@ pub async fn run_watch_deletes_loop<F, Fut>(
             break;
         }
 
-        // Pick the earliest active deadline among debounce, grace follow-up, and fallback.
+        // Pick the earliest active deadline among debounce, grace follow-up, fallback, and idle sweep.
         let mut next_timer: Option<(tokio::time::Instant, ScheduledTimer)> = None;
         for (dl_opt, kind) in [
             (debounce_deadline, ScheduledTimer::Debounce),
             (grace_followup_deadline, ScheduledTimer::GraceFollowup),
             (fallback_deadline, ScheduledTimer::Fallback),
+            (idle_sweep_deadline, ScheduledTimer::IdleTabSweep),
         ] {
             if let Some(dl) = dl_opt {
                 match next_timer {
@@ -225,11 +421,17 @@ pub async fn run_watch_deletes_loop<F, Fut>(
                 while fs_rx.try_recv().is_ok() {}
                 debounce_deadline = Some(tokio::time::Instant::now() + cfg.debounce);
             }
+            LoopEvent::TimerFired(ScheduledTimer::IdleTabSweep) => {
+                run_idle_sweep().await;
+                idle_sweep_deadline =
+                    idle_sweep_interval.map(|d| tokio::time::Instant::now() + d);
+            }
             LoopEvent::TimerFired(kind) => {
                 match kind {
                     ScheduledTimer::Debounce => debounce_deadline = None,
                     ScheduledTimer::GraceFollowup => grace_followup_deadline = None,
                     ScheduledTimer::Fallback => fallback_deadline = None,
+                    ScheduledTimer::IdleTabSweep => unreachable!(),
                 }
                 let res = run_sync_pass().await;
                 apply_pass_outcome(
@@ -257,8 +459,8 @@ pub async fn run_watch_deletes_cli(args: &WatchDeletesArgs) -> Result<(), String
         }
         spawn_watch_deletes_detached(args)?;
         println!(
-            "Started gemini-web-acp watch-deletes in background (cdp={}, grace={}s, debounce={}ms).",
-            args.cdp_url, args.grace_secs, args.debounce_ms
+            "Started gemini-web-acp watch-deletes in background (cdp={}, grace={}s, debounce={}ms, idle_tab_ttl={}s).",
+            args.cdp_url, args.grace_secs, args.debounce_ms, args.idle_tab_ttl_secs
         );
         return Ok(());
     }
@@ -314,20 +516,46 @@ pub async fn run_watch_deletes_cli(args: &WatchDeletesArgs) -> Result<(), String
         run_initial_pass: true,
     };
 
+    let idle_sweep_interval = if args.idle_tab_ttl_secs == 0 || args.idle_tab_sweep_secs == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(args.idle_tab_sweep_secs))
+    };
+
+    let idle_cdp = CdpClient::new(args.cdp_url.clone());
+    let idle_data_dir = args.data_dir.clone();
+    let idle_ttl_secs = args.idle_tab_ttl_secs;
+    let unmanaged_first_seen = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
+
     let empty_busy = HashSet::new();
-    run_watch_deletes_loop(loop_cfg, fs_rx, shutdown_rx, || {
-        let sync_args_ref = &sync_args;
-        let busy_ref = &empty_busy;
-        async move {
-            execute_sync_deletes_with_trigger_and_lock_timeout(
-                sync_args_ref,
-                busy_ref,
-                DeleteTrigger::WatchDeletes,
-                Duration::from_secs(5),
-            )
-            .await
-        }
-    })
+    run_watch_deletes_loop_with_idle_sweep(
+        loop_cfg,
+        idle_sweep_interval,
+        fs_rx,
+        shutdown_rx,
+        || {
+            let sync_args_ref = &sync_args;
+            let busy_ref = &empty_busy;
+            async move {
+                execute_sync_deletes_with_trigger_and_lock_timeout(
+                    sync_args_ref,
+                    busy_ref,
+                    DeleteTrigger::WatchDeletes,
+                    Duration::from_secs(5),
+                )
+                .await
+            }
+        },
+        || {
+            let cdp_ref = &idle_cdp;
+            let data_dir_ref = &idle_data_dir;
+            let tracker = Arc::clone(&unmanaged_first_seen);
+            async move {
+                let mut map = tracker.lock().await;
+                let _ = run_idle_tab_sweep_once(cdp_ref, data_dir_ref, idle_ttl_secs, &mut map).await;
+            }
+        },
+    )
     .await;
 
     signal_task.abort();
@@ -371,7 +599,11 @@ fn spawn_watch_deletes_detached(args: &WatchDeletesArgs) -> Result<(), String> {
         .arg("--debounce-ms")
         .arg(args.debounce_ms.to_string())
         .arg("--fallback-interval-secs")
-        .arg(args.fallback_interval_secs.to_string());
+        .arg(args.fallback_interval_secs.to_string())
+        .arg("--idle-tab-ttl-secs")
+        .arg(args.idle_tab_ttl_secs.to_string())
+        .arg("--idle-tab-sweep-secs")
+        .arg(args.idle_tab_sweep_secs.to_string());
 
     if let Some(ref db) = args.orca_db_path {
         cmd.arg("--orca-db").arg(db);

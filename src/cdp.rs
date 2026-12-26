@@ -85,6 +85,74 @@ impl CdpClient {
         Ok(())
     }
 
+    /// Close a tab via direct TCP `GET /json/close/<target_id>` (bypasses HTTP proxy).
+    pub async fn close_tab_http(&self, target_id: &str) -> Result<(), String> {
+        let path = format!("/json/close/{}", target_id);
+        let _ = cdp_http_request(&self.base_url, "GET", &path).await?;
+        Ok(())
+    }
+
+    /// Close a tab and strictly return `Err` if Chrome could not close it.
+    /// Tries proxy-bypass `GET /json/close/<target_id>` first, falling back to
+    /// browser WebSocket `Target.closeTarget` (verifying `success != false`).
+    pub async fn close_tab_verified(&self, target_id: &str) -> Result<(), String> {
+        match self.close_tab_http(target_id).await {
+            Ok(()) => Ok(()),
+            Err(http_err) => {
+                let ver = self.version().await.map_err(|ver_err| {
+                    format!(
+                        "Failed to close tab '{}': HTTP error ({}); /json/version error ({})",
+                        target_id, http_err, ver_err
+                    )
+                })?;
+                if ver.web_socket_debugger_url.is_empty() {
+                    return Err(format!(
+                        "Failed to close tab '{}': HTTP error ({}); browser webSocketDebuggerUrl is empty",
+                        target_id, http_err
+                    ));
+                }
+                let mut browser = CdpConnection::connect(&ver.web_socket_debugger_url)
+                    .await
+                    .map_err(|ws_err| {
+                        format!(
+                            "Failed to close tab '{}': HTTP error ({}); WS connect error ({})",
+                            target_id, http_err, ws_err
+                        )
+                    })?;
+                let res = browser
+                    .call("Target.closeTarget", json!({ "targetId": target_id }))
+                    .await
+                    .map_err(|ws_err| {
+                        format!(
+                            "Failed to close tab '{}': HTTP error ({}); Target.closeTarget error ({})",
+                            target_id, http_err, ws_err
+                        )
+                    })?;
+                if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
+                    return Err(format!(
+                        "Target.closeTarget returned success=false for tab '{}'",
+                        target_id
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Create a new tab without forcing foreground focus (tries browser WS `Target.createTarget`,
+    /// falling back to proxy-bypass `PUT /json/new?<url>`).
+    pub async fn create_tab_with_fallback(&self, url: &str) -> Result<String, String> {
+        match self.create_tab(url).await {
+            Ok(id) => Ok(id),
+            Err(ws_err) => self.create_tab_http(url).await.map_err(|http_err| {
+                format!(
+                    "Failed to create tab for '{}': WS Target.createTarget error ({}); HTTP PUT /json/new error ({})",
+                    url, ws_err, http_err
+                )
+            }),
+        }
+    }
+
     pub async fn activate_tab(&self, target_id: &str) -> Result<(), String> {
         let ver = self.version().await?;
         if ver.web_socket_debugger_url.is_empty() {

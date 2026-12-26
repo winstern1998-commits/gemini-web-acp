@@ -37,7 +37,7 @@
 ## 核心特性
 
 - **原生 ACP v1 流式体验**：支持实时回复、思考时间线、MCP 2/3 按钮审批卡片（Confirm / Allow always / Cancel / Show Chrome）、多图上传、`@file` 资源透传、`Task`/`Chat` 模式与 `Helium`/`Neon`/`Carbon` 模型切换及历史会话回放。
-- **专属 Chrome 生命周期与一键定位会话**：内置 `launch-chrome`、`hide-chrome`、`show-chrome` 与 `doctor`，默认启用防后台节流参数、免防火墙弹窗端口探测、受管标签页 LRU 回收与鉴权失效自动唤出窗口；`show-chrome` 支持 `--session` / `--url` / `--cwd` / `--json`，一键唤出隐藏 Chrome 并直接激活或打开对应 Gemini Web 会话标签页。
+- **专属 Chrome 生命周期与一键定位会话**：内置 `launch-chrome`、`hide-chrome`、`show-chrome` 与 `doctor`，默认启用防后台节流参数、免防火墙弹窗端口探测、受管标签页 LRU 回收、后台空闲标签自动清理（默认闲置 5 分钟关闭并保留 1 个 `/app` 保活页，前台可见时暂停）与鉴权失效自动唤出窗口；`show-chrome` 支持 `--session` / `--url` / `--cwd` / `--json`，一键唤出隐藏 Chrome 并直接激活或打开对应 Gemini Web 会话标签页。
 - **近实时删除同步与审计日志**：会话首轮落盘即校验 Orca 存在状态，确认后默认 `15s` 宽限期；配合原生 `watch-deletes` 守护进程在删除后约 15–20 秒自动清理 Gemini Web 侧边栏，并通过 `sync-deletes --history` 查看 NDJSON 审计历史。
 - **开箱即用开机自启**：内置 `autostart install / status / uninstall`，一键生成静默无黑框启动脚本并注册 Windows 登录计划任务，同时拉起 9223 专属 Chrome 与 `watch-deletes`。
 - **可选 Orca 用量状态栏插件**：仓库内置 [orca-plugin/](orca-plugin/) 与 `usage` 子命令，在 Orca 左下角实时展示 5 小时 / 每周 Gemini Web 用量，并在侧栏提供一键 **「打开当前会话」** 与 Chrome 显隐快捷操作及全局命令。
@@ -114,7 +114,7 @@ orca plugin install <path-to-repo>\orca-plugin
 | `doctor` | `--cdp-url <URL>`, `--selectors <PATH>` | 诊断 CDP 连通性、Gemini 标签页、登录状态与选择器加载来源 |
 | `usage` | `--json`, `--cached` | 抓取 `gemini.google.com/usage` 5h/周用量（永不自动拉起 Chrome） |
 | `sync-deletes` | `--dry-run`, `--grace-secs <N>`, `--history`, `--limit <N>`, `--json` | 手动对账清理 Orca 已删会话，或只读查看 `sync-deletes.jsonl` 审计历史 |
-| `watch-deletes` | `--grace-secs <15>`, `--debounce-ms <3000>`, `--fallback-interval-secs <300>`, `--ensure-chrome`, `--background`, `--port <N>` | 单实例常驻守护进程，监听 Orca SQLite 变更并在宽限期结束后自动同步删聊 |
+| `watch-deletes` | `--grace-secs <15>`, `--debounce-ms <3000>`, `--fallback-interval-secs <300>`, `--idle-tab-ttl-secs <300>`, `--ensure-chrome`, `--background`, `--port <N>` | 单实例常驻守护进程，监听 Orca SQLite 变更自动同步删聊，并周期清理隐藏 Chrome 中的闲置对话标签页（保留 1 个 `/app` 保活页） |
 | `autostart install` | `--port <9223>`, `--delay-secs <8>`, `--no-watch-deletes`, `--task-name <NAME>`, `--exe-path <PATH>` | 生成静默 VBS/PS1 启动器并注册当前用户登录计划任务（无需管理员权限） |
 | `autostart status` / `uninstall` | `--task-name <NAME>`, `--port <N>`, `--json` | 查询自启任务、CDP 与守护进程状态，或幂等移除任务与启动脚本 |
 

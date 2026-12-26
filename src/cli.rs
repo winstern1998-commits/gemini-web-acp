@@ -4,12 +4,14 @@ use crate::autostart::{
 use crate::cdp::parse_http_host_port;
 use crate::config::{
     default_data_dir, load_persisted_config, resolve_auto_sync_deletes, resolve_cdp_url,
-    resolve_default_model, resolve_default_session_mode, resolve_max_open_tabs,
-    resolve_sync_delete_grace_secs, resolve_turn_idle_timeout_secs, resolve_turn_timeout_secs,
-    AppConfig, DeliveryMode, ModelChoice, SessionMode,
+    resolve_default_model, resolve_default_session_mode, resolve_idle_tab_ttl_secs,
+    resolve_max_open_tabs, resolve_sync_delete_grace_secs, resolve_turn_idle_timeout_secs,
+    resolve_turn_timeout_secs, AppConfig, DeliveryMode, ModelChoice, SessionMode,
 };
 use crate::delete_audit::DEFAULT_HISTORY_LIMIT;
-use crate::watch_deletes::{DEFAULT_WATCH_DEBOUNCE_MS, DEFAULT_WATCH_FALLBACK_INTERVAL_SECS};
+use crate::watch_deletes::{
+    DEFAULT_IDLE_TAB_SWEEP_SECS, DEFAULT_WATCH_DEBOUNCE_MS, DEFAULT_WATCH_FALLBACK_INTERVAL_SECS,
+};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +146,8 @@ pub struct WatchDeletesArgs {
     pub grace_secs: u64,
     pub debounce_ms: u64,
     pub fallback_interval_secs: u64,
+    pub idle_tab_ttl_secs: u64,
+    pub idle_tab_sweep_secs: u64,
     pub ensure_chrome: bool,
     pub background: bool,
 }
@@ -297,6 +301,10 @@ where
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok());
 
+    let env_idle_tab_ttl_secs = std::env::var("GEMINI_WEB_ACP_IDLE_TAB_TTL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+
     let mut cli_cdp_url: Option<String> = None;
     let mut cli_port: Option<u16> = None;
     let mut delivery_mode = env_delivery;
@@ -329,6 +337,8 @@ where
     let mut cli_auto_sync_deletes: Option<bool> = None;
     let mut debounce_ms = DEFAULT_WATCH_DEBOUNCE_MS;
     let mut fallback_interval_secs = DEFAULT_WATCH_FALLBACK_INTERVAL_SECS;
+    let mut cli_idle_tab_ttl_secs: Option<u64> = None;
+    let mut idle_tab_sweep_secs = DEFAULT_IDLE_TAB_SWEEP_SECS;
     let mut ensure_chrome = false;
     let mut delay_secs = DEFAULT_AUTOSTART_DELAY_SECS;
     let mut no_watch_deletes = false;
@@ -476,6 +486,19 @@ where
                     .parse::<u64>()
                     .map_err(|_| format!("Invalid --fallback-interval-secs value '{}'", val))?;
             }
+            "--idle-tab-ttl-secs" => {
+                let val = next_val(tokens, &mut i, "--idle-tab-ttl-secs")?;
+                cli_idle_tab_ttl_secs = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| format!("Invalid --idle-tab-ttl-secs value '{}'", val))?,
+                );
+            }
+            "--idle-tab-sweep-secs" => {
+                let val = next_val(tokens, &mut i, "--idle-tab-sweep-secs")?;
+                idle_tab_sweep_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --idle-tab-sweep-secs value '{}'", val))?;
+            }
             "--ensure-chrome" => {
                 ensure_chrome = true;
             }
@@ -570,6 +593,16 @@ where
                         "--fallback-interval-secs" => {
                             fallback_interval_secs = val.parse::<u64>().map_err(|_| {
                                 format!("Invalid --fallback-interval-secs value '{}'", val)
+                            })?;
+                        }
+                        "--idle-tab-ttl-secs" => {
+                            cli_idle_tab_ttl_secs = Some(val.parse::<u64>().map_err(|_| {
+                                format!("Invalid --idle-tab-ttl-secs value '{}'", val)
+                            })?);
+                        }
+                        "--idle-tab-sweep-secs" => {
+                            idle_tab_sweep_secs = val.parse::<u64>().map_err(|_| {
+                                format!("Invalid --idle-tab-sweep-secs value '{}'", val)
                             })?;
                         }
                         "--delay-secs" => {
@@ -684,6 +717,8 @@ where
     let auto_sync_deletes =
         resolve_auto_sync_deletes(cli_auto_sync_deletes, env_auto_sync_deletes, &data_dir);
     let grace_secs = resolve_sync_delete_grace_secs(cli_grace_secs, env_grace_secs, &data_dir);
+    let idle_tab_ttl_secs =
+        resolve_idle_tab_ttl_secs(cli_idle_tab_ttl_secs, env_idle_tab_ttl_secs, &data_dir);
 
     match subcommand.as_deref() {
         Some("launch-chrome") => Ok(Command::LaunchChrome(LaunchChromeArgs {
@@ -745,6 +780,8 @@ where
             grace_secs,
             debounce_ms,
             fallback_interval_secs,
+            idle_tab_ttl_secs,
+            idle_tab_sweep_secs,
             ensure_chrome,
             background,
         })),
@@ -859,6 +896,8 @@ OPTIONS:
       --grace-secs <SECS>            Grace window for confirmed missing sessions (default: 15)
       --debounce-ms <MS>             Debounce window coalescing SQLite writes (default: 3000)
       --fallback-interval-secs <N>   Periodic fallback sweep interval; 0 disables (default: 300)
+      --idle-tab-ttl-secs <SECS>     Auto-close idle conversation tabs after N seconds; 0 disables (default: 300, env: GEMINI_WEB_ACP_IDLE_TAB_TTL_SECS)
+      --idle-tab-sweep-secs <SECS>   Periodic idle-tab sweep interval; 0 disables (default: 60)
       --ensure-chrome                Probe CDP on startup; if offline, launch dedicated Chrome in --background
       --background                   Re-spawn detached with no console window and exit 0 (idempotent)
       --orca-db <PATH>               Override Orca agent-session-domain.db path (env: GEMINI_WEB_ACP_ORCA_DB)

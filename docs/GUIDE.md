@@ -21,6 +21,8 @@
 | `--turn-timeout-secs <N>` | `GEMINI_WEB_ACP_TURN_TIMEOUT_SECS` | `3600`（可在 `config.json` 设 `turn_timeout_secs`） | 单轮硬性总时长上限，适配超长 Task 模式工作流 |
 | `--turn-idle-timeout-secs <N>` | `GEMINI_WEB_ACP_TURN_IDLE_TIMEOUT_SECS` | `600`（`0` 禁用，可在 `config.json` 设 `turn_idle_timeout_secs`） | 基于活跃度的空闲超时：有新思考/工具/正文或等待确认即续期，超时返回 `-32603` |
 | `--max-open-tabs <N>` | `GEMINI_WEB_ACP_MAX_OPEN_TABS` | `6`（可在 `config.json` 设 `max_open_tabs`） | 受管标签页 LRU 上限；按 `chat_id` 严格去重复用、复用空闲 `/app` 页并最多保留 1 个空闲 `/app` 页，超出时仅关闭最旧空闲受管标签 |
+| `--idle-tab-ttl-secs <N>` | `GEMINI_WEB_ACP_IDLE_TAB_TTL_SECS` | CLI > Env > `config.json` (`idle_tab_ttl_secs`) > `300`（`0` 禁用） | `watch-deletes` 守护进程自动关闭闲置对话标签页的超时秒数（默认 5 分钟）；仅在 Chrome 隐藏时生效，始终保留 1 个裸 `/app` 保活页 |
+| `--idle-tab-sweep-secs <N>` | — | `60`（`0` 禁用） | `watch-deletes` 周期性巡检闲置标签页的间隔秒数 |
 | `--auto-sync-deletes` / `--no-auto-sync-deletes` | `GEMINI_WEB_ACP_AUTO_SYNC_DELETES` | 默认启用（可在 `config.json` 设 `auto_sync_deletes`） | ACP 进程内在 `session/new` 与每轮 `session/prompt` 后按 5 分钟跨进程节流后台对账 |
 | `--grace-secs <N>` | `GEMINI_WEB_ACP_SYNC_DELETE_GRACE_SECS` | `15`（可在 `config.json` 设 `sync_delete_grace_secs`） | 已确认存在会话从 Orca 移除后的宽限期（秒） |
 | `--orca-db <PATH>` | `GEMINI_WEB_ACP_ORCA_DB` | `%APPDATA%\orca\agent-session-domain.db` | 指定 Orca 本地 SQLite 数据库路径 |
@@ -35,6 +37,7 @@
    - 使用 OS 原生目录监听（Windows `ReadDirectoryChangesW`）监控 `agent-session-domain.db` 所在目录（过滤 `.db` / `-wal` / `-journal` / `-shm`）。
    - 单实例 OS 排他锁（`watch-deletes.lock`）防止重复运行；与 `auto_sync_deletes` / `sync-deletes` 共用 `sync-deletes-run.lock` 避免并发竞争。
    - **短会话即时确认 + 宽限期自动续闹钟**：`session/prompt` 记录 `conversation_url` / 回合完成时，立即执行一次快速只读单行 SQLite 校验并标记 `orca_confirmed_present = true`；若某会话在 15 秒宽限期内被删除，`watch-deletes` 会自动在剩余宽限秒数 `+ 1s` 后唤醒补删，无需 Orca 再次写库。
+   - **内置空闲标签页自动回收（零额外常驻进程）**：复用 `watch-deletes` 同一守护进程，按 `--idle-tab-sweep-secs`（默认 `60s`）周期巡检专属 Chrome：当某对话标签页在回合结束（`busy == false`）后闲置满 `idle_tab_ttl_secs`（默认 `300s` / 5 分钟，`0` 禁用）且浏览器处于隐藏态时自动关闭并清理 `managed-tabs.json`；严格豁免正在生成或等待确认的 `busy: true` 标签页；当 Chrome 被唤出到前台显示（`window-state.json` `hidden == false` 或存在前台可见窗口）时自动暂停清理，隐藏后恢复；关闭前始终确保至少保留 **1 个裸 `https://gemini.google.com/app` 保活标签页**（绝不关闭最后一个标签导致 Chrome 退出），且 `sessions.json` 映射 100% 完整保留，后续续聊直接复用该保活页无缝恢复对话。
 3. **手动对账与 ACP 兜底**：`sync-deletes [--dry-run] [--json]` 可随时手动检查/清理；ACP 内置 `auto_sync_deletes` 在未运行守护进程时仍按 5 分钟节流兜底。
 
 ### 2.2 Fail-Closed 安全守卫
