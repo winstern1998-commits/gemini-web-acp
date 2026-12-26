@@ -5,10 +5,12 @@ use crate::config::{
     ModelChoice, SessionMode, GEMINI_APP_URL,
 };
 use crate::lock::FileLock;
+use crate::markdown::decode_entities;
+use crate::media_cache::{decode_data_image_url, MediaCache, MAX_IMAGE_BYTES};
 use crate::selectors::SelectorsConfig;
 use crate::state_machine::{
-    CaptureEvent, ConfirmationCard, DomSnapshot, PermissionDecision, ResponseCaptureMachine,
-    StepOutcome,
+    CaptureEvent, ConfirmationCard, DomSnapshot, PermissionDecision, ReplyImageDescriptor,
+    ResponseCaptureMachine, StepOutcome,
 };
 use crate::tab_pool::ManagedTabStore;
 use serde_json::Value;
@@ -152,12 +154,20 @@ struct SnapshotActivitySignature {
     thought_complete: bool,
     response_html: String,
     response_blocks_html: Vec<String>,
+    response_blocks_pending_media: Vec<bool>,
+    has_pending_media: bool,
+    loaded_reply_image_count: usize,
     confirmation_card_fp: Option<String>,
     confirmation_card_index: Option<usize>,
 }
 
 impl SnapshotActivitySignature {
     fn from_snapshot(s: &DomSnapshot) -> Self {
+        let loaded_reply_image_count = s
+            .reply_images
+            .iter()
+            .filter(|img| img.complete && img.natural_width > 0 && img.natural_height > 0)
+            .count();
         Self {
             url: s.url.clone(),
             turn_id: s.turn_id.clone(),
@@ -166,6 +176,9 @@ impl SnapshotActivitySignature {
             thought_complete: s.thought_complete,
             response_html: s.response_html.clone(),
             response_blocks_html: s.response_blocks_html.clone(),
+            response_blocks_pending_media: s.response_blocks_pending_media.clone(),
+            has_pending_media: s.has_pending_media,
+            loaded_reply_image_count,
             confirmation_card_fp: s
                 .active_confirmation_card
                 .as_ref()
@@ -174,6 +187,14 @@ impl SnapshotActivitySignature {
         }
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageFetchOutcome {
+    Cached(String),
+    Failed,
+}
+
+const PER_IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnBaseline {
@@ -566,6 +587,9 @@ impl GeminiWebManager {
             self.turn_idle_timeout_secs,
         );
         let mut last_snapshot_sig: Option<SnapshotActivitySignature> = None;
+        let media_cache = MediaCache::new(&self.data_dir);
+        let mut resolved_images: HashMap<String, ImageFetchOutcome> = HashMap::new();
+        let mut main_frame_id: Option<String> = None;
 
         loop {
             if *cancel_rx.borrow() {
@@ -578,10 +602,27 @@ impl GeminiWebManager {
                 return Err(GeminiError::Internal(kind.to_error_message()));
             }
 
-            let snapshot = self
+            let mut snapshot = self
                 .capture_dom_snapshot(&mut conn, &baseline)
                 .await
                 .map_err(GeminiError::Transport)?;
+
+            let newly_cached = self
+                .resolve_snapshot_media(
+                    &mut conn,
+                    &mut main_frame_id,
+                    &media_cache,
+                    &snapshot.reply_images,
+                    &mut resolved_images,
+                    &mut cancel_rx,
+                )
+                .await?;
+            if newly_cached > 0 {
+                timeout_tracker.record_activity(std::time::Instant::now());
+            }
+            if !resolved_images.is_empty() {
+                rewrite_snapshot_reply_images(&mut snapshot, &resolved_images);
+            }
 
             let poll_now = std::time::Instant::now();
             let snap_sig = SnapshotActivitySignature::from_snapshot(&snapshot);
@@ -2502,34 +2543,175 @@ impl GeminiWebManager {
                     }}
                     return false;
                 }};
+                const replyImageContainerSelectors = (cfg.reply_image_containers && cfg.reply_image_containers.length > 0)
+                    ? cfg.reply_image_containers
+                    : [
+                        "[data-testid='image-media-container']",
+                        "[data-test-id='image-media-container']",
+                        "[data-stream-block$='_Image']",
+                        "[data-stream-block$='_ImageGenerationOutput']",
+                        "[data-stream-block$='_Carousel']",
+                        "generated-image",
+                        "single-image",
+                        "image-carousel"
+                    ];
+                const replyImageContainerSelectorStr = replyImageContainerSelectors.join(', ');
+                const generatedImageSelectorStr = "[data-stream-block$='_ImageGenerationOutput'], generated-image, [data-testid='generated-image'], [data-test-id='generated-image']";
+                const isValidImageSrc = (src) => {{
+                    const s = (src || '').trim().toLowerCase();
+                    return s.startsWith('https://') || s.startsWith('http://') || s.startsWith('data:') || s.startsWith('blob:');
+                }};
+                const isOverlayActionButton = (btn) => {{
+                    if (!btn) return false;
+                    const tid = (btn.getAttribute('data-test-id') || btn.getAttribute('data-testid') || '').toLowerCase();
+                    if (tid && /(edit|download|copy|more|menu|share|delete|close|prev|next|arrow|action)/.test(tid)) {{
+                        return true;
+                    }}
+                    const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+                    if (aria && /(edit image|download|more options|copy|share|delete|编辑|下载|更多)/.test(aria)) {{
+                        return true;
+                    }}
+                    return false;
+                }};
+                const isTinyUiIconImg = (liveImg) => {{
+                    if (!liveImg) return true;
+                    const w = liveImg.naturalWidth || 0;
+                    const h = liveImg.naturalHeight || 0;
+                    if (liveImg.complete && w > 0 && h > 0 && w <= 36 && h <= 36) return true;
+                    const rect = liveImg.getBoundingClientRect ? liveImg.getBoundingClientRect() : {{ width: 0, height: 0 }};
+                    if (rect.width > 0 && rect.height > 0 && rect.width <= 36 && rect.height <= 36) return true;
+                    const cls = (liveImg.className && typeof liveImg.className === 'string') ? liveImg.className.toLowerCase() : '';
+                    const alt = (liveImg.getAttribute('alt') || '').toLowerCase();
+                    if (/(avatar|favicon|icon|logo)/.test(cls) || /(avatar|favicon)/.test(alt)) return true;
+                    return false;
+                }};
                 const stripExcluded = (el) => {{
                     if (!el || matchesAnySelector(el, allResponseExcludeSelectors)) {{
                         return document.createElement('div');
                     }}
+                    const liveImgs = Array.from(el.querySelectorAll('img'));
                     const clone = el.cloneNode(true);
+                    const cloneImgs = Array.from(clone.querySelectorAll('img'));
+                    const pairLen = Math.min(liveImgs.length, cloneImgs.length);
+                    for (let i = 0; i < pairLen; i++) {{
+                        const liveImg = liveImgs[i];
+                        const cImg = cloneImgs[i];
+                        const inExcludedAncestor = allResponseExcludeSelectors.some(sel => {{
+                            if (sel === 'button') return false;
+                            try {{ return !!liveImg.closest(sel); }} catch (_) {{ return false; }}
+                        }});
+                        if (inExcludedAncestor) continue;
+                        let inReplyContainer = false;
+                        try {{ inReplyContainer = !!liveImg.closest(replyImageContainerSelectorStr); }} catch (_) {{}}
+                        if (!inReplyContainer && isTinyUiIconImg(liveImg)) {{
+                            cImg.setAttribute('data-gwa-omit', '1');
+                            continue;
+                        }}
+                        const parentBtn = liveImg.closest('button');
+                        if (parentBtn && isOverlayActionButton(parentBtn)) {{
+                            cImg.setAttribute('data-gwa-omit', '1');
+                            continue;
+                        }}
+                        const rawSrc = (liveImg.currentSrc || liveImg.getAttribute('src') || liveImg.src || '').trim();
+                        if (!isValidImageSrc(rawSrc)) {{
+                            cImg.setAttribute('data-gwa-reply-img', '1');
+                            cImg.setAttribute('data-gwa-loaded', '0');
+                            cImg.setAttribute('data-gwa-w', '0');
+                            cImg.setAttribute('data-gwa-h', '0');
+                            continue;
+                        }}
+                        let isGenerated = false;
+                        try {{ isGenerated = !!liveImg.closest(generatedImageSelectorStr); }} catch (_) {{}}
+                        const w = liveImg.naturalWidth || 0;
+                        const h = liveImg.naturalHeight || 0;
+                        const loaded = !!(liveImg.complete && w > 0 && h > 0);
+                        cImg.setAttribute('src', rawSrc);
+                        cImg.setAttribute('data-gwa-reply-img', '1');
+                        if (isGenerated) cImg.setAttribute('data-gwa-generated', '1');
+                        cImg.setAttribute('data-gwa-loaded', loaded ? '1' : '0');
+                        cImg.setAttribute('data-gwa-w', String(w));
+                        cImg.setAttribute('data-gwa-h', String(h));
+                    }}
+
+                    // Unwrap reply image wrapper <button>s BEFORE stripping excluded <button> chrome
+                    // (e.g. <div data-testid="image-media-container"><button><img ...></button></div>).
+                    // Strictly scoped to replyImageContainerSelectorStr so non-reply buttons
+                    // containing <img>s and overlay action buttons remain stripped!
+                    Array.from(clone.querySelectorAll('button')).forEach(btn => {{
+                        if (isOverlayActionButton(btn)) return;
+                        let inReplyContainer = false;
+                        try {{ inReplyContainer = !!btn.closest(replyImageContainerSelectorStr); }} catch (_) {{}}
+                        if (!inReplyContainer) return;
+                        const replyImgs = Array.from(btn.querySelectorAll('img[data-gwa-reply-img="1"]'));
+                        if (replyImgs.length === 0) return;
+                        const textOnly = (btn.textContent || '').replace(/\s+/g, '').trim();
+                        if (textOnly.length > 0) return;
+                        const frag = document.createDocumentFragment();
+                        for (const img of replyImgs) frag.appendChild(img);
+                        btn.replaceWith(frag);
+                    }});
+
                     for (const ex of allResponseExcludeSelectors) {{
                         try {{
                             clone.querySelectorAll(ex).forEach(n => n.remove());
                         }} catch (_) {{}}
                     }}
+                    clone.querySelectorAll('img[data-gwa-omit="1"]').forEach(n => n.remove());
                     return clone;
+                }};
+                const blockHasPendingMedia = (node) => {{
+                    if (!node) return false;
+                    let hasImgContainer = false;
+                    try {{
+                        hasImgContainer = (node.matches && node.matches(replyImageContainerSelectorStr))
+                            || !!node.querySelector(replyImageContainerSelectorStr);
+                    }} catch (_) {{}}
+                    const replyImgs = Array.from(node.querySelectorAll('img[data-gwa-reply-img="1"]'));
+                    if (hasImgContainer && replyImgs.length === 0) {{
+                        return true;
+                    }}
+                    for (const img of replyImgs) {{
+                        if (img.getAttribute('data-gwa-loaded') !== '1') return true;
+                        const src = (img.getAttribute('src') || '').trim();
+                        if (!isValidImageSrc(src)) return true;
+                    }}
+                    return false;
                 }};
                 const hasMeaningfulContent = (node) => {{
                     if (!node) return false;
                     const text = (node.innerText || node.textContent || '').trim();
-                    return text.length > 0 || !!node.querySelector('hr, img, [data-math], math');
+                    return text.length > 0 || !!node.querySelector('hr, img[data-gwa-reply-img="1"], img[src], [data-math], math');
                 }};
-                const extractCleanHtml = (el) => {{
-                    if (!el) return '';
-                    const cleaned = stripExcluded(el);
-                    return hasMeaningfulContent(cleaned) ? (cleaned.innerHTML || '') : '';
+                const collectReplyImages = (node) => {{
+                    if (!node) return [];
+                    const out = [];
+                    const seen = new Set();
+                    for (const img of Array.from(node.querySelectorAll('img[data-gwa-reply-img="1"]'))) {{
+                        const src = (img.getAttribute('src') || '').trim();
+                        if (!isValidImageSrc(src)) continue;
+                        const loaded = img.getAttribute('data-gwa-loaded') === '1';
+                        const w = parseInt(img.getAttribute('data-gwa-w') || '0', 10) || 0;
+                        const h = parseInt(img.getAttribute('data-gwa-h') || '0', 10) || 0;
+                        const isGenerated = img.getAttribute('data-gwa-generated') === '1';
+                        const key = src + '|' + (loaded ? '1' : '0');
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        out.push({{
+                            src,
+                            isGenerated,
+                            complete: loaded,
+                            naturalWidth: w,
+                            naturalHeight: h
+                        }});
+                    }}
+                    return out;
                 }};
-                const extractCleanBlocks = (el) => {{
-                    if (!el) return [];
-                    const clone = stripExcluded(el);
+                const extractCleanBlocksFromClone = (clone) => {{
+                    if (!clone) return {{ blocks: [], pendingFlags: [] }};
                     const leafTags = new Set([
                         'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-                        'ul', 'ol', 'table', 'pre', 'blockquote', 'hr', 'code-block'
+                        'ul', 'ol', 'table', 'pre', 'blockquote', 'hr', 'code-block',
+                        'generated-image', 'single-image', 'image-carousel', 'figure'
                     ]);
                     const hasProseOutsideTable = (node) => {{
                         for (const el of node.querySelectorAll('p, ul, ol, h1, h2, h3, h4, h5, h6, pre, blockquote')) {{
@@ -2540,14 +2722,18 @@ impl GeminiWebManager {
                     const isLeafBlock = (node) => {{
                         if (!node || node.nodeType !== 1) return false;
                         const tag = node.tagName.toLowerCase();
-                        const testId = (node.getAttribute('data-testid') || '').toLowerCase();
+                        const testId = (node.getAttribute('data-testid') || node.getAttribute('data-test-id') || '').toLowerCase();
                         const streamBlock = node.getAttribute('data-stream-block') || '';
                         if (
                             leafTags.has(tag)
                             || node.classList.contains('code-block')
                             || testId === 'code-block'
+                            || testId === 'image-media-container'
                             || streamBlock.endsWith('_Code')
                             || streamBlock.endsWith('_LatexBlock')
+                            || streamBlock.endsWith('_Image')
+                            || streamBlock.endsWith('_ImageGenerationOutput')
+                            || streamBlock.endsWith('_Carousel')
                             || (tag === 'div' && (node.hasAttribute('data-math') || node.classList.contains('math-block')))
                         ) {{
                             return true;
@@ -2568,36 +2754,58 @@ impl GeminiWebManager {
                         container = only;
                     }}
                     const blocks = [];
+                    const pendingFlags = [];
                     for (const child of Array.from(container.children)) {{
                         if (matchesAnySelector(child, allResponseExcludeSelectors)) continue;
+                        const pending = blockHasPendingMedia(child);
                         const html = (child.outerHTML || '').trim();
-                        if (html && hasMeaningfulContent(child)) {{
+                        if (html && (hasMeaningfulContent(child) || pending)) {{
                             blocks.push(html);
+                            pendingFlags.push(pending);
                         }}
                     }}
-                    if (blocks.length === 0 && hasMeaningfulContent(clone)) {{
+                    const rootPending = blockHasPendingMedia(clone);
+                    if (blocks.length === 0 && (hasMeaningfulContent(clone) || rootPending)) {{
                         const fallback = (clone.innerHTML || '').trim();
-                        if (fallback) blocks.push(fallback);
+                        if (fallback) {{
+                            blocks.push(fallback);
+                            pendingFlags.push(rootPending);
+                        }}
                     }}
-                    return blocks;
+                    return {{ blocks, pendingFlags }};
                 }};
 
                 let responseHtml = '';
                 let responseBlocksHtml = [];
+                let responseBlocksPendingMedia = [];
+                let hasPendingMedia = false;
+                let replyImages = [];
+                let targetResponseEl = null;
                 if (bodyEl) {{
-                    responseHtml = extractCleanHtml(bodyEl);
-                    responseBlocksHtml = extractCleanBlocks(bodyEl);
+                    targetResponseEl = bodyEl;
                 }} else if (!newTurn) {{
                     for (const s of cfg.response_containers || []) {{
                         try {{
                             const els = document.querySelectorAll(s);
                             if (els.length > baseResponses) {{
-                                const targetEl = els[els.length - 1];
-                                responseHtml = extractCleanHtml(targetEl);
-                                responseBlocksHtml = extractCleanBlocks(targetEl);
+                                targetResponseEl = els[els.length - 1];
                                 break;
                             }}
                         }} catch (_) {{}}
+                    }}
+                }}
+                if (targetResponseEl) {{
+                    const cleanedClone = stripExcluded(targetResponseEl);
+                    hasPendingMedia = blockHasPendingMedia(cleanedClone);
+                    replyImages = collectReplyImages(cleanedClone);
+                    responseHtml = (hasMeaningfulContent(cleanedClone) || hasPendingMedia)
+                        ? (cleanedClone.innerHTML || '')
+                        : '';
+                    const extracted = extractCleanBlocksFromClone(cleanedClone);
+                    responseBlocksHtml = extracted.blocks;
+                    responseBlocksPendingMedia = extracted.pendingFlags;
+                    if (!hasPendingMedia && responseBlocksPendingMedia.some(Boolean)) {{
+                        hasPendingMedia = true;
                     }}
                 }}
 
@@ -2790,6 +2998,9 @@ impl GeminiWebManager {
                     thoughtComplete,
                     responseHtml,
                     responseBlocksHtml,
+                    responseBlocksPendingMedia,
+                    hasPendingMedia,
+                    replyImages,
                     activeConfirmationCard
                 }};
             }})()"#,
@@ -2802,6 +3013,388 @@ impl GeminiWebManager {
         let val = conn.evaluate_json(&expr).await?;
         Ok(parse_snapshot_value(&val))
     }
+
+    async fn resolve_snapshot_media(
+        &self,
+        conn: &mut CdpConnection,
+        main_frame_id: &mut Option<String>,
+        media_cache: &MediaCache,
+        reply_images: &[ReplyImageDescriptor],
+        resolved: &mut HashMap<String, ImageFetchOutcome>,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<usize, GeminiError> {
+        let mut newly_cached = 0usize;
+
+        for desc in reply_images {
+            if *cancel_rx.borrow() {
+                return Err(GeminiError::Cancelled);
+            }
+            if !desc.complete || desc.natural_width == 0 || desc.natural_height == 0 {
+                continue;
+            }
+            let src = desc.src.trim();
+            if src.is_empty() || resolved.contains_key(src) {
+                continue;
+            }
+
+            let fetch_res = self
+                .fetch_and_cache_single_image(conn, main_frame_id, media_cache, src, cancel_rx)
+                .await;
+
+            match fetch_res {
+                Ok(file_uri) => {
+                    resolved.insert(src.to_string(), ImageFetchOutcome::Cached(file_uri));
+                    newly_cached += 1;
+                }
+                Err(GeminiError::Cancelled) => return Err(GeminiError::Cancelled),
+                Err(err) => {
+                    eprintln!(
+                        "[gemini-web-acp] warning: failed to cache reply image ({}): {}",
+                        summarize_image_url_for_log(src),
+                        err
+                    );
+                    resolved.insert(src.to_string(), ImageFetchOutcome::Failed);
+                }
+            }
+        }
+
+        Ok(newly_cached)
+    }
+
+    async fn fetch_and_cache_single_image(
+        &self,
+        conn: &mut CdpConnection,
+        main_frame_id: &mut Option<String>,
+        media_cache: &MediaCache,
+        src: &str,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<String, GeminiError> {
+        let lower = src.to_ascii_lowercase();
+        if lower.starts_with("data:") {
+            let (bytes, content_type) = decode_data_image_url(src, MAX_IMAGE_BYTES)
+                .map_err(GeminiError::Transport)?;
+            let cached = media_cache
+                .store_image(&bytes, content_type.as_deref())
+                .map_err(GeminiError::Transport)?;
+            return Ok(cached.file_uri);
+        }
+
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            let frame_id = match main_frame_id {
+                Some(fid) => fid.clone(),
+                None => {
+                    let fid = conn
+                        .main_frame_id()
+                        .await
+                        .map_err(GeminiError::Transport)?;
+                    *main_frame_id = Some(fid.clone());
+                    fid
+                }
+            };
+            let loaded = tokio::select! {
+                res = tokio::time::timeout(
+                    PER_IMAGE_FETCH_TIMEOUT,
+                    conn.load_network_resource(&frame_id, src, MAX_IMAGE_BYTES)
+                ) => {
+                    res.map_err(|_| GeminiError::Transport("Timed out loading image resource via CDP".to_string()))?
+                        .map_err(GeminiError::Transport)?
+                }
+                changed = cancel_rx.changed() => {
+                    if changed.is_ok() && *cancel_rx.borrow() {
+                        return Err(GeminiError::Cancelled);
+                    }
+                    return Err(GeminiError::Transport("Cancelled during image load".to_string()));
+                }
+            };
+            let cached = media_cache
+                .store_image(&loaded.bytes, loaded.content_type.as_deref())
+                .map_err(GeminiError::Transport)?;
+            return Ok(cached.file_uri);
+        }
+
+        if lower.starts_with("blob:") {
+            // Try CDP Network.loadNetworkResource first; fall back to same-origin in-page fetch(blob:)
+            if let Ok(fid) = match main_frame_id {
+                Some(fid) => Ok(fid.clone()),
+                None => conn.main_frame_id().await.inspect(|f| {
+                    *main_frame_id = Some(f.clone());
+                }),
+            } {
+                if let Ok(Ok(loaded)) = tokio::time::timeout(
+                    PER_IMAGE_FETCH_TIMEOUT,
+                    conn.load_network_resource(&fid, src, MAX_IMAGE_BYTES),
+                )
+                .await
+                {
+                    let cached = media_cache
+                        .store_image(&loaded.bytes, loaded.content_type.as_deref())
+                        .map_err(GeminiError::Transport)?;
+                    return Ok(cached.file_uri);
+                }
+            }
+            let (bytes, content_type) = fetch_blob_image_via_page(conn, src, MAX_IMAGE_BYTES)
+                .await
+                .map_err(GeminiError::Transport)?;
+            let cached = media_cache
+                .store_image(&bytes, content_type.as_deref())
+                .map_err(GeminiError::Transport)?;
+            return Ok(cached.file_uri);
+        }
+
+        Err(GeminiError::Transport(
+            "Unsupported reply image URL scheme".to_string(),
+        ))
+    }
+}
+
+async fn fetch_blob_image_via_page(
+    conn: &mut CdpConnection,
+    blob_url: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    let url_json = serde_json::to_string(blob_url).map_err(|e| e.to_string())?;
+    let expr = format!(
+        r#"(async () => {{
+            const resp = await fetch({url});
+            if (!resp.ok) return {{ error: 'HTTP ' + resp.status }};
+            const ct = resp.headers.get('content-type') || '';
+            const buf = await resp.arrayBuffer();
+            if (buf.byteLength > {max_bytes}) return {{ error: 'Blob image exceeds size cap (' + buf.byteLength + ' bytes)' }};
+            const bytes = new Uint8Array(buf);
+            let binary = '';
+            const step = 0x8000;
+            for (let i = 0; i < bytes.length; i += step) {{
+                binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+            }}
+            return {{ contentType: ct, base64: btoa(binary) }};
+        }})()"#,
+        url = url_json,
+        max_bytes = max_bytes
+    );
+    let val = tokio::time::timeout(PER_IMAGE_FETCH_TIMEOUT, conn.evaluate_json(&expr))
+        .await
+        .map_err(|_| "Timed out fetching blob: image in page".to_string())??;
+    if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+        return Err(err.to_string());
+    }
+    let b64 = val
+        .get("base64")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "In-page blob: fetch did not return base64 data".to_string())?;
+    let bytes = crate::acp::decode_base64(b64)?;
+    if bytes.len() > max_bytes {
+        return Err(format!("Blob image size {} exceeds {} byte limit", bytes.len(), max_bytes));
+    }
+    let content_type = val
+        .get("contentType")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    Ok((bytes, content_type))
+}
+
+fn summarize_image_url_for_log(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        let prefix: String = trimmed.chars().take(40).collect();
+        return format!("{}...", prefix);
+    }
+    if let Some(q) = trimmed.find('?') {
+        let base = &trimmed[..q];
+        let truncated: String = base.chars().take(80).collect();
+        return format!("{}?...", truncated);
+    }
+    let truncated: String = trimmed.chars().take(80).collect();
+    if trimmed.chars().count() > 80 {
+        format!("{}...", truncated)
+    } else {
+        truncated
+    }
+}
+
+/// Rewrite `<img ... src="...">` tags inside `snapshot.response_html` and
+/// `snapshot.response_blocks_html` using per-turn resolved cache outcomes:
+/// - `Cached(file_uri)` replaces `src` with the HTML-escaped local `file:///` URI;
+/// - `Failed` removes the broken `<img>` tag completely while preserving sibling captions.
+pub fn rewrite_snapshot_reply_images(
+    snapshot: &mut DomSnapshot,
+    resolved: &HashMap<String, ImageFetchOutcome>,
+) {
+    if resolved.is_empty() {
+        return;
+    }
+    if !snapshot.response_html.is_empty() {
+        snapshot.response_html = rewrite_html_img_sources(&snapshot.response_html, resolved);
+    }
+    for block in &mut snapshot.response_blocks_html {
+        if block.contains("<img") || block.contains("<IMG") {
+            *block = rewrite_html_img_sources(block, resolved);
+        }
+    }
+}
+
+/// Pure helper: rewrites `<img ...>` tags in an HTML snippet according to `resolved`.
+/// Handles HTML entity escaping in `src` (e.g. `&amp;`) and both single/double quotes.
+pub fn rewrite_html_img_sources(
+    html: &str,
+    resolved: &HashMap<String, ImageFetchOutcome>,
+) -> String {
+    if resolved.is_empty() || (!html.contains("<img") && !html.contains("<IMG")) {
+        return html.to_string();
+    }
+
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+
+    while cursor < len {
+        if bytes[cursor] == b'<'
+            && cursor + 4 <= len
+            && html[cursor + 1..cursor + 4].eq_ignore_ascii_case("img")
+            && (cursor + 4 == len
+                || matches!(
+                    bytes[cursor + 4],
+                    b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'>'
+                ))
+        {
+            if let Some(tag_end) = find_html_tag_end(html, cursor) {
+                let tag_str = &html[cursor..=tag_end];
+                if let Some((val_start, val_end, quote)) = find_src_attr_value_span(tag_str) {
+                    let raw_src = &tag_str[val_start..val_end];
+                    let decoded_src = decode_entities(raw_src).trim().to_string();
+                    if let Some(outcome) = resolved.get(&decoded_src) {
+                        match outcome {
+                            ImageFetchOutcome::Cached(file_uri) => {
+                                let escaped = html_escape_attr_value(file_uri);
+                                out.push_str(&tag_str[..val_start]);
+                                if quote.is_none() {
+                                    out.push('"');
+                                    out.push_str(&escaped);
+                                    out.push('"');
+                                } else {
+                                    out.push_str(&escaped);
+                                }
+                                out.push_str(&tag_str[val_end..]);
+                            }
+                            ImageFetchOutcome::Failed => {
+                                // Gracefully omit the broken <img> while leaving sibling caption/text intact
+                            }
+                        }
+                        cursor = tag_end + 1;
+                        continue;
+                    }
+                }
+                out.push_str(tag_str);
+                cursor = tag_end + 1;
+                continue;
+            }
+        }
+        let ch = html[cursor..].chars().next().unwrap();
+        out.push(ch);
+        cursor += ch.len_utf8();
+    }
+
+    out
+}
+
+fn find_html_tag_end(html: &str, start: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut i = start + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_src_attr_value_span(tag: &str) -> Option<(usize, usize, Option<u8>)> {
+    let bytes = tag.as_bytes();
+    let len = bytes.len();
+    let mut i = 4usize; // skip `<img`
+
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'>' {
+            break;
+        }
+        let name_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < len && bytes[i] != q {
+                    i += 1;
+                }
+                let val_end = i;
+                if i < len {
+                    i += 1;
+                }
+                if name.eq_ignore_ascii_case("src") {
+                    return Some((val_start, val_end, Some(q)));
+                }
+            } else {
+                let val_start = i;
+                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                let val_end = i;
+                if name.eq_ignore_ascii_case("src") {
+                    return Some((val_start, val_end, None));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn html_escape_attr_value(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn parse_snapshot_value(val: &Value) -> DomSnapshot {
@@ -2854,6 +3447,53 @@ fn parse_snapshot_value(val: &Value) -> DomSnapshot {
                 .collect()
         })
         .unwrap_or_default();
+    let response_blocks_pending_media = val
+        .get("responseBlocksPendingMedia")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|x| x.as_bool().unwrap_or(false))
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_pending_media = val
+        .get("hasPendingMedia")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let reply_images = val
+        .get("replyImages")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let src = obj.get("src")?.as_str()?.trim().to_string();
+                    if src.is_empty() {
+                        return None;
+                    }
+                    Some(ReplyImageDescriptor {
+                        src,
+                        is_generated: obj
+                            .get("isGenerated")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        complete: obj
+                            .get("complete")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        natural_width: obj
+                            .get("naturalWidth")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0) as u32,
+                        natural_height: obj
+                            .get("naturalHeight")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0) as u32,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let active_confirmation_card = val
         .get("activeConfirmationCard")
         .and_then(parse_confirmation_card_value);
@@ -2869,6 +3509,9 @@ fn parse_snapshot_value(val: &Value) -> DomSnapshot {
         thought_complete,
         response_html,
         response_blocks_html,
+        response_blocks_pending_media,
+        has_pending_media,
+        reply_images,
         active_confirmation_card,
     }
 }

@@ -16,7 +16,7 @@
 | `--workspace-contexts <PATH>` | `GEMINI_WEB_ACP_WORKSPACE_CONTEXTS` | 可选 `<data_dir>/workspace-contexts.json` | 全局 `default` 兜底 + 按 `cwd` 最长前缀覆盖的宿主纠偏与每轮前缀配置 |
 | `--no-workspace-context` | — | 关闭 | 禁用全部工作区上下文与每轮前缀注入 |
 | — | `GEMINI_WEB_ACP_BRIDGE_NODE` / `GEMINI_WEB_ACP_PER_TURN_PREFIX` | 未设置 | 无 `workspace-contexts.json` 时的轻量默认基线 |
-| `--data-dir <PATH>` | `GEMINI_WEB_ACP_DATA_DIR` | `%LOCALAPPDATA%\gemini-web-acp` | 会话（`sessions.json`）、受管标签（`managed-tabs.json`）、配置、审计日志与浏览器 profile 目录 |
+| `--data-dir <PATH>` | `GEMINI_WEB_ACP_DATA_DIR` | `%LOCALAPPDATA%\gemini-web-acp` | 会话（`sessions.json`）、受管标签（`managed-tabs.json`）、回复图片本地缓存（`media/`）、配置、审计日志与浏览器 profile 目录 |
 | `--no-auto-launch` | `GEMINI_WEB_ACP_AUTO_LAUNCH=0` | 默认启用自动拉起 | 关闭 CDP 不可达时的后台自动拉起 Chrome |
 | `--turn-timeout-secs <N>` | `GEMINI_WEB_ACP_TURN_TIMEOUT_SECS` | `3600`（可在 `config.json` 设 `turn_timeout_secs`） | 单轮硬性总时长上限，适配超长 Task 模式工作流 |
 | `--turn-idle-timeout-secs <N>` | `GEMINI_WEB_ACP_TURN_IDLE_TIMEOUT_SECS` | `600`（`0` 禁用，可在 `config.json` 设 `turn_idle_timeout_secs`） | 基于活跃度的空闲超时：有新思考/工具/正文或等待确认即续期，超时返回 `-32603` |
@@ -83,7 +83,7 @@
    - `prompt_input` / `send_button` / `stop_button`
    - `model_picker_button` / `model_menu_items` / `model_aliases`
    - `turn_containers` / `thinking_container` / `thinking_heading` / `thinking_steps` / `thinking_tool_badges` / `thinking_complete_markers`
-   - `response_containers` / `streaming_indicators`
+   - `response_containers` / `reply_image_containers` / `streaming_indicators`
    - `auth_url_patterns` / `auth_dom_selectors` / `auth_text_markers`
    - `sidebar_containers` / 侧边栏删除菜单与确认按钮规则
 3. 运行 `gemini-web-acp.exe doctor` 验证识别状态。
@@ -136,7 +136,15 @@ orca plugin check .\orca-plugin
 
 > `usage` 使用独立 `usage.lock` 锁与原子写入 `usage.json`，抓取后无条件关闭临时标签页，绝不自动拉起 Chrome。`doctor`、`sync-deletes --dry-run`、`sync-deletes --history`、`autostart status` 与 `show-chrome` 均严格只读，不会创建或修改 `config.json`。
 
-### 6.3 ACP 错误码说明
+### 6.3 回复图片内联渲染与本地媒体缓存（`media/`）
+
+Gemini Web 回复中的网页搜索配图（单图 `_Image`、轮播 `_Carousel`）以及 AI 生成/标注图片（`_ImageGenerationOutput`）会自动通过 Chrome CDP `Network.loadNetworkResource`（复用浏览器登录态 Cookie 与缓存、免疫 CORS 限制）拉取字节，并按内容寻址（`<sha256>.<ext>`）原子写入 `%LOCALAPPDATA%\gemini-web-acp\media\`（可通过 `--data-dir` 覆盖），随后以 `![alt](file:///...)` Markdown 块按原始 DOM 顺序内联输出到 Orca 聊天界面：
+
+- 遵循 Orca 单图 `8 MiB` 预览上限与魔数类型校验（PNG / JPEG / WebP / GIF），自动清洗长 prompt `alt` 文本并保留图注；
+- 单张图片拉取失败或超限时采用 fail-open 降级（自动省略失效图片、保留说明文字，绝不中断当前回合）；
+- 缓存目录内置轻量级淘汰策略（默认保留最近 30 天、总上限 200 MiB，超限时按最旧优先自动清理）。
+
+### 6.4 ACP 错误码说明
 
 - **`-32000` (`AUTH_REQUIRED`)**：检测到跳转至 Google 登录页或人机验证（绝不绕过），自动调用 `show-chrome` 唤出专属 Chrome 供用户手动完成登录/验证。
 - **`-32002` (`cdp_unreachable`)**：Chrome CDP 端口不可达；可运行 `gemini-web-acp doctor` 或 `launch-chrome` 检查。

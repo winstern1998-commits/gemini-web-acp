@@ -7,6 +7,7 @@ pub mod delete_audit;
 pub mod gemini_web;
 pub mod lock;
 pub mod markdown;
+pub mod media_cache;
 pub mod selectors;
 pub mod session;
 pub mod skills_index;
