@@ -134,7 +134,7 @@ orca plugin check .\orca-plugin
 - **`show-chrome` 解析优先级与 `--require-target`**：`--url`（完整 URL 或裸 chat ID，兼容 `/app/<id>` 与 `/gem/<gem_id>/<id>`）> `--session <id>`（优先匹配 `orca_session_id`，其次内部 `session_id`；传入多个 `--session` 候选时会结合 Orca 只读 `agent-session-domain.db` 活跃时间择优）> `--cwd <path>`（按规范化路径匹配最近更新且含 `conversation_url` 的会话）。`sessions.json` 存在时作为实时会话权威来源（不被残留旧 `sessions/*.json` 劫持）。传入 `--require-target` 且未命中有效会话链接时直接返回 `window_shown: false` 而不弹出 Chrome；不传 `--require-target`（如「显示 Chrome」按钮）则无条件恢复并可靠前置窗口。打开/复用标签页同时纳入 `managed-tabs.json` LRU 回收管理。
 - **Orca 插件一键「打开当前会话」**：在 `Gemini Web Usage` 右侧栏点击 **「打开当前会话」** 按钮（或在命令面板执行 `Show Chrome & Open Current Gemini Session`），插件结合 `workspace.readContext`、`agents.list`、`agent.status.changed` 全量活跃时间与只读 `sessions.json` 自动判定当前会话：若当前工作区无 Gemini 会话、或混合 Bot 文件夹中当前活跃/最近会话为非 Gemini（如 Antigravity），则直接内联提示且绝不误弹 Chrome；命中 Gemini 会话时通过 `show-chrome --require-target --json` 跳转对应标签页，CDP 异常时直接呈现真实错误。
 
-> `usage` 使用独立 `usage.lock` 锁与原子写入 `usage.json`，抓取后无条件关闭临时标签页，绝不自动拉起 Chrome。`doctor`、`sync-deletes --dry-run`、`sync-deletes --history`、`autostart status` 与 `show-chrome` 均严格只读，不会创建或修改 `config.json`。
+> `usage` 使用独立 `usage.lock` 锁与原子写入 `usage.json`，通过浏览器级 CDP `Target.createTarget { background: true }` 在后台标签页静默刷新 `/usage`（不打断当前活跃 Chrome 标签页），抓取后无论成功或失败均无条件关闭临时标签页，绝不自动拉起 Chrome。`doctor`、`sync-deletes --dry-run`、`sync-deletes --history`、`autostart status` 与 `show-chrome` 均严格只读，不会创建或修改 `config.json`。
 
 ### 6.3 回复图片内联渲染与本地媒体缓存（`media/`）
 

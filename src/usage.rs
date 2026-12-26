@@ -1,4 +1,4 @@
-use crate::cdp::CdpClient;
+use crate::cdp::{CdpClient, CdpTarget};
 use crate::cli::UsageArgs;
 use crate::lock::{atomic_replace_file, FileLock};
 use crate::selectors::SelectorsConfig;
@@ -393,8 +393,8 @@ pub async fn run_usage(args: &UsageArgs) -> Result<(), String> {
     }
 
     let selectors = SelectorsConfig::load(args.selectors_path.as_deref(), &args.data_dir)?.config;
-    let tid = match cdp.create_tab(GEMINI_USAGE_URL).await {
-        Ok(id) => id,
+    let target = match cdp.create_background_tab(GEMINI_USAGE_URL).await {
+        Ok(target) => target,
         Err(e) => {
             let msg = format!("Failed to open temporary Gemini usage tab: {}", e);
             let (snap, had_cache) = fallback_stale_snapshot(&args.data_dir, msg.clone());
@@ -403,9 +403,9 @@ pub async fn run_usage(args: &UsageArgs) -> Result<(), String> {
         }
     };
 
-    let fetch_result = fetch_usage_from_tab(&cdp, &tid, &selectors).await;
+    let fetch_result = fetch_usage_from_tab(&cdp, &target, &selectors).await;
     // Always close the temporary tab unconditionally (even on error, auth redirect, or timeout!)
-    let _ = cdp.close_tab(&tid).await;
+    let _ = cdp.close_tab_verified(&target.id).await;
 
     match fetch_result {
         Ok(snap) => {
@@ -427,10 +427,10 @@ pub async fn run_usage(args: &UsageArgs) -> Result<(), String> {
 
 async fn fetch_usage_from_tab(
     cdp: &CdpClient,
-    tid: &str,
+    target: &CdpTarget,
     selectors: &SelectorsConfig,
 ) -> Result<UsageSnapshot, String> {
-    let mut conn = cdp.connect_to_target(tid).await?;
+    let mut conn = cdp.connect_to_resolved_target(target).await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
     let mut best_partial: Option<UsageSnapshot> = None;
     let mut complete_since: Option<tokio::time::Instant> = None;

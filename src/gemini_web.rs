@@ -3909,11 +3909,11 @@ impl GeminiWebManager {
         let (work_tid, created_temp_tab) = match preferred_tab {
             Some(tid) => (tid, false),
             None => {
-                let tid = cdp
-                    .create_tab(GEMINI_APP_URL)
+                let target = cdp
+                    .create_background_tab(GEMINI_APP_URL)
                     .await
                     .map_err(GeminiError::Transport)?;
-                (tid, true)
+                (target.id, true)
             }
         };
 
@@ -3928,7 +3928,7 @@ impl GeminiWebManager {
                     .filter(|t| t.target_type == "page")
                     .count();
                 if page_count > 1 {
-                    let _ = cdp.close_tab(&work_tid).await;
+                    let _ = cdp.close_tab_verified(&work_tid).await;
                 }
             }
         }

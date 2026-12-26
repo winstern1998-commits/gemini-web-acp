@@ -82,6 +82,123 @@ impl CdpClient {
         Ok(target_id.to_string())
     }
 
+    fn default_page_ws_url(&self, target_id: &str) -> String {
+        let (host, port) = parse_http_host_port(&self.base_url)
+            .unwrap_or_else(|_| ("127.0.0.1".to_string(), 9222));
+        format!("ws://{}:{}/devtools/page/{}", host, port, target_id)
+    }
+
+    async fn resolve_created_target(&self, target_id: &str, url: &str) -> CdpTarget {
+        if let Ok(targets) = self.list_targets().await {
+            if let Some(mut target) = targets.into_iter().find(|t| t.id == target_id) {
+                if target
+                    .web_socket_debugger_url
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    target.web_socket_debugger_url = Some(self.default_page_ws_url(target_id));
+                }
+                if target.url.is_empty() {
+                    target.url = url.to_string();
+                }
+                if target.target_type.is_empty() {
+                    target.target_type = "page".to_string();
+                }
+                return target;
+            }
+        }
+        CdpTarget {
+            id: target_id.to_string(),
+            target_type: "page".to_string(),
+            title: String::new(),
+            url: url.to_string(),
+            web_socket_debugger_url: Some(self.default_page_ws_url(target_id)),
+        }
+    }
+
+    /// Open `url` in a background tab via browser-level CDP WebSocket
+    /// `Target.createTarget({ "url": url, "background": true })` (direct TCP,
+    /// bypassing system proxy) without activating or stealing focus from the active tab.
+    ///
+    /// Falls back cleanly to `create_tab(url)` (and HTTP `PUT /json/new?<url>` if
+    /// browser-level WS is unavailable) only when background target creation fails.
+    pub async fn create_background_tab(&self, url: &str) -> Result<CdpTarget, String> {
+        let mut try_ws_create_tab_fallback = false;
+
+        let reason = match self.version().await {
+            Ok(ver) => {
+                let ws_url = ver.web_socket_debugger_url.trim();
+                if ws_url.is_empty() {
+                    "CDP /json/version did not return webSocketDebuggerUrl".to_string()
+                } else {
+                    match CdpConnection::connect(ws_url).await {
+                        Ok(mut browser) => {
+                            match browser
+                                .call(
+                                    "Target.createTarget",
+                                    json!({ "url": url, "background": true }),
+                                )
+                                .await
+                            {
+                                Ok(res) => {
+                                    if let Some(target_id) = res
+                                        .get("targetId")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        return Ok(
+                                            self.resolve_created_target(target_id, url).await
+                                        );
+                                    }
+                                    try_ws_create_tab_fallback = true;
+                                    format!(
+                                        "Target.createTarget did not return targetId: {}",
+                                        res
+                                    )
+                                }
+                                Err(e) => {
+                                    try_ws_create_tab_fallback = true;
+                                    e
+                                }
+                            }
+                        }
+                        Err(e) => e,
+                    }
+                }
+            }
+            Err(e) => e,
+        };
+
+        eprintln!(
+            "[gemini-web-acp] background tab creation unavailable ({}); falling back to create_tab",
+            reason
+        );
+
+        let fallback_id = if try_ws_create_tab_fallback {
+            match self.create_tab(url).await {
+                Ok(id) => id,
+                Err(tab_err) => self.create_tab_http(url).await.map_err(|http_err| {
+                    format!(
+                        "Failed to create tab for '{}': background WS error ({}); create_tab error ({}); HTTP PUT /json/new error ({})",
+                        url, reason, tab_err, http_err
+                    )
+                })?,
+            }
+        } else {
+            self.create_tab_http(url).await.map_err(|http_err| {
+                format!(
+                    "Failed to create tab for '{}': background WS error ({}); HTTP PUT /json/new error ({})",
+                    url, reason, http_err
+                )
+            })?
+        };
+
+        Ok(self.resolve_created_target(&fallback_id, url).await)
+    }
+
     pub async fn close_tab(&self, target_id: &str) -> Result<(), String> {
         let ver = self.version().await?;
         if ver.web_socket_debugger_url.is_empty() {
@@ -238,11 +355,28 @@ impl CdpClient {
             .into_iter()
             .find(|t| t.id == target_id)
             .and_then(|t| t.web_socket_debugger_url)
-            .unwrap_or_else(|| {
-                let (host, port) = parse_http_host_port(&self.base_url)
-                    .unwrap_or_else(|_| ("127.0.0.1".to_string(), 9222));
-                format!("ws://{}:{}/devtools/page/{}", host, port, target_id)
-            });
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.default_page_ws_url(target_id));
+
+        let mut conn = CdpConnection::connect(&ws_url).await?;
+        let _ = conn.call("Runtime.enable", json!({})).await;
+        let _ = conn.call("Page.enable", json!({})).await;
+        Ok(conn)
+    }
+
+    /// Connect directly to an already-resolved `CdpTarget` without activating it or
+    /// calling `Page.bringToFront`.
+    pub async fn connect_to_resolved_target(
+        &self,
+        target: &CdpTarget,
+    ) -> Result<CdpConnection, String> {
+        let ws_url = target
+            .web_socket_debugger_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.default_page_ws_url(&target.id));
 
         let mut conn = CdpConnection::connect(&ws_url).await?;
         let _ = conn.call("Runtime.enable", json!({})).await;
