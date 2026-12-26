@@ -2,6 +2,13 @@
 
 本文件记录 `gemini-web-acp` 各版本的主要功能与修复历史。自 `v26.1226.1` 起采用 **CalVer (`YY.(M)DD.R`)** 版本号规范（如 `26.1226.1` 表示 2026 年 12 月 26 日第 1 个发布版本）。
 
+## v26.1226.3
+
+- **`watch-deletes` 后台空闲对话标签页自动清理与保活守卫**：
+  - 在 `watch-deletes` 守护进程中新增周期性空闲标签页扫描（默认每 `60s` 扫描一次，可通过 `--idle-tab-sweep-secs` 调整，`0` 禁用），自动关闭超过空闲 TTL 的 Gemini 对话标签页（默认 `300s`，支持 CLI `--idle-tab-ttl-secs` > 环境变量 `GEMINI_WEB_ACP_IDLE_TAB_TTL_SECS` > `config.json` `idle_tab_ttl_secs` 优先级覆盖，`0` 禁用）；
+  - **单裸 `/app` 保活页守卫**：关闭闲置对话标签页时绝不关闭 `busy` 活跃页或最后一个标签页，并始终保留（或按需预建）1 个裸 `https://gemini.google.com/app` 保活标签页，确保专属 Chrome 后台进程不被浏览器自动退出且新会话可秒级复用；
+  - **前台可见自动暂停**：检测到专属 Chrome 窗口处于用户可见/前台状态时自动暂停空闲标签清理，避免打断人工浏览或登录操作。
+
 ## v26.1226.2
 
 - **彻底修复 `show-chrome` 唤出 Chrome 约 1 秒后被最大化 Orca 遮挡消失的问题**：
