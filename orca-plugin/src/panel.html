@@ -796,9 +796,12 @@
           setFeedback('正在定位并打开当前会话…', true)
           window.orca.plugin.request('chrome.openCurrentSession').then(
               function (res) {
+                var okTone =
+                  Boolean(res && res.ok) &&
+                  !(res && res.windowShown && res.foregroundVerified === false)
                 setFeedback(
                   res && res.message ? res.message : '已显示 Chrome',
-                  Boolean(res && res.ok)
+                  okTone
                 )
               },
               function (err) {

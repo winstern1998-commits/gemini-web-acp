@@ -32,13 +32,20 @@ export type ChromeControlResult = {
 export type ShowChromeTabAction =
   | 'activated'
   | 'opened'
+  | 'activated_live_turn'
   | 'none'
   | 'not_found'
   | 'no_conversation_url'
+  | 'not_agent_tab'
+  | 'non_gemini_session'
+  | 'not_started'
 
 export type OpenCurrentSessionResult = {
   ok: boolean
   windowShown: boolean
+  foregroundVerified?: boolean
+  resolvedFrom?: string | null
+  activeProvider?: string | null
   tabAction: ShowChromeTabAction
   matchedSessionId?: string | null
   orcaSessionId?: string | null

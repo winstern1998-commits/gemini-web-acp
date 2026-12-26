@@ -3,7 +3,10 @@ use crate::cli::ShowChromeArgs;
 use crate::config::resolve_max_open_tabs;
 use crate::gemini_web::{extract_gemini_chat_id, is_valid_gemini_chat_id};
 use crate::session::{load_sessions_readonly, SessionRecord};
-use crate::sync_deletes::{query_orca_session_activity_ms, resolve_orca_db_path};
+use crate::sync_deletes::{
+    query_orca_active_tab, query_orca_session_activity_ms, query_orca_session_record,
+    resolve_orca_db_path, resolve_orca_profile_db_path, OrcaActiveTab,
+};
 use crate::tab_pool::{
     find_idle_bare_app_tab, plan_extra_bare_app_tabs_to_close, ManagedTabStore,
 };
@@ -219,6 +222,7 @@ pub struct WindowActionSummary {
     pub matched_pids: Vec<u32>,
     pub affected_windows: usize,
     pub target_rect: SavedWindowRect,
+    pub foreground_verified: bool,
 }
 
 #[cfg(windows)]
@@ -259,7 +263,7 @@ mod win32 {
     const ASFW_ANY: u32 = 0xFFFF_FFFF;
     const INPUT_KEYBOARD: u32 = 1;
     const VK_MENU: u16 = 0x12;
-    const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+    const MAPVK_VK_TO_VSC: u32 = 0;
     const KEYEVENTF_KEYUP: u32 = 0x0002;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -350,10 +354,12 @@ mod win32 {
             u_flags: u32,
         ) -> i32;
         fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn SetActiveWindow(hwnd: isize) -> isize;
         fn GetForegroundWindow() -> isize;
         fn BringWindowToTop(hwnd: isize) -> i32;
         fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
         fn SwitchToThisWindow(hwnd: isize, f_alt_tab: i32);
+        fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
         fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
         fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
         fn GetSystemMetrics(n_index: i32) -> i32;
@@ -378,17 +384,14 @@ mod win32 {
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
     }
 
-    unsafe fn send_alt_key_event(key_up: bool) {
-        let mut flags = KEYEVENTF_EXTENDEDKEY;
-        if key_up {
-            flags |= KEYEVENTF_KEYUP;
-        }
+    unsafe fn send_plain_alt_key_event(scan: u16, key_up: bool) {
+        let flags = if key_up { KEYEVENTF_KEYUP } else { 0 };
         let input = Input {
             input_type: INPUT_KEYBOARD,
             u: InputUnion {
                 ki: KeybdInput {
                     w_vk: VK_MENU,
-                    w_scan: 0,
+                    w_scan: scan,
                     dw_flags: flags,
                     time: 0,
                     dw_extra_info: 0,
@@ -396,6 +399,69 @@ mod win32 {
             },
         };
         SendInput(1, &input as *const Input, std::mem::size_of::<Input>() as i32);
+    }
+
+    struct AltKeyGuard {
+        pressed: bool,
+        scan: u16,
+    }
+
+    impl AltKeyGuard {
+        unsafe fn press() -> Self {
+            let scan = MapVirtualKeyW(VK_MENU as u32, MAPVK_VK_TO_VSC) as u16;
+            send_plain_alt_key_event(scan, false);
+            Self {
+                pressed: true,
+                scan,
+            }
+        }
+
+        unsafe fn release(&mut self) {
+            if self.pressed {
+                send_plain_alt_key_event(self.scan, true);
+                self.pressed = false;
+            }
+        }
+    }
+
+    impl Drop for AltKeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                self.release();
+            }
+        }
+    }
+
+    struct ThreadAttachGuard {
+        pairs: Vec<(u32, u32)>,
+    }
+
+    impl ThreadAttachGuard {
+        fn new() -> Self {
+            Self { pairs: Vec::new() }
+        }
+
+        unsafe fn attach(&mut self, from_tid: u32, to_tid: u32) {
+            if from_tid == 0 || to_tid == 0 || from_tid == to_tid {
+                return;
+            }
+            if self.pairs.contains(&(from_tid, to_tid)) {
+                return;
+            }
+            if AttachThreadInput(from_tid, to_tid, 1) != 0 {
+                self.pairs.push((from_tid, to_tid));
+            }
+        }
+    }
+
+    impl Drop for ThreadAttachGuard {
+        fn drop(&mut self) {
+            unsafe {
+                for &(from_tid, to_tid) in self.pairs.iter().rev() {
+                    AttachThreadInput(from_tid, to_tid, 0);
+                }
+            }
+        }
     }
 
     unsafe fn force_foreground_window(hwnd: isize) -> bool {
@@ -414,10 +480,12 @@ mod win32 {
             ShowWindow(hwnd, SW_RESTORE);
         }
 
+        let mut promoted_topmost = false;
+
         for attempt in 0..3 {
             let fg = GetForegroundWindow();
             if fg == hwnd {
-                return true;
+                break;
             }
 
             let cur_tid = GetCurrentThreadId();
@@ -427,23 +495,23 @@ mod win32 {
                 0
             };
 
-            let mut attached_fg = false;
-            let mut attached_target = false;
-            if fg_tid != 0 && fg_tid != cur_tid {
-                attached_fg = AttachThreadInput(cur_tid, fg_tid, 1) != 0;
-            }
-            if target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid {
-                attached_target = AttachThreadInput(cur_tid, target_tid, 1) != 0;
-            }
+            let mut attach = ThreadAttachGuard::new();
+            attach.attach(cur_tid, fg_tid);
+            attach.attach(fg_tid, target_tid);
+            attach.attach(cur_tid, target_tid);
 
             BringWindowToTop(hwnd);
+            SetActiveWindow(hwnd);
             SetForegroundWindow(hwnd);
 
             if GetForegroundWindow() != hwnd {
                 // Bypass Windows foreground-lock timeout (e.g. SPI_GETFOREGROUNDLOCKTIMEOUT=2147483647)
-                // by dispatching a harmless synthetic Alt tap while raising & calling SetForegroundWindow
-                // BEFORE clearing HWND_TOPMOST -> HWND_NOTOPMOST.
-                send_alt_key_event(false);
+                // when spawned from a hidden background worker: pulse plain VK_MENU (no EXTENDEDKEY,
+                // real hardware scan code, RAII-guaranteed KEYEVENTF_KEYUP), allow brief settle,
+                // raise to HWND_TOPMOST and activate BEFORE demoting HWND_NOTOPMOST.
+                let mut alt = AltKeyGuard::press();
+                std::thread::sleep(Duration::from_millis(20));
+
                 SetWindowPos(
                     hwnd,
                     HWND_TOPMOST,
@@ -453,38 +521,50 @@ mod win32 {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
                 );
+                promoted_topmost = true;
                 BringWindowToTop(hwnd);
-                SwitchToThisWindow(hwnd, 1);
+                SetActiveWindow(hwnd);
                 SetForegroundWindow(hwnd);
-                send_alt_key_event(true);
-
-                SetWindowPos(
-                    hwnd,
-                    HWND_NOTOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
                 if GetForegroundWindow() != hwnd {
+                    SwitchToThisWindow(hwnd, 1);
+                    SetForegroundWindow(hwnd);
+                }
+                alt.release();
+
+                // Give Windows a short settle window to complete foreground handoff while still TOPMOST
+                for _ in 0..4 {
+                    if GetForegroundWindow() == hwnd {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
                     BringWindowToTop(hwnd);
                     SetForegroundWindow(hwnd);
                 }
             }
 
-            if attached_target {
-                AttachThreadInput(cur_tid, target_tid, 0);
-            }
-            if attached_fg {
-                AttachThreadInput(cur_tid, fg_tid, 0);
-            }
+            drop(attach);
 
             if GetForegroundWindow() == hwnd {
-                return true;
+                break;
             }
             if attempt < 2 {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(35));
+            }
+        }
+
+        if promoted_topmost {
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            if GetForegroundWindow() != hwnd {
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
             }
         }
 
@@ -760,16 +840,20 @@ mod win32 {
         }
     }
 
-    pub fn raise_chrome_windows_foreground(pids: &[u32]) {
+    pub fn raise_chrome_windows_foreground(pids: &[u32]) -> bool {
         if pids.is_empty() {
-            return;
+            return false;
         }
         let hwnds = find_target_hwnds(pids);
+        let mut verified = false;
         for &hwnd in &hwnds {
             unsafe {
-                let _ = force_foreground_window(hwnd);
+                if force_foreground_window(hwnd) {
+                    verified = true;
+                }
             }
         }
+        verified
     }
 
     /// Lightweight, zero-subprocess Win32 check: returns true if any top-level window of the
@@ -882,6 +966,7 @@ mod win32 {
             matched_pids: pids,
             affected_windows: hwnds.len(),
             target_rect: offscreen,
+            foreground_verified: false,
         })
     }
 
@@ -914,7 +999,7 @@ mod win32 {
             .unwrap_or_default();
         let restored = clamp_rect_to_work_area(saved_rect, work_area);
         let mut final_rect = restored;
-        let mut any_was_hidden = false;
+        let mut foreground_verified = false;
 
         for (idx, &hwnd) in hwnds.iter().enumerate() {
             unsafe {
@@ -926,7 +1011,6 @@ mod win32 {
                 let on_screen = is_rect_on_screen(cur_rect, virtual_screen);
 
                 if is_hidden_style {
-                    any_was_hidden = true;
                     ShowWindow(hwnd, SW_HIDE);
                     let new_ex = (ex & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
                     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
@@ -955,7 +1039,6 @@ mod win32 {
                     ShowWindow(hwnd, SW_RESTORE);
                     let after_rect = read_window_rect(hwnd);
                     if !is_rect_on_screen(after_rect, virtual_screen) {
-                        any_was_hidden = true;
                         SetWindowPos(
                             hwnd,
                             HWND_TOP,
@@ -969,7 +1052,6 @@ mod win32 {
                         final_rect = after_rect;
                     }
                 } else if !on_screen {
-                    any_was_hidden = true;
                     ShowWindow(hwnd, SW_SHOWNORMAL);
                     SetWindowPos(
                         hwnd,
@@ -986,24 +1068,25 @@ mod win32 {
                         final_rect = cur_rect;
                     }
                 }
-                let _ = force_foreground_window(hwnd);
+                if force_foreground_window(hwnd) {
+                    foreground_verified = true;
+                }
             }
         }
 
-        if any_was_hidden || existing_state.as_ref().map(|s| s.hidden).unwrap_or(false) {
-            let _ = save_window_state(
-                data_dir,
-                &WindowState {
-                    rect: final_rect,
-                    hidden: false,
-                },
-            );
-        }
+        let _ = save_window_state(
+            data_dir,
+            &WindowState {
+                rect: final_rect,
+                hidden: false,
+            },
+        );
 
         Ok(WindowActionSummary {
             matched_pids: pids,
             affected_windows: hwnds.len(),
             target_rect: final_rect,
+            foreground_verified,
         })
     }
 
@@ -1024,8 +1107,8 @@ pub fn show_chrome_windows(cdp_url: &str, data_dir: &Path) -> Result<WindowActio
 }
 
 #[cfg(windows)]
-fn raise_chrome_windows_foreground(pids: &[u32]) {
-    win32::raise_chrome_windows_foreground(pids);
+fn raise_chrome_windows_foreground(pids: &[u32]) -> bool {
+    win32::raise_chrome_windows_foreground(pids)
 }
 
 #[cfg(not(windows))]
@@ -1039,7 +1122,9 @@ pub fn show_chrome_windows(_cdp_url: &str, _data_dir: &Path) -> Result<WindowAct
 }
 
 #[cfg(not(windows))]
-fn raise_chrome_windows_foreground(_pids: &[u32]) {}
+fn raise_chrome_windows_foreground(_pids: &[u32]) -> bool {
+    false
+}
 
 /// Returns `true` if the dedicated Chrome instance appears visible to the user, meaning
 /// background idle tab cleanup should pause for this sweep:
@@ -1069,15 +1154,24 @@ pub fn is_dedicated_chrome_visible(cdp_url: &str, data_dir: &Path) -> bool {
 pub enum ShowChromeTabAction {
     Activated,
     Opened,
+    ActivatedLiveTurn,
     None,
     NotFound,
     NoConversationUrl,
+    NotAgentTab,
+    NonGeminiSession,
+    NotStarted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShowChromeResult {
     pub ok: bool,
     pub window_shown: bool,
+    pub foreground_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_provider: Option<String>,
     pub matched_session_id: Option<String>,
     pub orca_session_id: Option<String>,
     pub conversation_url: Option<String>,
@@ -1092,6 +1186,13 @@ pub enum ResolvedShowTarget {
         orca_session_id: Option<String>,
         conversation_url: String,
         chat_id: Option<String>,
+    },
+    LiveTab {
+        matched_session_id: Option<String>,
+        orca_session_id: Option<String>,
+        target_id: String,
+        url: String,
+        ws_url: Option<String>,
     },
     NoConversationUrl {
         matched_session_id: Option<String>,
@@ -1583,15 +1684,348 @@ pub fn resolve_show_target_from_candidates(
     }
 }
 
+/// Match a `sessions.json` record for an authoritative Orca active tab:
+/// 1. Match `session_id == adopted_native_id` FIRST (handles legacy sessions where
+///    `orca_session_id` is `null` AND cleanly disambiguates duplicate `orca_session_id` rows).
+/// 2. Fallback to `orca_session_id == orca_session_id` (preferring records with a URL, then newest).
+pub fn match_session_for_orca_active_tab<'a>(
+    sessions: &'a [SessionRecord],
+    orca_session_id: &str,
+    adopted_native_id: Option<&str>,
+) -> Option<&'a SessionRecord> {
+    if let Some(native_id) = adopted_native_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(by_native) = sessions.iter().find(|r| r.session_id == native_id) {
+            return Some(by_native);
+        }
+    }
+
+    let trimmed_orca = orca_session_id.trim();
+    if trimmed_orca.is_empty() {
+        return None;
+    }
+
+    sessions
+        .iter()
+        .filter(|r| r.orca_session_id.as_deref().map(str::trim) == Some(trimmed_orca))
+        .max_by(|a, b| {
+            (has_non_empty_url(a), a.updated_at_secs, a.created_at_secs, &a.session_id).cmp(&(
+                has_non_empty_url(b),
+                b.updated_at_secs,
+                b.created_at_secs,
+                &b.session_id,
+            ))
+        })
+}
+
+/// Scenario H helper: inspect `managed-tabs.json` first (fast local read), and only if a managed
+/// tab belongs to one of `session_ids`, verify it is still live in CDP `/json/list`
+/// (preferring `busy == true`, then highest `last_used_ms`).
+pub async fn find_live_managed_tab_for_sessions(
+    data_dir: &Path,
+    cdp_url: &str,
+    session_ids: &[&str],
+) -> Option<(String, String, Option<String>)> {
+    let wanted: HashSet<&str> = session_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return None;
+    }
+
+    let tab_store = ManagedTabStore::new(data_dir);
+    let mut matching_managed: Vec<_> = tab_store
+        .list()
+        .into_iter()
+        .filter(|t| wanted.contains(t.session_id.as_str()))
+        .collect();
+    if matching_managed.is_empty() {
+        return None;
+    }
+    matching_managed.sort_by_key(|t| std::cmp::Reverse((t.busy, t.last_used_ms)));
+
+    let cdp = CdpClient::new(cdp_url.to_string());
+    let targets = cdp.list_targets().await.ok()?;
+    let page_by_id: HashMap<&str, &CdpTarget> = targets
+        .iter()
+        .filter(|t| t.target_type == "page")
+        .map(|t| (t.id.as_str(), t))
+        .collect();
+
+    for m in matching_managed {
+        if let Some(target) = page_by_id.get(m.target_id.as_str()) {
+            return Some((
+                target.id.clone(),
+                target.url.clone(),
+                target.web_socket_debugger_url.clone(),
+            ));
+        }
+    }
+    None
+}
+
+enum ActiveTabResolution {
+    EarlyReturn(ShowChromeResult),
+    Resolved {
+        target: ResolvedShowTarget,
+        active_provider: Option<String>,
+    },
+    Unavailable,
+}
+
+async fn try_resolve_via_orca_active_tab(
+    args: &ShowChromeArgs,
+    sessions: &[SessionRecord],
+) -> ActiveTabResolution {
+    let Some(profile_db_path) = resolve_orca_profile_db_path(args.orca_profile_db_path.as_deref())
+    else {
+        return ActiveTabResolution::Unavailable;
+    };
+    if !profile_db_path.is_file() {
+        return ActiveTabResolution::Unavailable;
+    }
+
+    let worktree_override = args.worktree.clone();
+    let profile_db_clone = profile_db_path.clone();
+    let active_tab_res = tokio::task::spawn_blocking(move || {
+        query_orca_active_tab(&profile_db_clone, worktree_override.as_deref())
+    })
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .flatten();
+
+    let Some(active_tab) = active_tab_res else {
+        return ActiveTabResolution::Unavailable;
+    };
+
+    match active_tab {
+        OrcaActiveTab::NonAgentTab { .. } => ActiveTabResolution::EarlyReturn(ShowChromeResult {
+            ok: true,
+            window_shown: false,
+            foreground_verified: false,
+            resolved_from: Some("orca_active_tab".to_string()),
+            active_provider: None,
+            matched_session_id: None,
+            orca_session_id: None,
+            conversation_url: None,
+            tab_action: ShowChromeTabAction::NotAgentTab,
+            message: "当前标签页不是 AI 会话标签页（如需查看后台浏览器，请点「显示 Chrome」）"
+                .to_string(),
+        }),
+        OrcaActiveTab::AgentSession {
+            orca_session_id,
+            agent_hint,
+            ..
+        } => {
+            let Some(agent_db_path) = resolve_orca_db_path(args.orca_db_path.as_deref()) else {
+                return ActiveTabResolution::Unavailable;
+            };
+            if !agent_db_path.is_file() {
+                return ActiveTabResolution::Unavailable;
+            }
+
+            let oid_clone = orca_session_id.clone();
+            let agent_db_clone = agent_db_path.clone();
+            let rec_query = tokio::task::spawn_blocking(move || {
+                query_orca_session_record(&agent_db_clone, &oid_clone)
+            })
+            .await
+            .ok();
+
+            let rec_info = match rec_query {
+                Some(Ok(Some(info))) => info,
+                Some(Ok(None)) => {
+                    // Record not yet persisted in agent_session_records; honor non-gemini hint if present
+                    if let Some(hint) = agent_hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        if !hint.eq_ignore_ascii_case("gemini") {
+                            return ActiveTabResolution::EarlyReturn(ShowChromeResult {
+                                ok: true,
+                                window_shown: false,
+                                foreground_verified: false,
+                                resolved_from: Some("orca_active_tab".to_string()),
+                                active_provider: Some(hint.to_string()),
+                                matched_session_id: None,
+                                orca_session_id: Some(orca_session_id),
+                                conversation_url: None,
+                                tab_action: ShowChromeTabAction::NonGeminiSession,
+                                message: format!(
+                                    "当前标签页为 {} 会话，非 Gemini Web 会话（如需查看后台浏览器，请点「显示 Chrome」）",
+                                    hint
+                                ),
+                            });
+                        }
+                        return ActiveTabResolution::EarlyReturn(ShowChromeResult {
+                            ok: true,
+                            window_shown: false,
+                            foreground_verified: false,
+                            resolved_from: Some("orca_active_tab".to_string()),
+                            active_provider: Some("gemini".to_string()),
+                            matched_session_id: None,
+                            orca_session_id: Some(orca_session_id),
+                            conversation_url: None,
+                            tab_action: ShowChromeTabAction::NotStarted,
+                            message: "当前 Gemini 会话尚未开始对话（发一条消息后再试，或点「显示 Chrome」）".to_string(),
+                        });
+                    }
+                    return ActiveTabResolution::Unavailable;
+                }
+                _ => return ActiveTabResolution::Unavailable,
+            };
+
+            let provider = rec_info
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| agent_hint.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                .unwrap_or("unknown");
+
+            if !provider.eq_ignore_ascii_case("gemini") {
+                return ActiveTabResolution::EarlyReturn(ShowChromeResult {
+                    ok: true,
+                    window_shown: false,
+                    foreground_verified: false,
+                    resolved_from: Some("orca_active_tab".to_string()),
+                    active_provider: Some(provider.to_string()),
+                    matched_session_id: None,
+                    orca_session_id: Some(orca_session_id),
+                    conversation_url: None,
+                    tab_action: ShowChromeTabAction::NonGeminiSession,
+                    message: format!(
+                        "当前标签页为 {} 会话，非 Gemini Web 会话（如需查看后台浏览器，请点「显示 Chrome」）",
+                        provider
+                    ),
+                });
+            }
+
+            let adopted_native_id = rec_info
+                .adopted_native_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if adopted_native_id.is_none() {
+                // Check if sessions.json somehow already has a URL mapped by orca_session_id
+                if let Some(rec) =
+                    match_session_for_orca_active_tab(sessions, &orca_session_id, None)
+                {
+                    if let Some(url) = rec
+                        .conversation_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return ActiveTabResolution::Resolved {
+                            target: ResolvedShowTarget::Url {
+                                matched_session_id: Some(rec.session_id.clone()),
+                                orca_session_id: Some(orca_session_id),
+                                chat_id: extract_gemini_chat_id(url),
+                                conversation_url: url.to_string(),
+                            },
+                            active_provider: Some("gemini".to_string()),
+                        };
+                    }
+                }
+                // Scenario H: brand-new Gemini chat before first message sent
+                return ActiveTabResolution::EarlyReturn(ShowChromeResult {
+                    ok: true,
+                    window_shown: false,
+                    foreground_verified: false,
+                    resolved_from: Some("orca_active_tab".to_string()),
+                    active_provider: Some("gemini".to_string()),
+                    matched_session_id: None,
+                    orca_session_id: Some(orca_session_id),
+                    conversation_url: None,
+                    tab_action: ShowChromeTabAction::NotStarted,
+                    message: "当前 Gemini 会话尚未开始对话（发一条消息后再试，或点「显示 Chrome」）"
+                        .to_string(),
+                });
+            }
+
+            let native_id = adopted_native_id.unwrap();
+            let matched =
+                match_session_for_orca_active_tab(sessions, &orca_session_id, Some(native_id));
+
+            if let Some(rec) = matched {
+                if let Some(url) = rec
+                    .conversation_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return ActiveTabResolution::Resolved {
+                        target: ResolvedShowTarget::Url {
+                            matched_session_id: Some(rec.session_id.clone()),
+                            orca_session_id: Some(orca_session_id),
+                            chat_id: extract_gemini_chat_id(url),
+                            conversation_url: url.to_string(),
+                        },
+                        active_provider: Some("gemini".to_string()),
+                    };
+                }
+            }
+
+            // Scenario H (mid-first-turn): no conversation_url persisted yet; check managed-tabs.json + live CDP
+            let mut lookup_ids = vec![native_id, orca_session_id.as_str()];
+            if let Some(rec) = matched {
+                lookup_ids.push(rec.session_id.as_str());
+            }
+            if let Some((target_id, url, ws_url)) =
+                find_live_managed_tab_for_sessions(&args.data_dir, &args.cdp_url, &lookup_ids).await
+            {
+                return ActiveTabResolution::Resolved {
+                    target: ResolvedShowTarget::LiveTab {
+                        matched_session_id: Some(
+                            matched
+                                .map(|r| r.session_id.clone())
+                                .unwrap_or_else(|| native_id.to_string()),
+                        ),
+                        orca_session_id: Some(orca_session_id),
+                        target_id,
+                        url,
+                        ws_url,
+                    },
+                    active_provider: Some("gemini".to_string()),
+                };
+            }
+
+            // Neither conversation_url nor live managed tab exists
+            ActiveTabResolution::EarlyReturn(ShowChromeResult {
+                ok: true,
+                window_shown: false,
+                foreground_verified: false,
+                resolved_from: Some("orca_active_tab".to_string()),
+                active_provider: Some("gemini".to_string()),
+                matched_session_id: Some(
+                    matched
+                        .map(|r| r.session_id.clone())
+                        .unwrap_or_else(|| native_id.to_string()),
+                ),
+                orca_session_id: Some(orca_session_id),
+                conversation_url: None,
+                tab_action: ShowChromeTabAction::NoConversationUrl,
+                message: "当前会话尚未生成 Gemini 网页链接，未弹出 Chrome（发一条消息后再试，或点「显示 Chrome」）"
+                    .to_string(),
+            })
+        }
+    }
+}
+
 /// Execute `gemini-web-acp show-chrome`:
-/// 1. Read-only lookup of target URL (from `--url` / `--session` / `--cwd`) without mutating
-///    `config.json` or `sessions.json`. When `--require-target` is set and no valid target URL
-///    resolves, return early (`ok: true, window_shown: false`) WITHOUT showing Chrome.
-/// 2. Reveal and restore the dedicated Chrome window FIRST (so it is visible, on-screen, and has
-///    `WS_EX_APPWINDOW` rather than `WS_EX_TOOLWINDOW`).
-/// 3. If a target URL was resolved, activate its existing CDP tab or open/reuse a managed tab on
-///    the already-visible window (`/json/activate/<id>` + `Page.bringToFront`).
-/// 4. Perform a final foreground raise so Chrome reliably stays in front of maximized Orca.
+/// 1. Read-only lookup of target URL:
+///    - Explicit `--url` takes top priority (`resolved_from: "explicit_arg"`).
+///    - When `--worktree`, `--orca-profile-db` (or `GEMINI_WEB_ACP_ORCA_PROFILE_DB`), or bare
+///      `--require-target` is used, consult Orca's `profile-state.db` + `agent-session-domain.db`
+///      authoritatively (`resolved_from: "orca_active_tab"`).
+///    - When `profile-state.db` is unavailable or not requested, fall back cleanly to `--session`
+///      candidates / `--cwd` (`resolved_from: "agents_list_fallback"` or `"explicit_arg"`).
+///    - When `--require-target` is set and no valid target resolves, return early
+///      (`ok: true, window_shown: false, foreground_verified: false`) WITHOUT showing Chrome.
+/// 2. Reveal and restore the dedicated Chrome window FIRST (on-screen with `WS_EX_APPWINDOW`).
+/// 3. If a target URL or live turn tab resolved, activate/open it via CDP (`Page.bringToFront`).
+/// 4. Perform a final verified foreground raise and propagate `foreground_verified: bool`.
 pub async fn run_show_chrome(args: &ShowChromeArgs) -> ShowChromeResult {
     let sessions = match load_sessions_readonly(&args.data_dir) {
         Ok(list) => list,
@@ -1612,33 +2046,108 @@ pub async fn run_show_chrome(args: &ShowChromeArgs) -> ShowChromeResult {
         Vec::new()
     };
 
-    let orca_activity_ms = if args.url.is_none() && candidate_list.len() > 1 {
-        if let Some(db_path) = resolve_orca_db_path(None) {
-            let ids_clone = candidate_list.clone();
-            tokio::task::spawn_blocking(move || query_orca_session_activity_ms(&db_path, &ids_clone))
+    let has_env_profile_db = std::env::var("GEMINI_WEB_ACP_ORCA_PROFILE_DB")
+        .ok()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    let should_try_orca_active_tab = args.url.is_none()
+        && (args.worktree.is_some()
+            || args.orca_profile_db_path.is_some()
+            || has_env_profile_db
+            || (args.require_target && candidate_list.is_empty() && args.cwd.is_none()));
+
+    let mut resolved_from: Option<String> = None;
+    let mut active_provider: Option<String> = None;
+    let mut resolved_opt: Option<ResolvedShowTarget> = None;
+
+    if should_try_orca_active_tab {
+        match try_resolve_via_orca_active_tab(args, &sessions).await {
+            ActiveTabResolution::EarlyReturn(res) => return res,
+            ActiveTabResolution::Resolved {
+                target,
+                active_provider: prov,
+            } => {
+                resolved_from = Some("orca_active_tab".to_string());
+                active_provider = prov;
+                resolved_opt = Some(target);
+            }
+            ActiveTabResolution::Unavailable => {}
+        }
+    }
+
+    let mut resolved = if let Some(target) = resolved_opt {
+        target
+    } else {
+        let orca_activity_ms = if args.url.is_none() && candidate_list.len() > 1 {
+            if let Some(db_path) = resolve_orca_db_path(args.orca_db_path.as_deref()) {
+                let ids_clone = candidate_list.clone();
+                tokio::task::spawn_blocking(move || {
+                    query_orca_session_activity_ms(&db_path, &ids_clone)
+                })
                 .await
                 .ok()
                 .and_then(|r| r.ok())
                 .unwrap_or_default()
+            } else {
+                HashMap::new()
+            }
         } else {
             HashMap::new()
+        };
+
+        if args.url.is_some() {
+            resolved_from = Some("explicit_arg".to_string());
+        } else if should_try_orca_active_tab && (!candidate_list.is_empty() || args.cwd.is_some())
+        {
+            resolved_from = Some("agents_list_fallback".to_string());
+        } else if !candidate_list.is_empty() || args.cwd.is_some() {
+            resolved_from = Some(if candidate_list.len() > 1 {
+                "agents_list_fallback".to_string()
+            } else {
+                "explicit_arg".to_string()
+            });
         }
-    } else {
-        HashMap::new()
+
+        resolve_show_target_from_candidates(
+            &sessions,
+            args.url.as_deref(),
+            &candidate_list,
+            args.cwd.as_deref(),
+            &orca_activity_ms,
+        )
     };
 
-    let resolved = resolve_show_target_from_candidates(
-        &sessions,
-        args.url.as_deref(),
-        &candidate_list,
-        args.cwd.as_deref(),
-        &orca_activity_ms,
-    );
+    // Scenario H fallback: if a matched session has no conversation_url yet, check managed-tabs.json + live CDP
+    if let ResolvedShowTarget::NoConversationUrl {
+        ref matched_session_id,
+        ref orca_session_id,
+    } = resolved
+    {
+        let mut lookup_ids: Vec<&str> = Vec::new();
+        if let Some(ref s) = matched_session_id {
+            lookup_ids.push(s.as_str());
+        }
+        if let Some(ref o) = orca_session_id {
+            lookup_ids.push(o.as_str());
+        }
+        if let Some((target_id, url, ws_url)) =
+            find_live_managed_tab_for_sessions(&args.data_dir, &args.cdp_url, &lookup_ids).await
+        {
+            resolved = ResolvedShowTarget::LiveTab {
+                matched_session_id: matched_session_id.clone(),
+                orca_session_id: orca_session_id.clone(),
+                target_id,
+                url,
+                ws_url,
+            };
+        }
+    }
 
-    // 1. Honor --require-target: if no valid conversation URL resolved, do NOT pop Chrome.
+    // 1. Honor --require-target: if no valid conversation URL or live tab resolved, do NOT pop Chrome.
     if args.require_target {
         match &resolved {
-            ResolvedShowTarget::Url { .. } => {}
+            ResolvedShowTarget::Url { .. } | ResolvedShowTarget::LiveTab { .. } => {}
             ResolvedShowTarget::NoConversationUrl {
                 matched_session_id,
                 orca_session_id,
@@ -1646,6 +2155,9 @@ pub async fn run_show_chrome(args: &ShowChromeArgs) -> ShowChromeResult {
                 return ShowChromeResult {
                     ok: true,
                     window_shown: false,
+                    foreground_verified: false,
+                    resolved_from,
+                    active_provider,
                     matched_session_id: matched_session_id.clone(),
                     orca_session_id: orca_session_id.clone(),
                     conversation_url: None,
@@ -1657,6 +2169,9 @@ pub async fn run_show_chrome(args: &ShowChromeArgs) -> ShowChromeResult {
                 return ShowChromeResult {
                     ok: true,
                     window_shown: false,
+                    foreground_verified: false,
+                    resolved_from,
+                    active_provider,
                     matched_session_id: None,
                     orca_session_id: None,
                     conversation_url: None,
@@ -1671,6 +2186,9 @@ pub async fn run_show_chrome(args: &ShowChromeArgs) -> ShowChromeResult {
                 return ShowChromeResult {
                     ok: true,
                     window_shown: false,
+                    foreground_verified: false,
+                    resolved_from,
+                    active_provider,
                     matched_session_id: None,
                     orca_session_id: None,
                     conversation_url: None,
@@ -1696,6 +2214,18 @@ pub async fn run_show_chrome(args: &ShowChromeArgs) -> ShowChromeResult {
                         matched_session_id,
                         orca_session_id,
                         Some(conversation_url),
+                        ShowChromeTabAction::None,
+                        String::new(),
+                    ),
+                    ResolvedShowTarget::LiveTab {
+                        matched_session_id,
+                        orca_session_id,
+                        url,
+                        ..
+                    } => (
+                        matched_session_id,
+                        orca_session_id,
+                        Some(url),
                         ShowChromeTabAction::None,
                         String::new(),
                     ),
@@ -1728,6 +2258,9 @@ pub async fn run_show_chrome(args: &ShowChromeArgs) -> ShowChromeResult {
             return ShowChromeResult {
                 ok: false,
                 window_shown: false,
+                foreground_verified: false,
+                resolved_from,
+                active_provider,
                 matched_session_id,
                 orca_session_id,
                 conversation_url,
@@ -1798,6 +2331,45 @@ pub async fn run_show_chrome(args: &ShowChromeArgs) -> ShowChromeResult {
                     ),
                 }
             }
+            ResolvedShowTarget::LiveTab {
+                matched_session_id,
+                orca_session_id,
+                target_id,
+                url,
+                ws_url,
+            } => {
+                let cdp = CdpClient::new(args.cdp_url.clone());
+                let default_ws = cdp.default_page_ws_url(&target_id);
+                let effective_ws = ws_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&default_ws);
+                match cdp.focus_tab(&target_id, Some(effective_ws)).await {
+                    Ok(()) => {
+                        let tab_store = ManagedTabStore::new(&args.data_dir);
+                        let session_key = matched_session_id
+                            .as_deref()
+                            .or(orca_session_id.as_deref())
+                            .unwrap_or("show-chrome-live");
+                        let _ = tab_store.touch_or_register_idle(&target_id, session_key, &url, None);
+                        (
+                            matched_session_id,
+                            orca_session_id,
+                            Some(url.clone()),
+                            ShowChromeTabAction::ActivatedLiveTurn,
+                            format!("Activated live in-progress turn tab {} ({})", target_id, url),
+                        )
+                    }
+                    Err(e) => (
+                        matched_session_id,
+                        orca_session_id,
+                        Some(url),
+                        ShowChromeTabAction::None,
+                        format!("Live turn tab switch skipped (CDP error: {})", e),
+                    ),
+                }
+            }
             ResolvedShowTarget::NoConversationUrl {
                 matched_session_id,
                 orca_session_id,
@@ -1824,8 +2396,8 @@ pub async fn run_show_chrome(args: &ShowChromeArgs) -> ShowChromeResult {
             ),
         };
 
-    // 4. Final foreground raise after CDP tab activation so Chrome reliably stays in front of Orca
-    raise_chrome_windows_foreground(&summary.matched_pids);
+    // 4. Final verified foreground raise after CDP tab activation so Chrome reliably stays in front of Orca
+    let foreground_verified = raise_chrome_windows_foreground(&summary.matched_pids);
 
     let win_msg = format!(
         "Restored {} dedicated Chrome window(s) (PID {:?}) on-screen at ({}, {}, {}x{}).",
@@ -1844,6 +2416,9 @@ pub async fn run_show_chrome(args: &ShowChromeArgs) -> ShowChromeResult {
     ShowChromeResult {
         ok: true,
         window_shown: true,
+        foreground_verified,
+        resolved_from,
+        active_provider,
         matched_session_id,
         orca_session_id,
         conversation_url,

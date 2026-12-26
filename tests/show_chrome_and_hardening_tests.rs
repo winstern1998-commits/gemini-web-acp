@@ -8,16 +8,17 @@ use gemini_web_acp::config::{ModelChoice, SessionMode};
 use gemini_web_acp::gemini_web::{extract_gemini_chat_id, is_bare_gemini_app_url};
 use gemini_web_acp::session::{load_sessions_readonly, SessionRecord, SessionStore};
 use gemini_web_acp::sync_deletes::{
-    query_orca_session_activity_ms, resolve_background_sync_delete_grace_secs,
+    query_orca_active_tab, query_orca_session_activity_ms, query_orca_session_record,
+    resolve_background_sync_delete_grace_secs, resolve_orca_profile_db_path_in_dir, OrcaActiveTab,
 };
 use gemini_web_acp::tab_pool::{
     plan_extra_bare_app_tabs_to_close, select_reusable_tab_for_session, ManagedTab,
     ManagedTabStore,
 };
 use gemini_web_acp::window_ctrl::{
-    activate_or_open_cdp_tab, activate_or_open_cdp_tab_managed, normalize_cwd_for_match,
-    resolve_show_target, resolve_show_target_from_candidates, ResolvedShowTarget,
-    ShowChromeTabAction,
+    activate_or_open_cdp_tab, activate_or_open_cdp_tab_managed, find_live_managed_tab_for_sessions,
+    match_session_for_orca_active_tab, normalize_cwd_for_match, resolve_show_target,
+    resolve_show_target_from_candidates, ResolvedShowTarget, ShowChromeTabAction,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -59,6 +60,12 @@ fn cli_parses_show_chrome_extended_flags_and_help() {
         "show-chrome",
         "--session",
         "orca-sess-123",
+        "--worktree",
+        "folder:wt-demo-1",
+        "--orca-profile-db",
+        r"C:\Temp\profile-state.db",
+        "--orca-db",
+        r"C:\Temp\agent-session-domain.db",
         "--url",
         "https://gemini.google.com/app/abcdef123456",
         "--cwd",
@@ -72,6 +79,15 @@ fn cli_parses_show_chrome_extended_flags_and_help() {
     match cmd {
         Command::ShowChrome(a) => {
             assert_eq!(a.session.as_deref(), Some("orca-sess-123"));
+            assert_eq!(a.worktree.as_deref(), Some("folder:wt-demo-1"));
+            assert_eq!(
+                a.orca_profile_db_path.as_deref(),
+                Some(std::path::Path::new(r"C:\Temp\profile-state.db"))
+            );
+            assert_eq!(
+                a.orca_db_path.as_deref(),
+                Some(std::path::Path::new(r"C:\Temp\agent-session-domain.db"))
+            );
             assert_eq!(
                 a.url.as_deref(),
                 Some("https://gemini.google.com/app/abcdef123456")
@@ -87,6 +103,8 @@ fn cli_parses_show_chrome_extended_flags_and_help() {
         "gemini-web-acp",
         "show-chrome",
         "--session=internal-1",
+        "--worktree=wt-eq-2",
+        "--orca-profile-db=C:/Temp/p2.db",
         "--url=bareChatId99",
         "--cwd=C:/Workspaces/eq",
     ])
@@ -94,6 +112,11 @@ fn cli_parses_show_chrome_extended_flags_and_help() {
     match cmd_eq {
         Command::ShowChrome(a) => {
             assert_eq!(a.session.as_deref(), Some("internal-1"));
+            assert_eq!(a.worktree.as_deref(), Some("wt-eq-2"));
+            assert_eq!(
+                a.orca_profile_db_path.as_deref(),
+                Some(std::path::Path::new("C:/Temp/p2.db"))
+            );
             assert_eq!(a.url.as_deref(), Some("bareChatId99"));
             assert_eq!(a.cwd.as_deref(), Some("C:/Workspaces/eq"));
             assert!(!a.json);
@@ -276,8 +299,8 @@ async fn activate_or_open_cdp_tab_activates_existing_and_opens_missing_tab() {
     let seen_clone = Arc::clone(&seen_requests);
 
     let server = std::thread::spawn(move || {
-        // Serve up to 6 HTTP requests for both test phases
-        for _ in 0..6 {
+        // Serve up to 7 HTTP requests (including WS upgrade attempt to /devtools/page/tab-new-99 for Page.bringToFront)
+        for _ in 0..7 {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
@@ -355,6 +378,11 @@ async fn activate_or_open_cdp_tab_activates_existing_and_opens_missing_tab() {
         .iter()
         .any(|r| r.starts_with("PUT /json/new?https://gemini.google.com/app/chat_missing ")));
     assert!(reqs.iter().any(|r| r.starts_with("GET /json/activate/tab-new-99 ")));
+    assert!(
+        reqs.iter()
+            .any(|r| r.starts_with("GET /devtools/page/tab-new-99 ")),
+        "open_and_activate_tab must pass default_page_ws_url to focus_tab for Page.bringToFront"
+    );
 }
 
 #[test]
@@ -793,9 +821,11 @@ fn show_chrome_require_target_flag_and_early_exit_without_showing_chrome() {
     assert_eq!(j2["tab_action"], "no_conversation_url");
     assert_eq!(j2["matched_session_id"], "s-no-url");
 
-    // 3. No flags at all + --require-target -> exit 0, ok: true, window_shown: false, not_found
+    // 3. No flags at all + --require-target (with isolated nonexistent profile DB) -> exit 0, ok: true, window_shown: false, not_found
+    let missing_profile_db = dir.path().join("missing-profile-state.db");
     let out_no_target = StdCommand::new(BIN)
         .env_remove("GEMINI_WEB_ACP_CDP_URL")
+        .env("GEMINI_WEB_ACP_ORCA_PROFILE_DB", &missing_profile_db)
         .args([
             "show-chrome",
             "--port",
@@ -1132,6 +1162,624 @@ fn orca_sqlite_activity_query_fails_open_when_journal_chat_state_absent() {
 
         let res = query_orca_session_activity_ms(&db_path, &["orca-only-rec".to_string()])
             .expect("query without journal_chat_state");
-        assert_eq!(res.get("orca-only-rec").copied(), Some(1_700_000_555_000));
+        assert!(
+            res.is_empty(),
+            "must NOT read lease-poisoned record_json.updatedAt when journal_chat_state is absent"
+        );
     }
+}
+
+#[cfg(windows)]
+fn exec_sqlite_sql(db_path: &std::path::Path, sql_text: &str) {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_void};
+    const SQLITE_OK: c_int = 0;
+    type Sqlite3Open = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int;
+    type Sqlite3Exec = unsafe extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+        *mut c_void,
+        *mut *mut c_char,
+    ) -> c_int;
+    type Sqlite3Close = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    unsafe {
+        let hmod = LoadLibraryA(CString::new("winsqlite3.dll").unwrap().as_ptr());
+        assert!(!hmod.is_null(), "winsqlite3.dll must load");
+        let open: Sqlite3Open = std::mem::transmute(GetProcAddress(
+            hmod,
+            CString::new("sqlite3_open").unwrap().as_ptr(),
+        ));
+        let exec: Sqlite3Exec = std::mem::transmute(GetProcAddress(
+            hmod,
+            CString::new("sqlite3_exec").unwrap().as_ptr(),
+        ));
+        let close: Sqlite3Close = std::mem::transmute(GetProcAddress(
+            hmod,
+            CString::new("sqlite3_close").unwrap().as_ptr(),
+        ));
+        let mut db: *mut c_void = std::ptr::null_mut();
+        let path_c = CString::new(db_path.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(open(path_c.as_ptr(), &mut db), SQLITE_OK);
+        let sql_c = CString::new(sql_text).unwrap();
+        let rc = exec(
+            db,
+            sql_c.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        close(db);
+        FreeLibrary(hmod);
+        assert_eq!(rc, SQLITE_OK, "sqlite3_exec failed for SQL: {}", sql_text);
+    }
+}
+
+#[test]
+fn resolve_orca_profile_db_path_reads_active_profile_index_with_default_fallback() {
+    let dir = tempdir().unwrap();
+
+    // Missing index -> defaults to "local-default"
+    assert_eq!(
+        resolve_orca_profile_db_path_in_dir(dir.path()),
+        dir.path()
+            .join("profiles")
+            .join("local-default")
+            .join("profile-state.db")
+    );
+
+    // Explicit activeProfileId in orca-profile-index.json
+    std::fs::write(
+        dir.path().join("orca-profile-index.json"),
+        r#"{"schemaVersion": 1, "activeProfileId": "work-profile-2"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_orca_profile_db_path_in_dir(dir.path()),
+        dir.path()
+            .join("profiles")
+            .join("work-profile-2")
+            .join("profile-state.db")
+    );
+}
+
+#[test]
+fn match_session_for_orca_active_tab_prefers_adopted_native_id_for_legacy_and_duplicates() {
+    let sessions = vec![
+        // Legacy session: orca_session_id is NULL, matched solely by adopted_native_id
+        make_session(
+            "native-legacy-1",
+            None,
+            r"C:\Workspaces\BotA",
+            Some("https://gemini.google.com/app/legacy_chat_1"),
+            100,
+        ),
+        // Duplicate orca_session_id rows: adopted_native_id disambiguates cleanly
+        make_session(
+            "native-dup-old",
+            Some("orca-dup-1"),
+            r"C:\Workspaces\BotA",
+            Some("https://gemini.google.com/app/dup_old"),
+            999,
+        ),
+        make_session(
+            "native-dup-current",
+            Some("orca-dup-1"),
+            r"C:\Workspaces\BotA",
+            Some("https://gemini.google.com/app/dup_current"),
+            200,
+        ),
+        // Fallback by orca_session_id when native_id is unknown
+        make_session(
+            "native-by-orca",
+            Some("orca-only-id"),
+            r"C:\Workspaces\BotA",
+            Some("https://gemini.google.com/app/by_orca_chat"),
+            300,
+        ),
+    ];
+
+    // 1. Legacy session with orca_session_id=None matched via adopted_native_id
+    let r1 = match_session_for_orca_active_tab(&sessions, "orca-legacy-1", Some("native-legacy-1"))
+        .expect("match legacy");
+    assert_eq!(r1.session_id, "native-legacy-1");
+
+    // 2. Duplicate orca_session_id: adopted_native_id selects exact row even if older row had higher updated_at
+    let r2 = match_session_for_orca_active_tab(&sessions, "orca-dup-1", Some("native-dup-current"))
+        .expect("match duplicate by native id");
+    assert_eq!(r2.session_id, "native-dup-current");
+
+    // 3. Fallback to orca_session_id if adopted_native_id not in sessions.json
+    let r3 = match_session_for_orca_active_tab(&sessions, "orca-only-id", Some("native-missing"))
+        .expect("fallback by orca_session_id");
+    assert_eq!(r3.session_id, "native-by-orca");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn scenarios_a_to_h_authoritative_profile_state_and_agent_db_resolution() {
+    let dir = tempdir().unwrap();
+    let profile_db = dir.path().join("profile-state.db");
+    let agent_db = dir.path().join("agent-session-domain.db");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let data_dir_str = data_dir.to_string_lossy().into_owned();
+    let profile_db_str = profile_db.to_string_lossy().into_owned();
+    let agent_db_str = agent_db.to_string_lossy().into_owned();
+
+    // Build realistic isolated profile-state.db with multiple worktrees covering Scenarios A, B, C, G, H
+    let profile_sql = r#"
+CREATE TABLE profile_state_document_parts (
+  domain TEXT NOT NULL,
+  part_key TEXT NOT NULL,
+  ordinal INTEGER NOT NULL DEFAULT 0,
+  payload TEXT NOT NULL,
+  content_hash TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (domain, part_key)
+);
+INSERT INTO profile_state_document_parts (domain, part_key, payload) VALUES
+  ('workspaceSession', '["activeWorktreeId"]', '"folder:wt-mixed"'),
+
+  ('workspaceSession', '["activeGroupIdByWorktree","folder:wt-mixed"]', '"grp-1"'),
+  ('workspaceSession', '["tabGroups","folder:wt-mixed"]', '[{"id":"grp-1","worktreeId":"folder:wt-mixed","activeTabId":"tab-gem-older"}]'),
+  ('workspaceSession', '["unifiedTabs","folder:wt-mixed"]', '[
+    {"id":"tab-agy-home","entityId":"orca-agy-1","groupId":"grp-1","worktreeId":"folder:wt-mixed","contentType":"agent-session","agentSessionAgent":"antigravity"},
+    {"id":"tab-gem-older","entityId":"orca-gem-older","groupId":"grp-1","worktreeId":"folder:wt-mixed","contentType":"agent-session","agentSessionAgent":"antigravity"},
+    {"id":"tab-gem-newer","entityId":"orca-gem-newer","groupId":"grp-1","worktreeId":"folder:wt-mixed","contentType":"agent-session","agentSessionAgent":"gemini"}
+  ]'),
+
+  ('workspaceSession', '["activeGroupIdByWorktree","folder:wt-cold-legacy"]', '"grp-cold"'),
+  ('workspaceSession', '["tabGroups","folder:wt-cold-legacy"]', '[{"id":"grp-cold","worktreeId":"folder:wt-cold-legacy","activeTabId":"tab-cold-1"}]'),
+  ('workspaceSession', '["unifiedTabs","folder:wt-cold-legacy"]', '[
+    {"id":"tab-cold-1","entityId":"orca-cold-legacy","groupId":"grp-cold","worktreeId":"folder:wt-cold-legacy","contentType":"agent-session","agentSessionAgent":"gemini"}
+  ]'),
+
+  ('workspaceSession', '["activeGroupIdByWorktree","folder:wt-non-gemini"]', '"grp-ng"'),
+  ('workspaceSession', '["tabGroups","folder:wt-non-gemini"]', '[{"id":"grp-ng","worktreeId":"folder:wt-non-gemini","activeTabId":"tab-agy-only"}]'),
+  ('workspaceSession', '["unifiedTabs","folder:wt-non-gemini"]', '[
+    {"id":"tab-agy-only","entityId":"orca-agy-1","groupId":"grp-ng","worktreeId":"folder:wt-non-gemini","contentType":"agent-session","agentSessionAgent":"antigravity"}
+  ]'),
+
+  ('workspaceSession', '["activeGroupIdByWorktree","folder:wt-terminal"]', '"grp-term"'),
+  ('workspaceSession', '["tabGroups","folder:wt-terminal"]', '[{"id":"grp-term","worktreeId":"folder:wt-terminal","activeTabId":"tab-term-1"}]'),
+  ('workspaceSession', '["unifiedTabs","folder:wt-terminal"]', '[
+    {"id":"tab-term-1","entityId":"term-entity-1","groupId":"grp-term","worktreeId":"folder:wt-terminal","contentType":"terminal"}
+  ]'),
+
+  ('workspaceSession', '["activeGroupIdByWorktree","folder:wt-not-started"]', '"grp-ns"'),
+  ('workspaceSession', '["tabGroups","folder:wt-not-started"]', '[{"id":"grp-ns","worktreeId":"folder:wt-not-started","activeTabId":"tab-ns-1"}]'),
+  ('workspaceSession', '["unifiedTabs","folder:wt-not-started"]', '[
+    {"id":"tab-ns-1","entityId":"orca-gem-unstarted","groupId":"grp-ns","worktreeId":"folder:wt-not-started","contentType":"agent-session","agentSessionAgent":"gemini"}
+  ]'),
+
+  ('workspaceSession', '["activeGroupIdByWorktree","folder:wt-live-turn"]', '"grp-lt"'),
+  ('workspaceSession', '["tabGroups","folder:wt-live-turn"]', '[{"id":"grp-lt","worktreeId":"folder:wt-live-turn","activeTabId":"tab-lt-1"}]'),
+  ('workspaceSession', '["unifiedTabs","folder:wt-live-turn"]', '[
+    {"id":"tab-lt-1","entityId":"orca-gem-live-turn","groupId":"grp-lt","worktreeId":"folder:wt-live-turn","contentType":"agent-session","agentSessionAgent":"gemini"}
+  ]'),
+
+  ('workspaceSession', '["activeGroupIdByWorktree","folder:wt-no-url-no-tab"]', '"grp-nu"'),
+  ('workspaceSession', '["tabGroups","folder:wt-no-url-no-tab"]', '[{"id":"grp-nu","worktreeId":"folder:wt-no-url-no-tab","activeTabId":"tab-nu-1"}]'),
+  ('workspaceSession', '["unifiedTabs","folder:wt-no-url-no-tab"]', '[
+    {"id":"tab-nu-1","entityId":"orca-gem-no-url","groupId":"grp-nu","worktreeId":"folder:wt-no-url-no-tab","contentType":"agent-session","agentSessionAgent":"gemini"}
+  ]');
+"#;
+    exec_sqlite_sql(&profile_db, profile_sql);
+
+    // Build realistic isolated agent-session-domain.db matching live Orca virtual generated column schema
+    let agent_sql = r#"
+CREATE TABLE agent_session_records (
+  session_id TEXT PRIMARY KEY,
+  record_json TEXT NOT NULL,
+  adopted_native_id TEXT GENERATED ALWAYS AS (
+    CASE WHEN json_valid(record_json) THEN COALESCE(
+      json_extract(record_json,'$.providerHandleChain[#-1].handle.nativeId'),
+      json_extract(record_json,'$.providerHandleChain[#-1].handle.sessionId'),
+      json_extract(record_json,'$.providerHandleChain[#-1].handle.threadId')) END
+  ) VIRTUAL
+);
+CREATE TABLE journal_chat_state (
+  session_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  last_activity_at INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO agent_session_records (session_id, record_json) VALUES
+  ('orca-agy-1', '{"provider":"antigravity","updatedAt":1700009999000,"providerHandleChain":[{"handle":{"nativeId":"agy-native-1"}}]}'),
+  ('orca-gem-older', '{"provider":"gemini","updatedAt":1700000100000,"providerHandleChain":[{"handle":{"nativeId":"native-gem-older"}}]}'),
+  ('orca-gem-newer', '{"provider":"gemini","updatedAt":1700009999000,"providerHandleChain":[{"handle":{"nativeId":"native-gem-newer"}}]}'),
+  ('orca-cold-legacy', '{"provider":"gemini","updatedAt":1700000050000,"providerHandleChain":[{"handle":{"nativeId":"native-cold-legacy"}}]}'),
+  ('orca-gem-unstarted', '{"provider":"gemini","updatedAt":1700000200000,"providerHandleChain":[]}'),
+  ('orca-gem-live-turn', '{"provider":"gemini","updatedAt":1700000300000,"providerHandleChain":[{"handle":{"nativeId":"native-live-turn"}}]}'),
+  ('orca-gem-no-url', '{"provider":"gemini","updatedAt":1700000400000,"providerHandleChain":[{"handle":{"nativeId":"native-no-url"}}]}');
+INSERT INTO journal_chat_state (session_id, workspace_id, last_activity_at) VALUES
+  ('orca-gem-older', 'folder:wt-mixed', 1700005000000),
+  ('orca-gem-newer', 'folder:wt-mixed', 1700001000000);
+"#;
+    exec_sqlite_sql(&agent_db, agent_sql);
+
+    // Populate isolated sessions.json (including legacy orca_session_id=None and live-turn URL=None)
+    let store = SessionStore::new(&data_dir).unwrap();
+    store
+        .save(&make_session(
+            "native-gem-older",
+            Some("orca-gem-older"),
+            r"C:\Workspaces\MixedBot",
+            Some("https://gemini.google.com/app/chat_older_111"),
+            100,
+        ))
+        .unwrap();
+    store
+        .save(&make_session(
+            "native-gem-newer",
+            Some("orca-gem-newer"),
+            r"C:\Workspaces\MixedBot",
+            Some("https://gemini.google.com/app/chat_newer_222"),
+            900,
+        ))
+        .unwrap();
+    store
+        .save(&make_session(
+            "native-cold-legacy",
+            None,
+            r"C:\Workspaces\ColdLegacy",
+            Some("https://gemini.google.com/app/chat_legacy_333"),
+            50,
+        ))
+        .unwrap();
+    store
+        .save(&make_session(
+            "native-live-turn",
+            Some("orca-gem-live-turn"),
+            r"C:\Workspaces\LiveTurn",
+            None,
+            800,
+        ))
+        .unwrap();
+    store
+        .save(&make_session(
+            "native-no-url",
+            Some("orca-gem-no-url"),
+            r"C:\Workspaces\NoUrl",
+            None,
+            800,
+        ))
+        .unwrap();
+
+    // Direct reader checks
+    let active_default = query_orca_active_tab(&profile_db, None).unwrap().unwrap();
+    assert_eq!(
+        active_default,
+        OrcaActiveTab::AgentSession {
+            worktree_id: "folder:wt-mixed".to_string(),
+            tab_id: "tab-gem-older".to_string(),
+            orca_session_id: "orca-gem-older".to_string(),
+            agent_hint: Some("antigravity".to_string()),
+        }
+    );
+    let rec_older = query_orca_session_record(&agent_db, "orca-gem-older")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_older.provider.as_deref(), Some("gemini"));
+    assert_eq!(rec_older.adopted_native_id.as_deref(), Some("native-gem-older"));
+
+    // Scenario E: query_orca_session_activity_ms maps native_id -> orca_session_id -> journal_chat_state.last_activity_at
+    // and NEVER gets poisoned by record_json.updatedAt (orca-gem-newer has updatedAt=9999 but last_activity_at=1000!)
+    let activity = query_orca_session_activity_ms(
+        &agent_db,
+        &[
+            "native-gem-older".to_string(),
+            "native-gem-newer".to_string(),
+        ],
+    )
+    .expect("query activity via adopted_native_id");
+    assert_eq!(activity.get("native-gem-older").copied(), Some(1_700_005_000_000));
+    assert_eq!(activity.get("native-gem-newer").copied(), Some(1_700_001_000_000));
+    assert_eq!(activity.get("orca-gem-older").copied(), Some(1_700_005_000_000));
+
+    // Scenario G1: Non-AI tab (terminal) -> ok: true, window_shown: false, tab_action: not_agent_tab
+    let out_term = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
+        .args([
+            "show-chrome",
+            "--port",
+            "1",
+            "--worktree",
+            "folder:wt-terminal",
+            "--orca-profile-db",
+            &profile_db_str,
+            "--orca-db",
+            &agent_db_str,
+            "--require-target",
+            "--json",
+            "--data-dir",
+            &data_dir_str,
+        ])
+        .output()
+        .expect("run Scenario G1 terminal");
+    assert!(out_term.status.success());
+    let j_term: serde_json::Value = serde_json::from_slice(&out_term.stdout).unwrap();
+    assert_eq!(j_term["ok"], true);
+    assert_eq!(j_term["window_shown"], false);
+    assert_eq!(j_term["foreground_verified"], false);
+    assert_eq!(j_term["resolved_from"], "orca_active_tab");
+    assert_eq!(j_term["tab_action"], "not_agent_tab");
+    assert!(j_term["message"].as_str().unwrap().contains("不是 AI 会话标签页"));
+
+    // Scenario G2: Non-Gemini active tab (antigravity) -> ok: true, window_shown: false, tab_action: non_gemini_session
+    let out_agy = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
+        .args([
+            "show-chrome",
+            "--port",
+            "1",
+            "--worktree",
+            "folder:wt-non-gemini",
+            "--orca-profile-db",
+            &profile_db_str,
+            "--orca-db",
+            &agent_db_str,
+            "--require-target",
+            "--json",
+            "--data-dir",
+            &data_dir_str,
+        ])
+        .output()
+        .expect("run Scenario G2 antigravity");
+    assert!(out_agy.status.success());
+    let j_agy: serde_json::Value = serde_json::from_slice(&out_agy.stdout).unwrap();
+    assert_eq!(j_agy["ok"], true);
+    assert_eq!(j_agy["window_shown"], false);
+    assert_eq!(j_agy["foreground_verified"], false);
+    assert_eq!(j_agy["resolved_from"], "orca_active_tab");
+    assert_eq!(j_agy["active_provider"], "antigravity");
+    assert_eq!(j_agy["tab_action"], "non_gemini_session");
+    assert!(j_agy["message"].as_str().unwrap().contains("antigravity"));
+
+    // Scenario H1: Brand-new Gemini chat before first message (adopted_native_id NULL) -> tab_action: not_started
+    let out_ns = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
+        .args([
+            "show-chrome",
+            "--port",
+            "1",
+            "--worktree",
+            "folder:wt-not-started",
+            "--orca-profile-db",
+            &profile_db_str,
+            "--orca-db",
+            &agent_db_str,
+            "--require-target",
+            "--json",
+            "--data-dir",
+            &data_dir_str,
+        ])
+        .output()
+        .expect("run Scenario H1 not_started");
+    assert!(out_ns.status.success());
+    let j_ns: serde_json::Value = serde_json::from_slice(&out_ns.stdout).unwrap();
+    assert_eq!(j_ns["ok"], true);
+    assert_eq!(j_ns["window_shown"], false);
+    assert_eq!(j_ns["resolved_from"], "orca_active_tab");
+    assert_eq!(j_ns["active_provider"], "gemini");
+    assert_eq!(j_ns["tab_action"], "not_started");
+    assert!(j_ns["message"].as_str().unwrap().contains("尚未开始对话"));
+
+    // Scenario H3: Gemini session with native_id but no conversation_url and no live managed tab -> no_conversation_url
+    let out_nu = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
+        .args([
+            "show-chrome",
+            "--port",
+            "1",
+            "--worktree",
+            "folder:wt-no-url-no-tab",
+            "--orca-profile-db",
+            &profile_db_str,
+            "--orca-db",
+            &agent_db_str,
+            "--require-target",
+            "--json",
+            "--data-dir",
+            &data_dir_str,
+        ])
+        .output()
+        .expect("run Scenario H3 no_conversation_url");
+    assert!(out_nu.status.success());
+    let j_nu: serde_json::Value = serde_json::from_slice(&out_nu.stdout).unwrap();
+    assert_eq!(j_nu["ok"], true);
+    assert_eq!(j_nu["window_shown"], false);
+    assert_eq!(j_nu["resolved_from"], "orca_active_tab");
+    assert_eq!(j_nu["active_provider"], "gemini");
+    assert_eq!(j_nu["tab_action"], "no_conversation_url");
+
+    // Scenarios A + B + C: Mixed Bot folder where active tab is older Gemini chat (even with lagging
+    // agentSessionAgent="antigravity" and newer chat passed as --session fallback hint!) ->
+    // resolves EXACT active tab `native-gem-older` (`chat_older_111`), proceeds past --require-target
+    // to show_chrome_windows (which fails cleanly on port 1 because no Chrome on port 1, proving target resolved!).
+    let out_mixed = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
+        .args([
+            "show-chrome",
+            "--port",
+            "1",
+            "--worktree",
+            "folder:wt-mixed",
+            "--session",
+            "native-gem-newer",
+            "--orca-profile-db",
+            &profile_db_str,
+            "--orca-db",
+            &agent_db_str,
+            "--require-target",
+            "--json",
+            "--data-dir",
+            &data_dir_str,
+        ])
+        .output()
+        .expect("run Scenarios B/C mixed older Gemini tab");
+    let j_mixed: serde_json::Value = serde_json::from_slice(&out_mixed.stdout).unwrap();
+    assert_eq!(j_mixed["resolved_from"], "orca_active_tab");
+    assert_eq!(j_mixed["active_provider"], "gemini");
+    assert_eq!(j_mixed["matched_session_id"], "native-gem-older");
+    assert_eq!(j_mixed["orca_session_id"], "orca-gem-older");
+    assert_eq!(
+        j_mixed["conversation_url"],
+        "https://gemini.google.com/app/chat_older_111"
+    );
+    assert_eq!(j_mixed["foreground_verified"], false);
+
+    // Scenario A (Cold Legacy session with orca_session_id: null) -> resolves cleanly via adopted_native_id!
+    let out_cold = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
+        .args([
+            "show-chrome",
+            "--port",
+            "1",
+            "--worktree",
+            "folder:wt-cold-legacy",
+            "--orca-profile-db",
+            &profile_db_str,
+            "--orca-db",
+            &agent_db_str,
+            "--require-target",
+            "--json",
+            "--data-dir",
+            &data_dir_str,
+        ])
+        .output()
+        .expect("run Scenario A cold legacy");
+    let j_cold: serde_json::Value = serde_json::from_slice(&out_cold.stdout).unwrap();
+    assert_eq!(j_cold["resolved_from"], "orca_active_tab");
+    assert_eq!(j_cold["active_provider"], "gemini");
+    assert_eq!(j_cold["matched_session_id"], "native-cold-legacy");
+    assert_eq!(j_cold["orca_session_id"], "orca-cold-legacy");
+    assert_eq!(
+        j_cold["conversation_url"],
+        "https://gemini.google.com/app/chat_legacy_333"
+    );
+
+    // Scenario H2: Mid-first-turn live busy tab without conversation_url yet -> resolved via managed-tabs.json + live CDP!
+    let tab_store = ManagedTabStore::new(&data_dir);
+    tab_store
+        .upsert(
+            "tab-idle-other",
+            "native-live-turn",
+            "https://gemini.google.com/app",
+            false,
+            None,
+        )
+        .unwrap();
+    tab_store
+        .upsert(
+            "tab-busy-first-turn",
+            "native-live-turn",
+            "https://gemini.google.com/app",
+            true,
+            None,
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = r#"[
+                {"id":"tab-idle-other","type":"page","title":"Gemini","url":"https://gemini.google.com/app"},
+                {"id":"tab-busy-first-turn","type":"page","title":"Gemini","url":"https://gemini.google.com/app"}
+            ]"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    // Direct helper verification: prefers busy=true tab over idle tab
+    let live = find_live_managed_tab_for_sessions(
+        &data_dir,
+        &format!("http://127.0.0.1:{}", mock_port),
+        &["native-live-turn"],
+    )
+    .await
+    .expect("should find live busy first-turn tab");
+    assert_eq!(live.0, "tab-busy-first-turn");
+
+    // End-to-end CLI verification: resolves live turn tab rather than returning no_conversation_url
+    let out_lt = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
+        .args([
+            "show-chrome",
+            "--port",
+            &mock_port.to_string(),
+            "--worktree",
+            "folder:wt-live-turn",
+            "--orca-profile-db",
+            &profile_db_str,
+            "--orca-db",
+            &agent_db_str,
+            "--require-target",
+            "--json",
+            "--data-dir",
+            &data_dir_str,
+        ])
+        .output()
+        .expect("run Scenario H2 live turn");
+    let j_lt: serde_json::Value = serde_json::from_slice(&out_lt.stdout).unwrap();
+    assert_eq!(j_lt["resolved_from"], "orca_active_tab");
+    assert_eq!(j_lt["active_provider"], "gemini");
+    assert_eq!(j_lt["matched_session_id"], "native-live-turn");
+    assert_eq!(j_lt["conversation_url"], "https://gemini.google.com/app");
+    assert_ne!(
+        j_lt["tab_action"], "no_conversation_url",
+        "mid-first-turn live managed tab must NOT be rejected as no_conversation_url"
+    );
+    let _ = server.join();
+
+    // Graceful fallback when profile-state.db is missing: falls back to --session candidates ranked by
+    // journal_chat_state.last_activity_at (NOT lease-poisoned record_json.updatedAt!)
+    let missing_profile = dir.path().join("does-not-exist-profile.db");
+    let out_fb = StdCommand::new(BIN)
+        .env_remove("GEMINI_WEB_ACP_CDP_URL")
+        .args([
+            "show-chrome",
+            "--port",
+            "1",
+            "--worktree",
+            "folder:wt-mixed",
+            "--session",
+            "native-gem-newer",
+            "--session",
+            "native-gem-older",
+            "--orca-profile-db",
+            &missing_profile.to_string_lossy(),
+            "--orca-db",
+            &agent_db_str,
+            "--require-target",
+            "--json",
+            "--data-dir",
+            &data_dir_str,
+        ])
+        .output()
+        .expect("run graceful fallback when profile-state.db missing");
+    let j_fb: serde_json::Value = serde_json::from_slice(&out_fb.stdout).unwrap();
+    assert_eq!(j_fb["resolved_from"], "agents_list_fallback");
+    assert_eq!(
+        j_fb["matched_session_id"], "native-gem-older",
+        "fallback must rank by journal_chat_state.last_activity_at via adopted_native_id, ignoring lease-poisoned updatedAt"
+    );
 }

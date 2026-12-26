@@ -442,7 +442,7 @@ test('selectBestGeminiSession prefers active state, then URL + newest activity a
   assert.equal(pickedHistory.sessionId, 'orca-done-newer')
   assert.deepEqual(pickedHistory.candidateSessionIds, ['orca-done-newer', 'orca-done-older'])
 
-  // 3. Pure non-Gemini workspace returns null sessionId + hasGeminiAgents=false + nonGeminiDominant=true
+  // 3. Pure non-Gemini workspace returns null sessionId + hasGeminiAgents=false
   const pickedNonGemini = main.selectBestGeminiSession(
     [
       {
@@ -462,9 +462,9 @@ test('selectBestGeminiSession prefers active state, then URL + newest activity a
   assert.equal(pickedNonGemini.sessionId, null)
   assert.equal(pickedNonGemini.hasGeminiAgents, false)
   assert.equal(pickedNonGemini.hasNonGeminiAgents, true)
-  assert.equal(pickedNonGemini.nonGeminiDominant, true)
 
-  // 4. Mixed Bot folder: active Antigravity vs done Gemini -> nonGeminiDominant=true
+  // 4. Mixed Bot folder: active Antigravity + done Gemini still preserves Gemini fallback hints
+  //    (no brittle heuristic blocking before profile-state.db!)
   const mixedActiveAgy = main.selectBestGeminiSession(
     [
       {
@@ -472,76 +472,15 @@ test('selectBestGeminiSession prefers active state, then URL + newest activity a
         title: 'Gemini',
         agent: 'gemini',
         state: 'done',
-        stateStartedAt: 900_000,
-        sessionId: 'orca-done-newer'
+        stateStartedAt: 100_000,
+        sessionId: 'orca-done-older'
       },
       {
         terminalId: 't-agy',
         title: 'Home',
         agent: 'antigravity',
         state: 'working',
-        stateStartedAt: 100_000,
-        sessionId: 'agy-home'
-      }
-    ],
-    [{ id: 't-gem' }, { id: 't-agy' }],
-    [],
-    localMap,
-    new Map()
-  )
-  assert.equal(mixedActiveAgy.sessionId, null)
-  assert.equal(mixedActiveAgy.nonGeminiDominant, true)
-  assert.equal(mixedActiveAgy.reason, 'mixed-non-gemini-active')
-
-  // 5. Mixed Bot folder: all done, Antigravity more recent (via recentActivityMs) -> nonGeminiDominant=true
-  const mixedRecentAgy = main.selectBestGeminiSession(
-    [
-      {
-        terminalId: 't-gem',
-        title: 'Gemini',
-        agent: 'gemini',
-        state: 'done',
-        stateStartedAt: 200_000,
-        sessionId: 'orca-done-newer'
-      },
-      {
-        terminalId: 't-agy',
-        title: 'Home',
-        agent: 'antigravity',
-        state: 'done',
-        stateStartedAt: 100_000,
-        sessionId: 'agy-home'
-      }
-    ],
-    [{ id: 't-gem' }, { id: 't-agy' }],
-    [],
-    localMap,
-    new Map([
-      ['orca-done-newer', 300_000],
-      ['agy-home', 800_000]
-    ])
-  )
-  assert.equal(mixedRecentAgy.sessionId, null)
-  assert.equal(mixedRecentAgy.nonGeminiDominant, true)
-  assert.equal(mixedRecentAgy.reason, 'mixed-non-gemini-more-recent')
-
-  // 6. Mixed Bot folder: active or more-recent Gemini vs older done Antigravity -> picks Gemini
-  const mixedRecentGem = main.selectBestGeminiSession(
-    [
-      {
-        terminalId: 't-gem',
-        title: 'Gemini',
-        agent: 'gemini',
-        state: 'done',
         stateStartedAt: 900_000,
-        sessionId: 'orca-done-newer'
-      },
-      {
-        terminalId: 't-agy',
-        title: 'Home',
-        agent: 'antigravity',
-        state: 'done',
-        stateStartedAt: 400_000,
         sessionId: 'agy-home'
       }
     ],
@@ -550,22 +489,27 @@ test('selectBestGeminiSession prefers active state, then URL + newest activity a
     localMap,
     new Map()
   )
-  assert.equal(mixedRecentGem.sessionId, 'orca-done-newer')
-  assert.equal(mixedRecentGem.nonGeminiDominant, false)
+  assert.equal(mixedActiveAgy.sessionId, 'orca-done-older')
+  assert.deepEqual(mixedActiveAgy.candidateSessionIds, ['orca-done-older'])
+  assert.equal(mixedActiveAgy.hasGeminiAgents, true)
+  assert.equal(mixedActiveAgy.hasNonGeminiAgents, true)
 })
 
-test('chrome.openCurrentSession forwards --require-target, guards non-Gemini/mixed Bot folders, and surfaces real CDP errors', async () => {
+test('chrome.openCurrentSession delegates authoritatively via --worktree, handles foreground_verified=false, Scenarios A-H, and pure fallback', async () => {
   const cliInvocations: string[][] = []
   main.setCommandRunner(async (_file, args) => {
     cliInvocations.push(args)
     if (args[0] === 'show-chrome') {
-      if (args.includes('orca-gem-active')) {
+      if (args.includes('ws-1')) {
         return {
           exitCode: 0,
           stderr: '',
           stdout: JSON.stringify({
             ok: true,
             window_shown: true,
+            foreground_verified: true,
+            resolved_from: 'orca_active_tab',
+            active_provider: 'gemini',
             matched_session_id: 'int-gem-1',
             orca_session_id: 'orca-gem-active',
             conversation_url: 'https://gemini.google.com/app/chat_active',
@@ -574,13 +518,125 @@ test('chrome.openCurrentSession forwards --require-target, guards non-Gemini/mix
           })
         }
       }
-      if (args.includes('orca-gem-cdp-err')) {
+      if (args.includes('ws-agy')) {
+        return {
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            ok: true,
+            window_shown: false,
+            foreground_verified: false,
+            resolved_from: 'orca_active_tab',
+            active_provider: 'antigravity',
+            matched_session_id: null,
+            orca_session_id: 'agy-session-1',
+            conversation_url: null,
+            tab_action: 'non_gemini_session',
+            message:
+              '当前标签页为 antigravity 会话，非 Gemini Web 会话（如需查看后台浏览器，请点「显示 Chrome」）'
+          })
+        }
+      }
+      if (args.includes('ws-bot-mixed-gem')) {
         return {
           exitCode: 0,
           stderr: '',
           stdout: JSON.stringify({
             ok: true,
             window_shown: true,
+            foreground_verified: true,
+            resolved_from: 'orca_active_tab',
+            active_provider: 'gemini',
+            matched_session_id: 'int-gem-older',
+            orca_session_id: 'orca-gem-old',
+            conversation_url: 'https://gemini.google.com/app/chat_older',
+            tab_action: 'activated',
+            message: 'Restored Chrome and activated older Gemini tab'
+          })
+        }
+      }
+      if (args.includes('ws-fg-blocked')) {
+        return {
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            ok: true,
+            window_shown: true,
+            foreground_verified: false,
+            resolved_from: 'orca_active_tab',
+            active_provider: 'gemini',
+            matched_session_id: 'int-fg-1',
+            orca_session_id: 'orca-fg-1',
+            conversation_url: 'https://gemini.google.com/app/chat_fg',
+            tab_action: 'activated',
+            message: 'Restored Chrome but foreground activation was denied by OS'
+          })
+        }
+      }
+      if (args.includes('ws-non-agent-tab')) {
+        return {
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            ok: true,
+            window_shown: false,
+            foreground_verified: false,
+            resolved_from: 'orca_active_tab',
+            active_provider: null,
+            matched_session_id: null,
+            orca_session_id: null,
+            conversation_url: null,
+            tab_action: 'not_agent_tab',
+            message: '当前标签页不是 AI 会话标签页（如需查看后台浏览器，请点「显示 Chrome」）'
+          })
+        }
+      }
+      if (args.includes('ws-not-started')) {
+        return {
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            ok: true,
+            window_shown: false,
+            foreground_verified: false,
+            resolved_from: 'orca_active_tab',
+            active_provider: 'gemini',
+            matched_session_id: null,
+            orca_session_id: 'orca-new-gem',
+            conversation_url: null,
+            tab_action: 'not_started',
+            message: '当前 Gemini 会话尚未开始对话（发一条消息后再试，或点「显示 Chrome」）'
+          })
+        }
+      }
+      if (args.includes('ws-live-turn')) {
+        return {
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            ok: true,
+            window_shown: true,
+            foreground_verified: true,
+            resolved_from: 'orca_active_tab',
+            active_provider: 'gemini',
+            matched_session_id: 'int-live-1',
+            orca_session_id: 'orca-live-1',
+            conversation_url: 'https://gemini.google.com/app',
+            tab_action: 'activated_live_turn',
+            message: 'Activated live in-progress turn tab'
+          })
+        }
+      }
+      if (args.includes('ws-cdp')) {
+        return {
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            ok: true,
+            window_shown: true,
+            foreground_verified: true,
+            resolved_from: 'orca_active_tab',
+            active_provider: 'gemini',
             matched_session_id: 'int-cdp-1',
             orca_session_id: 'orca-gem-cdp-err',
             conversation_url: 'https://gemini.google.com/app/chat_cdp_err',
@@ -590,13 +646,16 @@ test('chrome.openCurrentSession forwards --require-target, guards non-Gemini/mix
           })
         }
       }
-      if (args.includes('orca-gem-offline')) {
+      if (args.includes('ws-off')) {
         return {
           exitCode: 1,
           stderr: '',
           stdout: JSON.stringify({
             ok: false,
             window_shown: false,
+            foreground_verified: false,
+            resolved_from: 'orca_active_tab',
+            active_provider: 'gemini',
             matched_session_id: 'int-off-1',
             orca_session_id: 'orca-gem-offline',
             conversation_url: 'https://gemini.google.com/app/chat_off',
@@ -605,13 +664,16 @@ test('chrome.openCurrentSession forwards --require-target, guards non-Gemini/mix
           })
         }
       }
-      if (args.includes('orca-gem-unmatched')) {
+      if (args.includes('ws-unmatched')) {
         return {
           exitCode: 0,
           stderr: '',
           stdout: JSON.stringify({
             ok: true,
             window_shown: false,
+            foreground_verified: false,
+            resolved_from: 'agents_list_fallback',
+            active_provider: null,
             matched_session_id: null,
             orca_session_id: null,
             conversation_url: null,
@@ -626,6 +688,7 @@ test('chrome.openCurrentSession forwards --require-target, guards non-Gemini/mix
         stdout: JSON.stringify({
           ok: true,
           window_shown: false,
+          foreground_verified: false,
           matched_session_id: null,
           orca_session_id: null,
           conversation_url: null,
@@ -637,7 +700,7 @@ test('chrome.openCurrentSession forwards --require-target, guards non-Gemini/mix
     return { exitCode: 0, stderr: '', stdout: '' }
   })
 
-  // Case 1: Active Gemini session -> passes --session, --cwd, --require-target, --json -> activated
+  // Case 1: Active Gemini session -> passes --worktree, --session, --cwd, --require-target, --json -> activated
   const host1 = mockHost({
     results: {
       'statusBar.update': { ok: true },
@@ -679,10 +742,15 @@ test('chrome.openCurrentSession forwards --require-target, guards non-Gemini/mix
   const res1 = await worker1.request('chrome.openCurrentSession')
   assert.equal(res1.ok, true)
   assert.equal(res1.windowShown, true)
+  assert.equal(res1.foregroundVerified, true)
+  assert.equal(res1.resolvedFrom, 'orca_active_tab')
+  assert.equal(res1.activeProvider, 'gemini')
   assert.equal(res1.tabAction, 'activated')
   assert.equal(res1.message, '已跳转当前会话标签页')
   assert.deepEqual(cliInvocations[cliInvocations.length - 1], [
     'show-chrome',
+    '--worktree',
+    'ws-1',
     '--session',
     'orca-gem-active',
     '--cwd',
@@ -696,8 +764,8 @@ test('chrome.openCurrentSession forwards --require-target, guards non-Gemini/mix
   assert.deepEqual(worker1.refusals, [])
   await worker1.deactivate()
 
-  // Case 2: Pure Antigravity workspace (0 Gemini agents) -> NEVER calls show-chrome, never pops Chrome
-  const callsBefore2 = cliInvocations.length
+  // Case 2: Workspace with workspaceId & 0 Gemini agents still delegates to show-chrome --worktree
+  //         so profile-state.db can handle both cold Gemini tabs and non-Gemini tabs deterministically
   const host2 = mockHost({
     results: {
       'statusBar.update': { ok: true },
@@ -719,41 +787,33 @@ test('chrome.openCurrentSession forwards --require-target, guards non-Gemini/mix
           }
         ]
       },
-      'workspace.list': {
-        workspaces: [
-          {
-            id: 'ws-agy',
-            kind: 'folder',
-            name: 'AgyOnly',
-            path: 'C:\\Workspaces\\AgyOnly',
-            branch: null,
-            hostId: 'local'
-          }
-        ],
-        truncated: false
-      }
+      'workspace.list': { workspaces: [], truncated: false }
     }
   })
   const worker2 = await mountWorker(main, { host: host2 })
   const res2 = await worker2.request('chrome.openCurrentSession')
   assert.equal(res2.ok, true)
   assert.equal(res2.windowShown, false)
-  assert.equal(res2.tabAction, 'not_found')
-  assert.equal(res2.message, '当前不是 Gemini Web 会话（如需查看后台浏览器，请点「显示 Chrome」）')
-  assert.equal(
-    cliInvocations.length,
-    callsBefore2,
-    'pure non-Gemini workspace must NOT invoke show-chrome or fall back to --cwd'
-  )
+  assert.equal(res2.foregroundVerified, false)
+  assert.equal(res2.activeProvider, 'antigravity')
+  assert.equal(res2.tabAction, 'non_gemini_session')
+  assert.match(res2.message, /antigravity/)
+  assert.deepEqual(cliInvocations[cliInvocations.length - 1], [
+    'show-chrome',
+    '--worktree',
+    'ws-agy',
+    '--require-target',
+    '--json'
+  ])
   await worker2.deactivate()
 
-  // Case 3: Mixed Bot folder (active/recent Antigravity + older done Gemini) -> NEVER calls show-chrome
-  const callsBefore3 = cliInvocations.length
+  // Case 3: Mixed Bot folder (active/more-recent Antigravity + older done Gemini) -> NO heuristic block!
+  //         Delegates to show-chrome --worktree so clicking an older Gemini tab succeeds cleanly.
   const host3 = mockHost({
     results: {
       'statusBar.update': { ok: true },
       'workspace.readContext': {
-        workspaceId: 'ws-bot',
+        workspaceId: 'ws-bot-mixed-gem',
         branch: 'main',
         displayName: 'Bot A',
         terminals: [
@@ -767,7 +827,7 @@ test('chrome.openCurrentSession forwards --require-target, guards non-Gemini/mix
             terminalId: 't-agy',
             title: 'Home',
             agent: 'antigravity',
-            state: 'done',
+            state: 'working',
             stateStartedAt: 1_700_000_900_000,
             sessionId: 'agy-home-bot'
           },
@@ -784,7 +844,7 @@ test('chrome.openCurrentSession forwards --require-target, guards non-Gemini/mix
       'workspace.list': {
         workspaces: [
           {
-            id: 'ws-bot',
+            id: 'ws-bot-mixed-gem',
             kind: 'folder',
             name: 'Bot A',
             path: 'C:\\Workspaces\\BotA',
@@ -799,76 +859,143 @@ test('chrome.openCurrentSession forwards --require-target, guards non-Gemini/mix
   const worker3 = await mountWorker(main, { host: host3 })
   const res3 = await worker3.request('chrome.openCurrentSession')
   assert.equal(res3.ok, true)
-  assert.equal(res3.windowShown, false)
-  assert.equal(res3.tabAction, 'not_found')
-  assert.equal(
-    res3.message,
-    '当前活跃会话为非 Gemini 会话，未弹出 Chrome（切到 Gemini 会话后再点，或点「显示 Chrome」）'
-  )
-  assert.equal(
-    cliInvocations.length,
-    callsBefore3,
-    'mixed Bot folder dominated by Antigravity must NOT invoke show-chrome'
-  )
+  assert.equal(res3.windowShown, true)
+  assert.equal(res3.foregroundVerified, true)
+  assert.equal(res3.tabAction, 'activated')
+  assert.equal(res3.matchedSessionId, 'int-gem-older')
+  assert.equal(res3.message, '已跳转当前会话标签页')
+  assert.ok(cliInvocations[cliInvocations.length - 1].includes('--worktree'))
+  assert.ok(cliInvocations[cliInvocations.length - 1].includes('ws-bot-mixed-gem'))
+  assert.ok(cliInvocations[cliInvocations.length - 1].includes('--require-target'))
   await worker3.deactivate()
 
-  // Case 4: Mixed Bot folder where Gemini is active -> invokes show-chrome with --require-target
+  // Case 4: window_shown=true && foreground_verified=false -> honest OS-blocked foreground message
   const host4 = mockHost({
     results: {
       'statusBar.update': { ok: true },
       'workspace.readContext': {
-        workspaceId: 'ws-bot-2',
+        workspaceId: 'ws-fg-blocked',
         branch: 'main',
-        displayName: 'Bot B',
-        terminals: [
-          { id: 't-agy', title: 'Home' },
-          { id: 't-gem', title: 'Gemini' }
-        ]
+        displayName: 'FgBlocked',
+        terminals: [{ id: 't-gem', title: 'Gemini' }]
       },
-      'agents.list': {
-        agents: [
-          {
-            terminalId: 't-agy',
-            title: 'Home',
-            agent: 'antigravity',
-            state: 'done',
-            stateStartedAt: 1_700_000_900_000,
-            sessionId: 'agy-home-2'
-          },
-          {
-            terminalId: 't-gem',
-            title: 'Gemini',
-            agent: 'gemini',
-            state: 'working',
-            stateStartedAt: 1_700_000_100_000,
-            sessionId: 'orca-gem-active'
-          }
-        ]
-      },
-      'workspace.list': {
-        workspaces: [
-          {
-            id: 'ws-bot-2',
-            kind: 'folder',
-            name: 'Bot B',
-            path: 'C:\\Workspaces\\BotB',
-            branch: null,
-            hostId: 'local'
-          }
-        ],
-        truncated: false
-      }
+      'agents.list': { agents: [] },
+      'workspace.list': { workspaces: [], truncated: false }
     }
   })
   const worker4 = await mountWorker(main, { host: host4 })
   const res4 = await worker4.request('chrome.openCurrentSession')
   assert.equal(res4.ok, true)
   assert.equal(res4.windowShown, true)
-  assert.equal(res4.tabAction, 'activated')
-  assert.ok(cliInvocations[cliInvocations.length - 1].includes('--require-target'))
+  assert.equal(res4.foregroundVerified, false)
+  assert.equal(
+    res4.message,
+    '已切好目标标签页，但 Windows 阻止了窗口置顶，请点击任务栏 Chrome 图标'
+  )
   await worker4.deactivate()
 
-  // Case 5: CDP error during tab switch -> MUST surface real CDP error, never "当前非 Gemini 会话"
+  // Case 5: Non-AI tab, brand-new unstarted Gemini chat, and live in-progress turn tab (Scenario H)
+  const hostNonAgent = mockHost({
+    results: {
+      'statusBar.update': { ok: true },
+      'workspace.readContext': {
+        workspaceId: 'ws-non-agent-tab',
+        branch: 'main',
+        displayName: 'TerminalTab',
+        terminals: []
+      },
+      'agents.list': { agents: [] },
+      'workspace.list': { workspaces: [], truncated: false }
+    }
+  })
+  const wNonAgent = await mountWorker(main, { host: hostNonAgent })
+  const rNonAgent = await wNonAgent.request('chrome.openCurrentSession')
+  assert.equal(rNonAgent.ok, true)
+  assert.equal(rNonAgent.windowShown, false)
+  assert.equal(rNonAgent.tabAction, 'not_agent_tab')
+  assert.match(rNonAgent.message, /不是 AI 会话标签页/)
+  await wNonAgent.deactivate()
+
+  const hostNotStarted = mockHost({
+    results: {
+      'statusBar.update': { ok: true },
+      'workspace.readContext': {
+        workspaceId: 'ws-not-started',
+        branch: 'main',
+        displayName: 'NewGem',
+        terminals: []
+      },
+      'agents.list': { agents: [] },
+      'workspace.list': { workspaces: [], truncated: false }
+    }
+  })
+  const wNotStarted = await mountWorker(main, { host: hostNotStarted })
+  const rNotStarted = await wNotStarted.request('chrome.openCurrentSession')
+  assert.equal(rNotStarted.ok, true)
+  assert.equal(rNotStarted.windowShown, false)
+  assert.equal(rNotStarted.tabAction, 'not_started')
+  assert.match(rNotStarted.message, /尚未开始对话/)
+  await wNotStarted.deactivate()
+
+  const hostLiveTurn = mockHost({
+    results: {
+      'statusBar.update': { ok: true },
+      'workspace.readContext': {
+        workspaceId: 'ws-live-turn',
+        branch: 'main',
+        displayName: 'LiveTurn',
+        terminals: []
+      },
+      'agents.list': { agents: [] },
+      'workspace.list': { workspaces: [], truncated: false }
+    }
+  })
+  const wLiveTurn = await mountWorker(main, { host: hostLiveTurn })
+  const rLiveTurn = await wLiveTurn.request('chrome.openCurrentSession')
+  assert.equal(rLiveTurn.ok, true)
+  assert.equal(rLiveTurn.windowShown, true)
+  assert.equal(rLiveTurn.foregroundVerified, true)
+  assert.equal(rLiveTurn.tabAction, 'activated_live_turn')
+  assert.equal(rLiveTurn.message, '已跳转正在生成的当前会话标签页')
+  await wLiveTurn.deactivate()
+
+  // Case 6: Pure fallback when workspaceId is absent AND agents.list() has 0 Gemini agents -> skips CLI
+  const callsBeforePureFallback = cliInvocations.length
+  const hostNoWs = mockHost({
+    results: {
+      'statusBar.update': { ok: true },
+      'workspace.readContext': {
+        branch: 'main',
+        displayName: 'NoWsId',
+        terminals: []
+      },
+      'agents.list': {
+        agents: [
+          {
+            terminalId: 't-only-agy',
+            title: 'Antigravity',
+            agent: 'antigravity',
+            state: 'working',
+            stateStartedAt: 1_700_000_000_000,
+            sessionId: 'agy-no-ws'
+          }
+        ]
+      }
+    }
+  })
+  const wNoWs = await mountWorker(main, { host: hostNoWs })
+  const rNoWs = await wNoWs.request('chrome.openCurrentSession')
+  assert.equal(rNoWs.ok, true)
+  assert.equal(rNoWs.windowShown, false)
+  assert.equal(rNoWs.tabAction, 'not_found')
+  assert.equal(
+    cliInvocations.length,
+    callsBeforePureFallback,
+    'pure fallback without workspaceId and 0 Gemini agents must skip CLI'
+  )
+  await wNoWs.deactivate()
+
+  // Case 7: CDP error during tab switch -> MUST surface real CDP error, never "当前非 Gemini 会话"
   const host5 = mockHost({
     results: {
       'statusBar.update': { ok: true },
@@ -900,7 +1027,7 @@ test('chrome.openCurrentSession forwards --require-target, guards non-Gemini/mix
   assert.doesNotMatch(res5.message, /非 Gemini/)
   await worker5.deactivate()
 
-  // Case 6: Chrome offline (ok: false) -> surfaces real error, never "当前非 Gemini 会话"
+  // Case 8: Chrome offline (ok: false) -> surfaces real error, never "当前非 Gemini 会话"
   const host6 = mockHost({
     results: {
       'statusBar.update': { ok: true },
@@ -933,7 +1060,7 @@ test('chrome.openCurrentSession forwards --require-target, guards non-Gemini/mix
   assert.doesNotMatch(res6.message, /非 Gemini/)
   await worker6.deactivate()
 
-  // Case 7: --require-target returns window_shown: false / not_found -> reports honest hidden hint
+  // Case 9: --require-target returns window_shown: false / not_found -> reports honest hidden hint
   const host7 = mockHost({
     results: {
       'statusBar.update': { ok: true },

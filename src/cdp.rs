@@ -82,7 +82,7 @@ impl CdpClient {
         Ok(target_id.to_string())
     }
 
-    fn default_page_ws_url(&self, target_id: &str) -> String {
+    pub fn default_page_ws_url(&self, target_id: &str) -> String {
         let (host, port) = parse_http_host_port(&self.base_url)
             .unwrap_or_else(|_| ("127.0.0.1".to_string(), 9222));
         format!("ws://{}:{}/devtools/page/{}", host, port, target_id)
@@ -345,7 +345,8 @@ impl CdpClient {
                 )
             })?,
         };
-        let _ = self.focus_tab(&target_id, None).await;
+        let ws_url = self.default_page_ws_url(&target_id);
+        let _ = self.focus_tab(&target_id, Some(&ws_url)).await;
         Ok(target_id)
     }
 

@@ -275,12 +275,10 @@ export type HistorySessionInfo = {
 
 export type GeminiSessionSelection = {
   sessionId: string | null
-  /** Ranked candidate Gemini session IDs (more than one when multiple `done` Gemini sessions exist). */
+  /** Ranked candidate Gemini session IDs (used as fallback hints if profile-state.db is unavailable). */
   candidateSessionIds: string[]
   hasGeminiAgents: boolean
   hasNonGeminiAgents: boolean
-  /** True when a mixed workspace is currently dominated by an active or more-recent non-Gemini agent. */
-  nonGeminiDominant: boolean
   /** Concise decision label for diagnostic logging. */
   reason: string
 }
@@ -290,16 +288,14 @@ function isActiveAgentState(state: FocusedAgentInfo['state']): boolean {
 }
 
 /**
- * Pick the best Gemini session from the focused workspace's `agents.list` output.
+ * Rank Gemini session fallback hints from the focused workspace's `agents.list` output.
  *
- * Non-Gemini guard (pure & mixed Bot workspaces):
- * - If 0 Gemini agents exist -> returns null with `hasGeminiAgents: false` (do NOT fall back to `--cwd`).
- * - In mixed workspaces (both Gemini and non-Gemini agents): if any non-Gemini agent is currently
- *   active (`working`/`waiting`/`blocked`) while all Gemini agents are `done`, OR if the most
- *   recently active agent is non-Gemini while no Gemini agent is actively running -> marks
- *   `nonGeminiDominant: true` so the caller does NOT hijack an older Gemini chat or pop Chrome.
+ * Authoritative active-tab detection lives in `gemini-web-acp show-chrome --worktree <id>`
+ * (reading Orca's `profile-state.db` + `agent-session-domain.db`). This helper never blocks
+ * mixed workspaces heuristically; it only computes ordered `--session` hints used as a fallback
+ * when `profile-state.db` is missing or unreadable.
  *
- * Resolution priority among `agent === 'gemini'` entries with a non-empty `sessionId`:
+ * Ranking priority among `agent === 'gemini'` entries with a non-empty `sessionId`:
  * 1. Active state (`working` / `waiting` / `blocked`) over `done`.
  * 2. Matched entry in `sessions.json` with a non-empty `conversation_url`.
  * 3. Highest recent activity timestamp across:
@@ -332,7 +328,6 @@ export function selectBestGeminiSession(
       candidateSessionIds: [],
       hasGeminiAgents: false,
       hasNonGeminiAgents,
-      nonGeminiDominant: hasNonGeminiAgents,
       reason: hasNonGeminiAgents ? 'only-non-gemini-agents' : 'no-gemini-agents'
     }
   }
@@ -391,53 +386,12 @@ export function selectBestGeminiSession(
     return { sessionId: sid, activeTier, hasUrl, activityMs, terminalIdx }
   })
 
-  // Mixed-workspace dominance check: prevent hijacking an older `done` Gemini session while
-  // viewing an active or more recently active non-Gemini chat (e.g. Antigravity in a Bot folder).
-  if (hasNonGeminiAgents) {
-    const anyGeminiActive = geminiAgents.some((a) => isActiveAgentState(a.state))
-    const anyNonGeminiActive = nonGeminiAgents.some((a) => isActiveAgentState(a.state))
-    if (anyNonGeminiActive && !anyGeminiActive) {
-      return {
-        sessionId: null,
-        candidateSessionIds: [],
-        hasGeminiAgents: true,
-        hasNonGeminiAgents: true,
-        nonGeminiDominant: true,
-        reason: 'mixed-non-gemini-active'
-      }
-    }
-    if (!anyGeminiActive) {
-      const nonGeminiMaxActivityMs = Math.max(
-        0,
-        ...nonGeminiAgents.map((a) => agentActivityMs(a))
-      )
-      const geminiMaxActivityMs = Math.max(
-        0,
-        ...geminiAgents.map((a) => {
-          const sid = typeof a.sessionId === 'string' ? a.sessionId.trim() : ''
-          return agentActivityMs(a, sid ? localSessions.get(sid) : undefined)
-        })
-      )
-      if (nonGeminiMaxActivityMs > geminiMaxActivityMs) {
-        return {
-          sessionId: null,
-          candidateSessionIds: [],
-          hasGeminiAgents: true,
-          hasNonGeminiAgents: true,
-          nonGeminiDominant: true,
-          reason: 'mixed-non-gemini-more-recent'
-        }
-      }
-    }
-  }
-
   if (scored.length === 0) {
     return {
       sessionId: null,
       candidateSessionIds: [],
       hasGeminiAgents: true,
       hasNonGeminiAgents,
-      nonGeminiDominant: false,
       reason: 'gemini-missing-session-id'
     }
   }
@@ -449,9 +403,6 @@ export function selectBestGeminiSession(
     return b.terminalIdx - a.terminalIdx
   })
 
-  // If the top candidate is actively working/waiting/blocked, target it exclusively;
-  // if all Gemini candidates are `done` (e.g. multi-chat Bot folder), pass all ranked
-  // candidates so `gemini-web-acp show-chrome` can also cross-check Orca's SQLite DB.
   const topActive = scored[0]?.activeTier === 1
   const candidateSessionIds = topActive
     ? [scored[0].sessionId]
@@ -462,7 +413,6 @@ export function selectBestGeminiSession(
     candidateSessionIds,
     hasGeminiAgents: true,
     hasNonGeminiAgents,
-    nonGeminiDominant: false,
     reason: topActive ? 'gemini-active' : 'gemini-done-ranked'
   }
 }
@@ -470,6 +420,9 @@ export function selectBestGeminiSession(
 type CliShowChromeJson = {
   ok?: boolean
   window_shown?: boolean
+  foreground_verified?: boolean
+  resolved_from?: string | null
+  active_provider?: string | null
   matched_session_id?: string | null
   orca_session_id?: string | null
   conversation_url?: string | null
@@ -504,6 +457,10 @@ function isShowChromeCdpError(parsed: CliShowChromeJson): boolean {
   )
 }
 
+function containsCjk(text: string | undefined | null): boolean {
+  return Boolean(text && /[\u4e00-\u9fff]/.test(text))
+}
+
 function formatOpenCurrentSessionMessage(
   parsed: CliShowChromeJson,
   context: { hasGeminiSessionId: boolean; hasNonGeminiAgents: boolean }
@@ -511,18 +468,42 @@ function formatOpenCurrentSessionMessage(
   if (!parsed.ok) {
     return parsed.message || '显示 Chrome 失败'
   }
+  if (isShowChromeCdpError(parsed)) {
+    return `Chrome CDP 连接异常，无法切换标签页：${parsed.message || '请确认专属 Chrome 已在调试端口运行'}`
+  }
   const shown = Boolean(parsed.window_shown)
+  if (shown && parsed.foreground_verified === false) {
+    return '已切好目标标签页，但 Windows 阻止了窗口置顶，请点击任务栏 Chrome 图标'
+  }
+  const rawMsg = parsed.message?.trim() ?? ''
   switch (parsed.tab_action) {
     case 'activated':
       return '已跳转当前会话标签页'
     case 'opened':
       return '已在新标签页打开当前会话'
+    case 'activated_live_turn':
+      return '已跳转正在生成的当前会话标签页'
+    case 'not_agent_tab':
+      return rawMsg || '当前标签页不是 AI 会话标签页（如需查看后台浏览器，请点「显示 Chrome」）'
+    case 'non_gemini_session':
+      return (
+        rawMsg ||
+        `当前标签页为 ${parsed.active_provider || '非 Gemini'} 会话，非 Gemini Web 会话（如需查看后台浏览器，请点「显示 Chrome」）`
+      )
+    case 'not_started':
+      return rawMsg || '当前 Gemini 会话尚未开始对话（发一条消息后再试，或点「显示 Chrome」）'
     case 'no_conversation_url':
-      return shown
-        ? '当前会话尚未生成 Gemini 网页链接，已显示 Chrome'
-        : '当前会话尚未生成 Gemini 网页链接，未弹出 Chrome（发一条消息后再试，或点「显示 Chrome」）'
+      if (!shown) {
+        return containsCjk(rawMsg)
+          ? rawMsg
+          : '当前会话尚未生成 Gemini 网页链接，未弹出 Chrome（发一条消息后再试，或点「显示 Chrome」）'
+      }
+      return '当前会话尚未生成 Gemini 网页链接，已显示 Chrome'
     case 'not_found':
       if (!shown) {
+        if (containsCjk(rawMsg)) {
+          return rawMsg
+        }
         return context.hasGeminiSessionId
           ? '未找到当前 Gemini 会话映射，未弹出 Chrome（如需查看后台浏览器，请点「显示 Chrome」）'
           : '当前不是 Gemini Web 会话（如需查看后台浏览器，请点「显示 Chrome」）'
@@ -533,12 +514,10 @@ function formatOpenCurrentSessionMessage(
       return '未找到当前会话映射，已显示 Chrome'
     case 'none':
     default:
-      // QA Minor #3: never misreport a CDP failure as a non-Gemini session
-      if (isShowChromeCdpError(parsed)) {
-        return `Chrome CDP 连接异常，无法切换标签页：${parsed.message || '请确认专属 Chrome 已在调试端口运行'}`
-      }
       if (!shown) {
-        return '未找到当前 Gemini 会话，未弹出 Chrome（如需查看后台浏览器，请点「显示 Chrome」）'
+        return containsCjk(rawMsg)
+          ? rawMsg
+          : '未找到当前 Gemini 会话，未弹出 Chrome（如需查看后台浏览器，请点「显示 Chrome」）'
       }
       return '已显示专属 Chrome 窗口'
   }
@@ -949,7 +928,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
-    // 3. Cross-check against local sessions.json (strictly read-only)
+    // 3. Compute ranked Gemini fallback hints (never heuristically block before profile-state.db!)
     const localSessions = readLocalSessionsMap()
     const selection = selectBestGeminiSession(
       focusedAgents,
@@ -959,50 +938,30 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       recentSessionActivity
     )
 
-    // Strict non-Gemini session guard: do NOT fall back to historical --cwd or pop Chrome
-    if (agentsListOk && !selection.hasGeminiAgents) {
+    const workspaceId = workspaceCtx?.workspaceId?.trim() || ''
+
+    // Pure-fallback guard ONLY when workspaceId is absent AND agents.list() has 0 Gemini agents
+    if (!workspaceId && agentsListOk && !selection.hasGeminiAgents) {
       orca.log(
-        `openCurrentSession: decision=${selection.reason} agents=${focusedAgents.length} cli=skipped window_shown=false tab_action=not_found`
+        `openCurrentSession: resolved_from=none active_provider=none window_shown=false fg_verified=false tab_action=not_found matched=none`
       )
       return {
         ok: true,
         windowShown: false,
+        foregroundVerified: false,
+        resolvedFrom: null,
+        activeProvider: null,
         tabAction: 'not_found',
         message: '当前不是 Gemini Web 会话（如需查看后台浏览器，请点「显示 Chrome」）'
       }
     }
 
-    if (agentsListOk && selection.nonGeminiDominant) {
-      orca.log(
-        `openCurrentSession: decision=${selection.reason} agents=${focusedAgents.length} cli=skipped window_shown=false tab_action=not_found`
-      )
-      return {
-        ok: true,
-        windowShown: false,
-        tabAction: 'not_found',
-        message:
-          '当前活跃会话为非 Gemini 会话，未弹出 Chrome（切到 Gemini 会话后再点，或点「显示 Chrome」）'
-      }
-    }
-
-    if (agentsListOk && selection.hasGeminiAgents && selection.candidateSessionIds.length === 0) {
-      orca.log(
-        `openCurrentSession: decision=${selection.reason} agents=${focusedAgents.length} cli=skipped window_shown=false tab_action=no_conversation_url`
-      )
-      return {
-        ok: true,
-        windowShown: false,
-        tabAction: 'no_conversation_url',
-        message: '当前会话尚未生成 Gemini 网页链接，未弹出 Chrome（发一条消息后再试，或点「显示 Chrome」）'
-      }
-    }
-
-    // 4. Resolve workspace path from workspace.list() for --cwd fallback when needed
+    // 4. Resolve workspace path from workspace.list() for fallback --cwd only when Gemini agents exist
     let workspacePath: string | null = null
-    if (workspaceCtx?.workspaceId) {
+    if (workspaceId && (selection.hasGeminiAgents || !agentsListOk)) {
       try {
         const wsList = await orca.host.call('workspace.list')
-        const matchedWs = wsList?.workspaces?.find((w) => w.id === workspaceCtx?.workspaceId)
+        const matchedWs = wsList?.workspaces?.find((w) => w.id === workspaceId)
         if (matchedWs?.path && matchedWs.path.trim()) {
           workspacePath = matchedWs.path.trim()
         }
@@ -1014,25 +973,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     const cliArgs: string[] = ['show-chrome']
-    if (selection.candidateSessionIds.length > 0) {
-      for (const sid of selection.candidateSessionIds) {
-        cliArgs.push('--session', sid)
-      }
-      if (workspacePath) {
-        cliArgs.push('--cwd', workspacePath)
-      }
-    } else if (!agentsListOk && workspacePath) {
-      cliArgs.push('--cwd', workspacePath)
+    if (workspaceId) {
+      cliArgs.push('--worktree', workspaceId)
     } else {
-      orca.log(
-        `openCurrentSession: decision=no-target-and-no-cwd cli=skipped window_shown=false tab_action=not_found`
-      )
-      return {
-        ok: true,
-        windowShown: false,
-        tabAction: 'not_found',
-        message: '当前不是 Gemini Web 会话（如需查看后台浏览器，请点「显示 Chrome」）'
-      }
+      cliArgs.push('--worktree', 'active')
+    }
+    for (const sid of selection.candidateSessionIds) {
+      cliArgs.push('--session', sid)
+    }
+    if (workspacePath && (selection.candidateSessionIds.length > 0 || !agentsListOk)) {
+      cliArgs.push('--cwd', workspacePath)
     }
     cliArgs.push('--require-target', '--json')
 
@@ -1044,12 +994,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const cdpError = isShowChromeCdpError(parsed)
         const ok = Boolean(parsed.ok) && !cdpError
         const windowShown = Boolean(parsed.window_shown)
+        const foregroundVerified = Boolean(parsed.foreground_verified)
+        const resolvedFrom = parsed.resolved_from ?? null
+        const activeProvider = parsed.active_provider ?? null
         orca.log(
-          `openCurrentSession: decision=${selection.reason} args=${JSON.stringify(cliArgs)} ok=${ok} window_shown=${windowShown} tab_action=${tabAction} matched=${parsed.matched_session_id ?? 'none'}`
+          `openCurrentSession: resolved_from=${resolvedFrom ?? 'none'} active_provider=${activeProvider ?? 'none'} window_shown=${windowShown} fg_verified=${foregroundVerified} tab_action=${tabAction} matched=${parsed.matched_session_id ?? 'none'}`
         )
         return {
           ok,
           windowShown,
+          foregroundVerified,
+          resolvedFrom,
+          activeProvider,
           tabAction,
           matchedSessionId: parsed.matched_session_id ?? null,
           orcaSessionId: parsed.orca_session_id ?? null,
@@ -1064,22 +1020,28 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const fallbackMsg =
         (res.stderr || res.stdout).trim() || `show-chrome 执行失败 (exit ${res.exitCode})`
       orca.log(
-        `openCurrentSession: decision=${selection.reason} args=${JSON.stringify(cliArgs)} exit=${res.exitCode} non_json_error=${fallbackMsg}`
+        `openCurrentSession: resolved_from=none active_provider=none window_shown=${res.exitCode === 0} fg_verified=false tab_action=none matched=none non_json_error=${fallbackMsg}`
       )
       return {
         ok: res.exitCode === 0,
         windowShown: res.exitCode === 0,
+        foregroundVerified: false,
+        resolvedFrom: null,
+        activeProvider: null,
         tabAction: 'none',
         message: fallbackMsg
       }
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err)
       orca.log(
-        `openCurrentSession: decision=${selection.reason} args=${JSON.stringify(cliArgs)} exception=${errMsg}`
+        `openCurrentSession: resolved_from=none active_provider=none window_shown=false fg_verified=false tab_action=none matched=none exception=${errMsg}`
       )
       return {
         ok: false,
         windowShown: false,
+        foregroundVerified: false,
+        resolvedFrom: null,
+        activeProvider: null,
         tabAction: 'none',
         message: errMsg
       }

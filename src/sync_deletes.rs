@@ -245,17 +245,13 @@ pub fn resolve_orca_db_path(explicit: Option<&Path>) -> Option<PathBuf> {
     default_orca_db_path()
 }
 
-pub fn default_orca_db_path() -> Option<PathBuf> {
+pub fn default_orca_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
             let trimmed = appdata.trim();
             if !trimmed.is_empty() {
-                return Some(
-                    PathBuf::from(trimmed)
-                        .join("orca")
-                        .join("agent-session-domain.db"),
-                );
+                return Some(PathBuf::from(trimmed).join("orca"));
             }
         }
         if let Ok(profile) = std::env::var("USERPROFILE") {
@@ -265,8 +261,7 @@ pub fn default_orca_db_path() -> Option<PathBuf> {
                     PathBuf::from(trimmed)
                         .join("AppData")
                         .join("Roaming")
-                        .join("orca")
-                        .join("agent-session-domain.db"),
+                        .join("orca"),
                 );
             }
         }
@@ -278,20 +273,113 @@ pub fn default_orca_db_path() -> Option<PathBuf> {
             let mac = PathBuf::from(&home)
                 .join("Library")
                 .join("Application Support")
-                .join("orca")
-                .join("agent-session-domain.db");
+                .join("orca");
             if mac.exists() {
                 return Some(mac);
             }
-            return Some(
-                PathBuf::from(home)
-                    .join(".config")
-                    .join("orca")
-                    .join("agent-session-domain.db"),
-            );
+            return Some(PathBuf::from(home).join(".config").join("orca"));
         }
         None
     }
+}
+
+pub fn default_orca_db_path() -> Option<PathBuf> {
+    default_orca_dir().map(|d| d.join("agent-session-domain.db"))
+}
+
+/// Resolve Orca's active profile `profile-state.db` path inside a given Orca data directory,
+/// reading `orca-profile-index.json` -> `activeProfileId` (default `"local-default"`).
+pub fn resolve_orca_profile_db_path_in_dir(orca_dir: &Path) -> PathBuf {
+    let index_path = orca_dir.join("orca-profile-index.json");
+    let active_profile_id = std::fs::read_to_string(&index_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|val| {
+            val.get("activeProfileId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "local-default".to_string());
+    orca_dir
+        .join("profiles")
+        .join(active_profile_id)
+        .join("profile-state.db")
+}
+
+/// Resolve Orca's active `profile-state.db` path.
+/// Priority: explicit override -> `GEMINI_WEB_ACP_ORCA_PROFILE_DB` env var ->
+/// `%APPDATA%\orca\profiles\<activeProfileId>\profile-state.db`.
+pub fn resolve_orca_profile_db_path(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    if let Ok(env_p) = std::env::var("GEMINI_WEB_ACP_ORCA_PROFILE_DB") {
+        let trimmed = env_p.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    default_orca_dir().map(|d| resolve_orca_profile_db_path_in_dir(&d))
+}
+
+/// Authoritative active tab resolved from Orca's `profile-state.db` (`workspaceSession` domain).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrcaActiveTab {
+    AgentSession {
+        worktree_id: String,
+        tab_id: String,
+        orca_session_id: String,
+        agent_hint: Option<String>,
+    },
+    NonAgentTab {
+        worktree_id: String,
+        tab_id: String,
+        content_type: String,
+    },
+}
+
+/// Authoritative session metadata from Orca's `agent-session-domain.db` (`agent_session_records`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrcaSessionRecordInfo {
+    pub session_id: String,
+    pub provider: Option<String>,
+    pub adopted_native_id: Option<String>,
+}
+
+/// Strictly read-only lookup of the currently focused tab for `worktree_override` (or
+/// `["activeWorktreeId"]` when omitted / `"active"`) in Orca's `profile-state.db`.
+pub fn query_orca_active_tab(
+    profile_db_path: &Path,
+    worktree_override: Option<&str>,
+) -> Result<Option<OrcaActiveTab>, String> {
+    if !profile_db_path.is_file() {
+        return Err(format!(
+            "Orca profile-state.db not found at '{}'",
+            profile_db_path.display()
+        ));
+    }
+    query_orca_active_tab_platform(profile_db_path, worktree_override)
+}
+
+/// Strictly read-only lookup of a single session's authoritative `provider` and
+/// `adopted_native_id` from Orca's `agent-session-domain.db`.
+pub fn query_orca_session_record(
+    db_path: &Path,
+    orca_session_id: &str,
+) -> Result<Option<OrcaSessionRecordInfo>, String> {
+    let trimmed = orca_session_id.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !db_path.is_file() {
+        return Err(format!(
+            "Orca session DB not found at '{}'",
+            db_path.display()
+        ));
+    }
+    query_orca_session_record_platform(db_path, trimmed)
 }
 
 /// Read-only query of all existing Orca session IDs from Orca's `agent-session-domain.db`
@@ -334,16 +422,19 @@ pub fn check_orca_session_exists(db_path: &Path, orca_session_id: &str) -> Resul
     check_orca_session_exists_platform(db_path, trimmed)
 }
 
-/// Strictly read-only lookup of each requested `orca_session_id`'s latest activity timestamp (ms)
-/// from Orca's `agent-session-domain.db`, combining `journal_chat_state.last_activity_at` and
-/// `json_extract(agent_session_records.record_json, '$.updatedAt')`.
+/// Strictly read-only lookup of each requested candidate ID's latest real chat activity
+/// timestamp (ms) from Orca's `agent-session-domain.db`:
+/// 1. Maps each candidate ID (`session_id` OR `adopted_native_id`) to its canonical
+///    `orca_session_id` via `agent_session_records`.
+/// 2. Ranks strictly by `journal_chat_state.last_activity_at` (NEVER `record_json.updatedAt`,
+///    which is continuously rewritten every 10-20s by ACP lease renewals).
 ///
 /// Fail-open for callers: returns `Ok(map)` for any matched IDs, or `Err(...)` if the DB is absent/unreadable.
 pub fn query_orca_session_activity_ms(
     db_path: &Path,
-    orca_session_ids: &[String],
+    candidate_ids: &[String],
 ) -> Result<HashMap<String, u64>, String> {
-    if orca_session_ids.is_empty() {
+    if candidate_ids.is_empty() {
         return Ok(HashMap::new());
     }
     if !db_path.is_file() {
@@ -352,7 +443,7 @@ pub fn query_orca_session_activity_ms(
             db_path.display()
         ));
     }
-    query_orca_session_activity_ms_platform(db_path, orca_session_ids)
+    query_orca_session_activity_ms_platform(db_path, candidate_ids)
 }
 
 /// Fail-open instant presence confirmation helper.
@@ -849,10 +940,681 @@ fn check_orca_session_exists_platform(db_path: &Path, orca_session_id: &str) -> 
     Ok(!String::from_utf8_lossy(&out.stdout).trim().is_empty())
 }
 
+fn parse_orca_active_tab_parts(
+    worktree_id: String,
+    active_group_val: Option<serde_json::Value>,
+    tab_groups_val: Option<serde_json::Value>,
+    unified_tabs_val: Option<serde_json::Value>,
+) -> Option<OrcaActiveTab> {
+    let group_id = active_group_val
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let groups = tab_groups_val.as_ref()?.as_array()?;
+    let target_group = group_id
+        .and_then(|gid| {
+            groups
+                .iter()
+                .find(|g| g.get("id").and_then(|v| v.as_str()).map(str::trim) == Some(gid))
+        })
+        .or_else(|| groups.first())?;
+
+    let active_tab_id = target_group
+        .get("activeTabId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let tabs = unified_tabs_val.as_ref()?.as_array()?;
+    let tab = tabs
+        .iter()
+        .find(|t| t.get("id").and_then(|v| v.as_str()).map(str::trim) == Some(active_tab_id.as_str()))?;
+
+    let content_type = tab
+        .get("contentType")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    if content_type != "agent-session" {
+        return Some(OrcaActiveTab::NonAgentTab {
+            worktree_id,
+            tab_id: active_tab_id,
+            content_type,
+        });
+    }
+
+    let orca_session_id = tab
+        .get("entityId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let agent_hint = tab
+        .get("agentSessionAgent")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    Some(OrcaActiveTab::AgentSession {
+        worktree_id,
+        tab_id: active_tab_id,
+        orca_session_id,
+        agent_hint,
+    })
+}
+
+#[cfg(windows)]
+fn query_orca_active_tab_platform(
+    profile_db_path: &Path,
+    worktree_override: Option<&str>,
+) -> Result<Option<OrcaActiveTab>, String> {
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_int, c_void};
+
+    const SQLITE_OK: c_int = 0;
+    const SQLITE_ROW: c_int = 100;
+    const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
+    const SQLITE_OPEN_URI: c_int = 0x0000_0040;
+
+    type Sqlite3OpenV2 = unsafe extern "C" fn(
+        filename: *const c_char,
+        pp_db: *mut *mut c_void,
+        flags: c_int,
+        z_vfs: *const c_char,
+    ) -> c_int;
+    type Sqlite3BusyTimeout = unsafe extern "C" fn(db: *mut c_void, ms: c_int) -> c_int;
+    type Sqlite3PrepareV2 = unsafe extern "C" fn(
+        db: *mut c_void,
+        z_sql: *const c_char,
+        n_byte: c_int,
+        pp_stmt: *mut *mut c_void,
+        pz_tail: *mut *const c_char,
+    ) -> c_int;
+    type Sqlite3BindText = unsafe extern "C" fn(
+        stmt: *mut c_void,
+        idx: c_int,
+        val: *const c_char,
+        n_bytes: c_int,
+        destructor: isize,
+    ) -> c_int;
+    type Sqlite3Step = unsafe extern "C" fn(stmt: *mut c_void) -> c_int;
+    type Sqlite3ColumnText = unsafe extern "C" fn(stmt: *mut c_void, i_col: c_int) -> *const c_char;
+    type Sqlite3Reset = unsafe extern "C" fn(stmt: *mut c_void) -> c_int;
+    type Sqlite3ClearBindings = unsafe extern "C" fn(stmt: *mut c_void) -> c_int;
+    type Sqlite3Finalize = unsafe extern "C" fn(stmt: *mut c_void) -> c_int;
+    type Sqlite3Close = unsafe extern "C" fn(db: *mut c_void) -> c_int;
+    type Sqlite3Errmsg = unsafe extern "C" fn(db: *mut c_void) -> *const c_char;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    unsafe {
+        let dll_name = CString::new("winsqlite3.dll").unwrap();
+        let hmod = LoadLibraryA(dll_name.as_ptr());
+        if hmod.is_null() {
+            return Err("Failed to load Windows built-in winsqlite3.dll".to_string());
+        }
+        struct DllGuard(*mut c_void);
+        impl Drop for DllGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    FreeLibrary(self.0);
+                }
+            }
+        }
+        let _dll_guard = DllGuard(hmod);
+
+        macro_rules! load_sym {
+            ($name:literal, $ty:ty) => {{
+                let cname = CString::new($name).unwrap();
+                let ptr = GetProcAddress(hmod, cname.as_ptr());
+                if ptr.is_null() {
+                    return Err(format!("winsqlite3.dll missing symbol '{}'", $name));
+                }
+                std::mem::transmute::<*mut c_void, $ty>(ptr)
+            }};
+        }
+
+        let sqlite3_open_v2: Sqlite3OpenV2 = load_sym!("sqlite3_open_v2", Sqlite3OpenV2);
+        let sqlite3_busy_timeout: Sqlite3BusyTimeout =
+            load_sym!("sqlite3_busy_timeout", Sqlite3BusyTimeout);
+        let sqlite3_prepare_v2: Sqlite3PrepareV2 =
+            load_sym!("sqlite3_prepare_v2", Sqlite3PrepareV2);
+        let sqlite3_bind_text: Sqlite3BindText = load_sym!("sqlite3_bind_text", Sqlite3BindText);
+        let sqlite3_step: Sqlite3Step = load_sym!("sqlite3_step", Sqlite3Step);
+        let sqlite3_column_text: Sqlite3ColumnText =
+            load_sym!("sqlite3_column_text", Sqlite3ColumnText);
+        let sqlite3_reset: Sqlite3Reset = load_sym!("sqlite3_reset", Sqlite3Reset);
+        let sqlite3_clear_bindings: Sqlite3ClearBindings =
+            load_sym!("sqlite3_clear_bindings", Sqlite3ClearBindings);
+        let sqlite3_finalize: Sqlite3Finalize = load_sym!("sqlite3_finalize", Sqlite3Finalize);
+        let sqlite3_close: Sqlite3Close = load_sym!("sqlite3_close", Sqlite3Close);
+        let sqlite3_errmsg: Sqlite3Errmsg = load_sym!("sqlite3_errmsg", Sqlite3Errmsg);
+
+        let uri = encode_sqlite_uri_path(profile_db_path);
+        let c_uri = CString::new(uri).map_err(|e| {
+            format!(
+                "Invalid Orca profile DB path '{}': {}",
+                profile_db_path.display(),
+                e
+            )
+        })?;
+
+        let mut db: *mut c_void = std::ptr::null_mut();
+        let rc = sqlite3_open_v2(
+            c_uri.as_ptr(),
+            &mut db,
+            SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
+            std::ptr::null(),
+        );
+        if rc != SQLITE_OK || db.is_null() {
+            let msg = if !db.is_null() {
+                let err = CStr::from_ptr(sqlite3_errmsg(db))
+                    .to_string_lossy()
+                    .into_owned();
+                sqlite3_close(db);
+                err
+            } else {
+                format!("sqlite3_open_v2 returned code {}", rc)
+            };
+            return Err(format!(
+                "Failed to open Orca profile DB '{}' read-only: {}",
+                profile_db_path.display(),
+                msg
+            ));
+        }
+
+        struct DbGuard {
+            db: *mut c_void,
+            close: Sqlite3Close,
+        }
+        impl Drop for DbGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    (self.close)(self.db);
+                }
+            }
+        }
+        let _db_guard = DbGuard {
+            db,
+            close: sqlite3_close,
+        };
+        sqlite3_busy_timeout(db, 500);
+
+        let sql = CString::new(
+            "SELECT payload FROM profile_state_document_parts WHERE domain = 'workspaceSession' AND part_key = ?1 LIMIT 1",
+        )
+        .unwrap();
+        let mut stmt: *mut c_void = std::ptr::null_mut();
+        let prep_rc = sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut());
+        if prep_rc != SQLITE_OK || stmt.is_null() {
+            let err = CStr::from_ptr(sqlite3_errmsg(db))
+                .to_string_lossy()
+                .into_owned();
+            return Err(format!(
+                "Failed to prepare workspaceSession query in '{}': {}",
+                profile_db_path.display(),
+                err
+            ));
+        }
+        struct StmtGuard {
+            stmt: *mut c_void,
+            finalize: Sqlite3Finalize,
+        }
+        impl Drop for StmtGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    (self.finalize)(self.stmt);
+                }
+            }
+        }
+        let _stmt_guard = StmtGuard {
+            stmt,
+            finalize: sqlite3_finalize,
+        };
+
+        let read_part = |part_key: &str| -> Option<serde_json::Value> {
+            sqlite3_reset(stmt);
+            sqlite3_clear_bindings(stmt);
+            if sqlite3_bind_text(
+                stmt,
+                1,
+                part_key.as_ptr() as *const c_char,
+                part_key.len() as c_int,
+                -1isize,
+            ) != SQLITE_OK
+            {
+                return None;
+            }
+            if sqlite3_step(stmt) != SQLITE_ROW {
+                return None;
+            }
+            let ptr = sqlite3_column_text(stmt, 0);
+            if ptr.is_null() {
+                return None;
+            }
+            let raw = CStr::from_ptr(ptr).to_string_lossy();
+            serde_json::from_str(&raw).ok()
+        };
+
+        let explicit_worktree = worktree_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("active"))
+            .map(str::to_string);
+
+        let worktree_id = match explicit_worktree {
+            Some(wt) => wt,
+            None => match read_part(r#"["activeWorktreeId"]"#)
+                .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            {
+                Some(wt) => wt,
+                None => return Ok(None),
+            },
+        };
+
+        let active_group_key =
+            serde_json::to_string(&["activeGroupIdByWorktree", worktree_id.as_str()])
+                .unwrap_or_default();
+        let tab_groups_key =
+            serde_json::to_string(&["tabGroups", worktree_id.as_str()]).unwrap_or_default();
+        let unified_tabs_key =
+            serde_json::to_string(&["unifiedTabs", worktree_id.as_str()]).unwrap_or_default();
+
+        let active_group_val = read_part(&active_group_key);
+        let tab_groups_val = read_part(&tab_groups_key);
+        let unified_tabs_val = read_part(&unified_tabs_key);
+
+        Ok(parse_orca_active_tab_parts(
+            worktree_id,
+            active_group_val,
+            tab_groups_val,
+            unified_tabs_val,
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+fn query_orca_active_tab_platform(
+    profile_db_path: &Path,
+    worktree_override: Option<&str>,
+) -> Result<Option<OrcaActiveTab>, String> {
+    let read_part = |part_key: &str| -> Result<Option<serde_json::Value>, String> {
+        let escaped = part_key.replace('\'', "''");
+        let query = format!(
+            "SELECT payload FROM profile_state_document_parts WHERE domain = 'workspaceSession' AND part_key = '{}' LIMIT 1;",
+            escaped
+        );
+        let out = std::process::Command::new("sqlite3")
+            .arg("-readonly")
+            .arg(profile_db_path)
+            .arg(&query)
+            .output()
+            .map_err(|e| format!("Failed to invoke sqlite3 CLI: {}", e))?;
+        if !out.status.success() {
+            return Err(format!(
+                "sqlite3 exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        Ok(serde_json::from_str(trimmed).ok())
+    };
+
+    let explicit_worktree = worktree_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("active"))
+        .map(str::to_string);
+
+    let worktree_id = match explicit_worktree {
+        Some(wt) => wt,
+        None => match read_part(r#"["activeWorktreeId"]"#)?
+            .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+        {
+            Some(wt) => wt,
+            None => return Ok(None),
+        },
+    };
+
+    let active_group_key =
+        serde_json::to_string(&["activeGroupIdByWorktree", worktree_id.as_str()])
+            .unwrap_or_default();
+    let tab_groups_key =
+        serde_json::to_string(&["tabGroups", worktree_id.as_str()]).unwrap_or_default();
+    let unified_tabs_key =
+        serde_json::to_string(&["unifiedTabs", worktree_id.as_str()]).unwrap_or_default();
+
+    let active_group_val = read_part(&active_group_key)?;
+    let tab_groups_val = read_part(&tab_groups_key)?;
+    let unified_tabs_val = read_part(&unified_tabs_key)?;
+
+    Ok(parse_orca_active_tab_parts(
+        worktree_id,
+        active_group_val,
+        tab_groups_val,
+        unified_tabs_val,
+    ))
+}
+
+#[cfg(windows)]
+fn query_orca_session_record_platform(
+    db_path: &Path,
+    orca_session_id: &str,
+) -> Result<Option<OrcaSessionRecordInfo>, String> {
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_int, c_void};
+
+    const SQLITE_OK: c_int = 0;
+    const SQLITE_ROW: c_int = 100;
+    const SQLITE_DONE: c_int = 101;
+    const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
+    const SQLITE_OPEN_URI: c_int = 0x0000_0040;
+
+    type Sqlite3OpenV2 = unsafe extern "C" fn(
+        filename: *const c_char,
+        pp_db: *mut *mut c_void,
+        flags: c_int,
+        z_vfs: *const c_char,
+    ) -> c_int;
+    type Sqlite3BusyTimeout = unsafe extern "C" fn(db: *mut c_void, ms: c_int) -> c_int;
+    type Sqlite3PrepareV2 = unsafe extern "C" fn(
+        db: *mut c_void,
+        z_sql: *const c_char,
+        n_byte: c_int,
+        pp_stmt: *mut *mut c_void,
+        pz_tail: *mut *const c_char,
+    ) -> c_int;
+    type Sqlite3BindText = unsafe extern "C" fn(
+        stmt: *mut c_void,
+        idx: c_int,
+        val: *const c_char,
+        n_bytes: c_int,
+        destructor: isize,
+    ) -> c_int;
+    type Sqlite3Step = unsafe extern "C" fn(stmt: *mut c_void) -> c_int;
+    type Sqlite3ColumnText = unsafe extern "C" fn(stmt: *mut c_void, i_col: c_int) -> *const c_char;
+    type Sqlite3Finalize = unsafe extern "C" fn(stmt: *mut c_void) -> c_int;
+    type Sqlite3Close = unsafe extern "C" fn(db: *mut c_void) -> c_int;
+    type Sqlite3Errmsg = unsafe extern "C" fn(db: *mut c_void) -> *const c_char;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    unsafe {
+        let dll_name = CString::new("winsqlite3.dll").unwrap();
+        let hmod = LoadLibraryA(dll_name.as_ptr());
+        if hmod.is_null() {
+            return Err("Failed to load Windows built-in winsqlite3.dll".to_string());
+        }
+        struct DllGuard(*mut c_void);
+        impl Drop for DllGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    FreeLibrary(self.0);
+                }
+            }
+        }
+        let _dll_guard = DllGuard(hmod);
+
+        macro_rules! load_sym {
+            ($name:literal, $ty:ty) => {{
+                let cname = CString::new($name).unwrap();
+                let ptr = GetProcAddress(hmod, cname.as_ptr());
+                if ptr.is_null() {
+                    return Err(format!("winsqlite3.dll missing symbol '{}'", $name));
+                }
+                std::mem::transmute::<*mut c_void, $ty>(ptr)
+            }};
+        }
+
+        let sqlite3_open_v2: Sqlite3OpenV2 = load_sym!("sqlite3_open_v2", Sqlite3OpenV2);
+        let sqlite3_busy_timeout: Sqlite3BusyTimeout =
+            load_sym!("sqlite3_busy_timeout", Sqlite3BusyTimeout);
+        let sqlite3_prepare_v2: Sqlite3PrepareV2 =
+            load_sym!("sqlite3_prepare_v2", Sqlite3PrepareV2);
+        let sqlite3_bind_text: Sqlite3BindText = load_sym!("sqlite3_bind_text", Sqlite3BindText);
+        let sqlite3_step: Sqlite3Step = load_sym!("sqlite3_step", Sqlite3Step);
+        let sqlite3_column_text: Sqlite3ColumnText =
+            load_sym!("sqlite3_column_text", Sqlite3ColumnText);
+        let sqlite3_finalize: Sqlite3Finalize = load_sym!("sqlite3_finalize", Sqlite3Finalize);
+        let sqlite3_close: Sqlite3Close = load_sym!("sqlite3_close", Sqlite3Close);
+        let sqlite3_errmsg: Sqlite3Errmsg = load_sym!("sqlite3_errmsg", Sqlite3Errmsg);
+
+        let uri = encode_sqlite_uri_path(db_path);
+        let c_uri = CString::new(uri)
+            .map_err(|e| format!("Invalid Orca DB path '{}': {}", db_path.display(), e))?;
+
+        let mut db: *mut c_void = std::ptr::null_mut();
+        let rc = sqlite3_open_v2(
+            c_uri.as_ptr(),
+            &mut db,
+            SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
+            std::ptr::null(),
+        );
+        if rc != SQLITE_OK || db.is_null() {
+            let msg = if !db.is_null() {
+                let err = CStr::from_ptr(sqlite3_errmsg(db))
+                    .to_string_lossy()
+                    .into_owned();
+                sqlite3_close(db);
+                err
+            } else {
+                format!("sqlite3_open_v2 returned code {}", rc)
+            };
+            return Err(format!(
+                "Failed to open Orca DB '{}' read-only: {}",
+                db_path.display(),
+                msg
+            ));
+        }
+
+        struct DbGuard {
+            db: *mut c_void,
+            close: Sqlite3Close,
+        }
+        impl Drop for DbGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    (self.close)(self.db);
+                }
+            }
+        }
+        let _db_guard = DbGuard {
+            db,
+            close: sqlite3_close,
+        };
+        sqlite3_busy_timeout(db, 500);
+
+        let primary_sql = CString::new(
+            "SELECT session_id, json_extract(record_json, '$.provider'), adopted_native_id FROM agent_session_records WHERE session_id = ?1 LIMIT 1",
+        )
+        .unwrap();
+        let fallback_sql = CString::new(
+            "SELECT session_id, json_extract(record_json, '$.provider'), COALESCE(json_extract(record_json, '$.providerHandleChain[#-1].handle.nativeId'), json_extract(record_json, '$.providerHandleChain[#-1].handle.sessionId'), json_extract(record_json, '$.providerHandleChain[#-1].handle.threadId')) FROM agent_session_records WHERE session_id = ?1 LIMIT 1",
+        )
+        .unwrap();
+
+        let mut stmt: *mut c_void = std::ptr::null_mut();
+        let mut prep_rc =
+            sqlite3_prepare_v2(db, primary_sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut());
+        if prep_rc != SQLITE_OK || stmt.is_null() {
+            stmt = std::ptr::null_mut();
+            prep_rc =
+                sqlite3_prepare_v2(db, fallback_sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut());
+        }
+        if prep_rc != SQLITE_OK || stmt.is_null() {
+            let err = CStr::from_ptr(sqlite3_errmsg(db))
+                .to_string_lossy()
+                .into_owned();
+            return Err(format!(
+                "Failed to prepare session record query in '{}': {}",
+                db_path.display(),
+                err
+            ));
+        }
+        struct StmtGuard {
+            stmt: *mut c_void,
+            finalize: Sqlite3Finalize,
+        }
+        impl Drop for StmtGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    (self.finalize)(self.stmt);
+                }
+            }
+        }
+        let _stmt_guard = StmtGuard {
+            stmt,
+            finalize: sqlite3_finalize,
+        };
+
+        let bind_rc = sqlite3_bind_text(
+            stmt,
+            1,
+            orca_session_id.as_ptr() as *const c_char,
+            orca_session_id.len() as c_int,
+            -1isize,
+        );
+        if bind_rc != SQLITE_OK {
+            let err = CStr::from_ptr(sqlite3_errmsg(db))
+                .to_string_lossy()
+                .into_owned();
+            return Err(format!(
+                "Failed to bind session_id in '{}': {}",
+                db_path.display(),
+                err
+            ));
+        }
+
+        let step_rc = sqlite3_step(stmt);
+        if step_rc == SQLITE_ROW {
+            let read_col = |idx: c_int| -> Option<String> {
+                let ptr = sqlite3_column_text(stmt, idx);
+                if ptr.is_null() {
+                    return None;
+                }
+                let s = CStr::from_ptr(ptr).to_string_lossy().trim().to_string();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s)
+                }
+            };
+            let session_id = read_col(0).unwrap_or_else(|| orca_session_id.to_string());
+            let provider = read_col(1);
+            let adopted_native_id = read_col(2);
+            Ok(Some(OrcaSessionRecordInfo {
+                session_id,
+                provider,
+                adopted_native_id,
+            }))
+        } else if step_rc == SQLITE_DONE {
+            Ok(None)
+        } else {
+            let err = CStr::from_ptr(sqlite3_errmsg(db))
+                .to_string_lossy()
+                .into_owned();
+            Err(format!(
+                "SQLite step error querying session record in '{}': {} (rc={})",
+                db_path.display(),
+                err,
+                step_rc
+            ))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn query_orca_session_record_platform(
+    db_path: &Path,
+    orca_session_id: &str,
+) -> Result<Option<OrcaSessionRecordInfo>, String> {
+    if orca_session_id.contains('\0') {
+        return Ok(None);
+    }
+    let escaped = orca_session_id.replace('\'', "''");
+    let queries = [
+        format!(
+            "SELECT json_object('session_id', session_id, 'provider', json_extract(record_json, '$.provider'), 'adopted_native_id', adopted_native_id) FROM agent_session_records WHERE session_id = '{}' LIMIT 1;",
+            escaped
+        ),
+        format!(
+            "SELECT json_object('session_id', session_id, 'provider', json_extract(record_json, '$.provider'), 'adopted_native_id', COALESCE(json_extract(record_json, '$.providerHandleChain[#-1].handle.nativeId'), json_extract(record_json, '$.providerHandleChain[#-1].handle.sessionId'), json_extract(record_json, '$.providerHandleChain[#-1].handle.threadId'))) FROM agent_session_records WHERE session_id = '{}' LIMIT 1;",
+            escaped
+        ),
+    ];
+    let mut last_err = None;
+    for q in &queries {
+        let out = std::process::Command::new("sqlite3")
+            .arg("-readonly")
+            .arg(db_path)
+            .arg(q)
+            .output()
+            .map_err(|e| format!("Failed to invoke sqlite3 CLI: {}", e))?;
+        if out.status.success() {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let val: serde_json::Value = serde_json::from_str(trimmed)
+                .map_err(|e| format!("Failed to parse sqlite3 JSON row: {}", e))?;
+            let session_id = val
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(orca_session_id)
+                .to_string();
+            let provider = val
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let adopted_native_id = val
+                .get("adopted_native_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            return Ok(Some(OrcaSessionRecordInfo {
+                session_id,
+                provider,
+                adopted_native_id,
+            }));
+        }
+        last_err = Some(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Err(format!(
+        "Failed querying agent_session_records: {}",
+        last_err.unwrap_or_else(|| "unknown error".to_string())
+    ))
+}
+
 #[cfg(windows)]
 fn query_orca_session_activity_ms_platform(
     db_path: &Path,
-    orca_session_ids: &[String],
+    candidate_ids: &[String],
 ) -> Result<HashMap<String, u64>, String> {
     use std::ffi::{CStr, CString};
     use std::os::raw::{c_char, c_int, c_void};
@@ -884,6 +1646,7 @@ fn query_orca_session_activity_ms_platform(
         destructor: isize,
     ) -> c_int;
     type Sqlite3Step = unsafe extern "C" fn(stmt: *mut c_void) -> c_int;
+    type Sqlite3ColumnText = unsafe extern "C" fn(stmt: *mut c_void, i_col: c_int) -> *const c_char;
     type Sqlite3ColumnInt64 = unsafe extern "C" fn(stmt: *mut c_void, i_col: c_int) -> i64;
     type Sqlite3Reset = unsafe extern "C" fn(stmt: *mut c_void) -> c_int;
     type Sqlite3ClearBindings = unsafe extern "C" fn(stmt: *mut c_void) -> c_int;
@@ -932,6 +1695,8 @@ fn query_orca_session_activity_ms_platform(
             load_sym!("sqlite3_prepare_v2", Sqlite3PrepareV2);
         let sqlite3_bind_text: Sqlite3BindText = load_sym!("sqlite3_bind_text", Sqlite3BindText);
         let sqlite3_step: Sqlite3Step = load_sym!("sqlite3_step", Sqlite3Step);
+        let sqlite3_column_text: Sqlite3ColumnText =
+            load_sym!("sqlite3_column_text", Sqlite3ColumnText);
         let sqlite3_column_int64: Sqlite3ColumnInt64 =
             load_sym!("sqlite3_column_int64", Sqlite3ColumnInt64);
         let sqlite3_reset: Sqlite3Reset = load_sym!("sqlite3_reset", Sqlite3Reset);
@@ -986,9 +1751,73 @@ fn query_orca_session_activity_ms_platform(
         };
         sqlite3_busy_timeout(db, 500);
 
+        // Step 1: Map each candidate ID (orca_session_id OR adopted_native_id) -> canonical orca_session_id
+        let sql_map_primary = CString::new(
+            "SELECT session_id FROM agent_session_records WHERE session_id = ?1 OR adopted_native_id = ?1 LIMIT 1",
+        )
+        .unwrap();
+        let sql_map_fallback = CString::new(
+            "SELECT session_id FROM agent_session_records WHERE session_id = ?1 LIMIT 1",
+        )
+        .unwrap();
+        let mut stmt_map: *mut c_void = std::ptr::null_mut();
+        if sqlite3_prepare_v2(
+            db,
+            sql_map_primary.as_ptr(),
+            -1,
+            &mut stmt_map,
+            std::ptr::null_mut(),
+        ) != SQLITE_OK
+            || stmt_map.is_null()
+        {
+            stmt_map = std::ptr::null_mut();
+            let _ = sqlite3_prepare_v2(
+                db,
+                sql_map_fallback.as_ptr(),
+                -1,
+                &mut stmt_map,
+                std::ptr::null_mut(),
+            );
+        }
+
+        let mut canonical_pairs: Vec<(String, String)> = Vec::new();
+        for sid in candidate_ids {
+            let trimmed = sid.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut canonical = trimmed.to_string();
+            if !stmt_map.is_null() {
+                sqlite3_reset(stmt_map);
+                sqlite3_clear_bindings(stmt_map);
+                if sqlite3_bind_text(
+                    stmt_map,
+                    1,
+                    trimmed.as_ptr() as *const c_char,
+                    trimmed.len() as c_int,
+                    -1isize,
+                ) == SQLITE_OK
+                    && sqlite3_step(stmt_map) == SQLITE_ROW
+                {
+                    let ptr = sqlite3_column_text(stmt_map, 0);
+                    if !ptr.is_null() {
+                        let mapped = CStr::from_ptr(ptr).to_string_lossy().trim().to_string();
+                        if !mapped.is_empty() {
+                            canonical = mapped;
+                        }
+                    }
+                }
+            }
+            canonical_pairs.push((trimmed.to_string(), canonical));
+        }
+        if !stmt_map.is_null() {
+            sqlite3_finalize(stmt_map);
+        }
+
         let mut out = HashMap::new();
 
-        // Query 1: journal_chat_state.last_activity_at (may not exist on synthetic test DBs -> fail-open)
+        // Step 2: Query strictly journal_chat_state.last_activity_at (NEVER record_json $.updatedAt,
+        // which is rewritten every 10-20s by ACP lease renewals). Fail-open if table is absent.
         let sql_journal = CString::new(
             "SELECT COALESCE(last_activity_at, 0) FROM journal_chat_state WHERE session_id = ?1 LIMIT 1",
         )
@@ -1003,71 +1832,29 @@ fn query_orca_session_activity_ms_platform(
         ) == SQLITE_OK
             && !stmt_j.is_null()
         {
-            for sid in orca_session_ids {
-                let trimmed = sid.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
+            for (orig_id, canonical_id) in &canonical_pairs {
                 sqlite3_reset(stmt_j);
                 sqlite3_clear_bindings(stmt_j);
                 if sqlite3_bind_text(
                     stmt_j,
                     1,
-                    trimmed.as_ptr() as *const c_char,
-                    trimmed.len() as c_int,
+                    canonical_id.as_ptr() as *const c_char,
+                    canonical_id.len() as c_int,
                     -1isize,
                 ) == SQLITE_OK
                     && sqlite3_step(stmt_j) == SQLITE_ROW
                 {
                     let ts = sqlite3_column_int64(stmt_j, 0);
                     if ts > 0 {
-                        let entry = out.entry(trimmed.to_string()).or_insert(0u64);
-                        *entry = (*entry).max(ts as u64);
+                        let ts_u64 = ts as u64;
+                        let e1 = out.entry(orig_id.clone()).or_insert(0u64);
+                        *e1 = (*e1).max(ts_u64);
+                        let e2 = out.entry(canonical_id.clone()).or_insert(0u64);
+                        *e2 = (*e2).max(ts_u64);
                     }
                 }
             }
             sqlite3_finalize(stmt_j);
-        }
-
-        // Query 2: agent_session_records.record_json $.updatedAt
-        let sql_rec = CString::new(
-            "SELECT COALESCE(CAST(json_extract(record_json, '$.updatedAt') AS INTEGER), 0) FROM agent_session_records WHERE session_id = ?1 LIMIT 1",
-        )
-        .unwrap();
-        let mut stmt_r: *mut c_void = std::ptr::null_mut();
-        if sqlite3_prepare_v2(
-            db,
-            sql_rec.as_ptr(),
-            -1,
-            &mut stmt_r,
-            std::ptr::null_mut(),
-        ) == SQLITE_OK
-            && !stmt_r.is_null()
-        {
-            for sid in orca_session_ids {
-                let trimmed = sid.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                sqlite3_reset(stmt_r);
-                sqlite3_clear_bindings(stmt_r);
-                if sqlite3_bind_text(
-                    stmt_r,
-                    1,
-                    trimmed.as_ptr() as *const c_char,
-                    trimmed.len() as c_int,
-                    -1isize,
-                ) == SQLITE_OK
-                    && sqlite3_step(stmt_r) == SQLITE_ROW
-                {
-                    let ts = sqlite3_column_int64(stmt_r, 0);
-                    if ts > 0 {
-                        let entry = out.entry(trimmed.to_string()).or_insert(0u64);
-                        *entry = (*entry).max(ts as u64);
-                    }
-                }
-            }
-            sqlite3_finalize(stmt_r);
         }
 
         Ok(out)
@@ -1077,40 +1864,62 @@ fn query_orca_session_activity_ms_platform(
 #[cfg(not(windows))]
 fn query_orca_session_activity_ms_platform(
     db_path: &Path,
-    orca_session_ids: &[String],
+    candidate_ids: &[String],
 ) -> Result<HashMap<String, u64>, String> {
     let mut out = HashMap::new();
-    for sid in orca_session_ids {
+    for sid in candidate_ids {
         let trimmed = sid.trim();
         if trimmed.is_empty() || trimmed.contains('\0') {
             continue;
         }
         let escaped = trimmed.replace('\'', "''");
-        // Run both table queries independently (fail-open if journal_chat_state is absent on
-        // synthetic test DBs) to match the exact Windows winsqlite3 behavior.
-        let queries = [
+        // 1. Resolve canonical orca_session_id (supporting both session_id and adopted_native_id)
+        let mut canonical = trimmed.to_string();
+        let map_queries = [
             format!(
-                "SELECT COALESCE(last_activity_at, 0) FROM journal_chat_state WHERE session_id = '{}' LIMIT 1;",
-                escaped
+                "SELECT session_id FROM agent_session_records WHERE session_id = '{}' OR adopted_native_id = '{}' LIMIT 1;",
+                escaped, escaped
             ),
             format!(
-                "SELECT COALESCE(CAST(json_extract(record_json, '$.updatedAt') AS INTEGER), 0) FROM agent_session_records WHERE session_id = '{}' LIMIT 1;",
+                "SELECT session_id FROM agent_session_records WHERE session_id = '{}' LIMIT 1;",
                 escaped
             ),
         ];
-        for query in &queries {
+        for mq in &map_queries {
             if let Ok(res) = std::process::Command::new("sqlite3")
                 .arg("-readonly")
                 .arg(db_path)
-                .arg(query)
+                .arg(mq)
                 .output()
             {
                 if res.status.success() {
-                    if let Ok(ts) = String::from_utf8_lossy(&res.stdout).trim().parse::<u64>() {
-                        if ts > 0 {
-                            let entry = out.entry(trimmed.to_string()).or_insert(0u64);
-                            *entry = (*entry).max(ts);
-                        }
+                    let mapped = String::from_utf8_lossy(&res.stdout).trim().to_string();
+                    if !mapped.is_empty() {
+                        canonical = mapped;
+                    }
+                    break;
+                }
+            }
+        }
+        // 2. Query strictly journal_chat_state.last_activity_at (NEVER record_json $.updatedAt)
+        let canonical_escaped = canonical.replace('\'', "''");
+        let query = format!(
+            "SELECT COALESCE(last_activity_at, 0) FROM journal_chat_state WHERE session_id = '{}' LIMIT 1;",
+            canonical_escaped
+        );
+        if let Ok(res) = std::process::Command::new("sqlite3")
+            .arg("-readonly")
+            .arg(db_path)
+            .arg(&query)
+            .output()
+        {
+            if res.status.success() {
+                if let Ok(ts) = String::from_utf8_lossy(&res.stdout).trim().parse::<u64>() {
+                    if ts > 0 {
+                        let e1 = out.entry(trimmed.to_string()).or_insert(0u64);
+                        *e1 = (*e1).max(ts);
+                        let e2 = out.entry(canonical).or_insert(0u64);
+                        *e2 = (*e2).max(ts);
                     }
                 }
             }

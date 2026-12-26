@@ -97,6 +97,9 @@ pub struct ShowChromeArgs {
     pub candidate_sessions: Vec<String>,
     pub url: Option<String>,
     pub cwd: Option<String>,
+    pub worktree: Option<String>,
+    pub orca_db_path: Option<PathBuf>,
+    pub orca_profile_db_path: Option<PathBuf>,
     pub json: bool,
     pub require_target: bool,
 }
@@ -325,6 +328,7 @@ where
     let mut cli_url: Option<String> = None;
     let mut cli_sessions: Vec<String> = Vec::new();
     let mut cli_cwd: Option<String> = None;
+    let mut cli_worktree: Option<String> = None;
     let mut background = false;
     let mut json_flag = false;
     let mut require_target_flag = false;
@@ -333,6 +337,7 @@ where
     let mut history_flag = false;
     let mut history_limit = DEFAULT_HISTORY_LIMIT;
     let mut orca_db_path: Option<PathBuf> = None;
+    let mut orca_profile_db_path: Option<PathBuf> = None;
     let mut cli_grace_secs: Option<u64> = None;
     let mut cli_auto_sync_deletes: Option<bool> = None;
     let mut debounce_ms = DEFAULT_WATCH_DEBOUNCE_MS;
@@ -437,6 +442,9 @@ where
             "--cwd" => {
                 cli_cwd = Some(next_val(tokens, &mut i, "--cwd")?);
             }
+            "--worktree" => {
+                cli_worktree = Some(next_val(tokens, &mut i, "--worktree")?);
+            }
             "--background" => {
                 background = true;
             }
@@ -466,6 +474,10 @@ where
             "--orca-db" => {
                 let val = next_val(tokens, &mut i, "--orca-db")?;
                 orca_db_path = Some(PathBuf::from(val));
+            }
+            "--orca-profile-db" => {
+                let val = next_val(tokens, &mut i, "--orca-profile-db")?;
+                orca_profile_db_path = Some(PathBuf::from(val));
             }
             "--grace-secs" => {
                 let val = next_val(tokens, &mut i, "--grace-secs")?;
@@ -578,7 +590,9 @@ where
                         "--url" => cli_url = Some(val.to_string()),
                         "--session" => cli_sessions.push(val.to_string()),
                         "--cwd" => cli_cwd = Some(val.to_string()),
+                        "--worktree" => cli_worktree = Some(val.to_string()),
                         "--orca-db" => orca_db_path = Some(PathBuf::from(val)),
+                        "--orca-profile-db" => orca_profile_db_path = Some(PathBuf::from(val)),
                         "--grace-secs" => {
                             cli_grace_secs = Some(
                                 val.parse::<u64>()
@@ -739,6 +753,9 @@ where
             candidate_sessions: cli_sessions,
             url: cli_url,
             cwd: cli_cwd,
+            worktree: cli_worktree,
+            orca_db_path,
+            orca_profile_db_path,
             json: json_flag,
             require_target: require_target_flag,
         })),
@@ -876,10 +893,13 @@ USAGE:
 
 OPTIONS:
   -h, --help                         Print this help message
+      --worktree <ID>                Resolve active tab from Orca profile-state.db for this worktree (or "active")
       --session <ID>                 Focus/open tab for matching orca_session_id or internal session_id
       --url <URL_OR_CHAT_ID>         Explicit Gemini conversation URL or bare chat ID
       --cwd <PATH>                   Fallback: match most recently updated session with URL for this workspace path
       --require-target               Do not show Chrome if no matching session with a valid conversation URL resolves
+      --orca-db <PATH>               Override Orca agent-session-domain.db path (env: GEMINI_WEB_ACP_ORCA_DB)
+      --orca-profile-db <PATH>       Override Orca profile-state.db path (env: GEMINI_WEB_ACP_ORCA_PROFILE_DB)
       --json                         Output machine-readable JSON result
       --port <PORT>                  Chrome CDP port on 127.0.0.1 (overrides --cdp-url/config.json)
       --cdp-url <URL>                Chrome CDP HTTP URL (default: from config.json or http://127.0.0.1:9222)
