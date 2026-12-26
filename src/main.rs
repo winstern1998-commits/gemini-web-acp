@@ -90,7 +90,9 @@ async fn main() -> ExitCode {
             }
         }
         Command::SyncDeletes(args) => {
-            persist_current_exe_path(&args.data_dir);
+            if !args.history {
+                persist_current_exe_path(&args.data_dir);
+            }
             match run_sync_deletes_cli(&args).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {

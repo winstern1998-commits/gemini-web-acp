@@ -2,6 +2,7 @@ pub mod acp;
 pub mod cdp;
 pub mod cli;
 pub mod config;
+pub mod delete_audit;
 pub mod gemini_web;
 pub mod lock;
 pub mod markdown;

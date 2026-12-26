@@ -1,5 +1,10 @@
 use crate::config::{build_config_options, AppConfig, DeliveryMode, ModelChoice, SessionMode};
-use crate::gemini_web::{extract_gemini_chat_id, GeminiError, GeminiWebManager};
+use crate::delete_audit::{
+    extract_title_preview, DeleteAuditLogger, DeleteAuditRecord, DeleteTrigger,
+};
+use crate::gemini_web::{
+    extract_gemini_chat_id, DeleteConversationOutcome, GeminiError, GeminiWebManager,
+};
 use crate::sync_deletes::{
     maybe_run_background_sync_deletes, DEFAULT_BACKGROUND_SYNC_INTERVAL_SECS,
 };
@@ -1039,66 +1044,35 @@ impl AcpServer {
             cancels.cancel(&session_id);
         }
 
-        let loaded = {
-            let store = self.store.lock().await;
-            store.load(&session_id)
-        };
-
-        let mut preserve_local_mapping_for_retry = false;
-        let mut mark_confirmed_present = false;
-        if let Ok(Some(rec)) = loaded {
-            if !self.config.mock {
-                if let Some(web) = &self.web {
-                    if let Some(url) = rec.conversation_url.as_deref() {
-                        if extract_gemini_chat_id(url).is_some() {
-                            match web.delete_conversation(&session_id, url).await {
-                                Ok(outcome) => {
-                                    eprintln!(
-                                        "[gemini-web-acp] session/delete '{}': Gemini Web chat {:?} ({})",
-                                        session_id, outcome, url
-                                    );
-                                }
-                                Err(e) => {
-                                    eprintln!(
-                                        "[gemini-web-acp] warning: session/delete '{}' failed deleting Gemini Web chat ({}): {}; preserving local session mapping for retry/sync-deletes",
-                                        session_id, url, e
-                                    );
-                                    preserve_local_mapping_for_retry = true;
-                                    if rec.orca_session_id.is_some() && !rec.orca_confirmed_present {
-                                        mark_confirmed_present = true;
-                                    }
-                                    let cid = extract_gemini_chat_id(url);
-                                    let _ = web
-                                        .close_managed_tabs_for_session(&session_id, cid.as_deref())
-                                        .await;
-                                }
-                            }
-                        } else {
-                            let _ = web.close_managed_tabs_for_session(&session_id, None).await;
-                        }
-                    } else {
-                        let _ = web.close_managed_tabs_for_session(&session_id, None).await;
+        let web_for_del = self.web.clone();
+        let web_for_close = self.web.clone();
+        execute_acp_session_delete_with_deleter(
+            &self.store,
+            &self.config.data_dir,
+            &session_id,
+            self.config.mock,
+            move |sid, url| {
+                let web = web_for_del.clone();
+                async move {
+                    match web {
+                        Some(w) => w
+                            .delete_conversation(&sid, &url)
+                            .await
+                            .map_err(|e| e.to_string()),
+                        None => Err("GeminiWebManager not initialized".to_string()),
                     }
                 }
-            }
-        }
-
-        if preserve_local_mapping_for_retry {
-            if mark_confirmed_present {
-                let store = self.store.lock().await;
-                let _ = store.update(&session_id, |r| {
-                    r.orca_confirmed_present = true;
-                });
-            }
-        } else {
-            let store = self.store.lock().await;
-            if let Err(e) = store.delete(&session_id) {
-                eprintln!(
-                    "[gemini-web-acp] warning: session/delete '{}' failed removing from sessions.json: {}",
-                    session_id, e
-                );
-            }
-        }
+            },
+            move |sid, cid| {
+                let web = web_for_close.clone();
+                async move {
+                    if let Some(w) = web {
+                        let _ = w.close_managed_tabs_for_session(&sid, cid.as_deref()).await;
+                    }
+                }
+            },
+        )
+        .await;
 
         if let Some(id) = req_id {
             self.send_result(id, json!({}));
@@ -2412,6 +2386,152 @@ fn mime_to_fence_lang(mime: &str, uri: &str) -> &'static str {
     }
 }
 
+
+/// Core ACP `session/delete` execution with injected remote deleter and tab closer,
+/// ensuring persistent fail-open audit logging (`sync-deletes.jsonl`) for real deletes.
+pub async fn execute_acp_session_delete_with_deleter<F, Fut, C, CFut>(
+    store: &Arc<Mutex<SessionStore>>,
+    data_dir: &Path,
+    session_id: &str,
+    mock: bool,
+    mut remote_deleter: F,
+    mut close_tabs: C,
+) where
+    F: FnMut(String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<DeleteConversationOutcome, String>>,
+    C: FnMut(String, Option<String>) -> CFut,
+    CFut: std::future::Future<Output = ()>,
+{
+    let loaded = {
+        let store = store.lock().await;
+        store.load(session_id)
+    };
+
+    let mut preserve_local_mapping_for_retry = false;
+    let mut mark_confirmed_present = false;
+    let mut audit_record: Option<DeleteAuditRecord> = None;
+
+    match loaded {
+        Ok(Some(rec)) => {
+            let chat_id = rec
+                .conversation_url
+                .as_deref()
+                .and_then(extract_gemini_chat_id);
+            let title_preview = extract_title_preview(&rec);
+            let mut audit_outcome: Option<(&'static str, Option<String>)> = None;
+
+            if !mock {
+                if let (Some(url), Some(_)) = (rec.conversation_url.as_deref(), chat_id.as_deref()) {
+                    match remote_deleter(session_id.to_string(), url.to_string()).await {
+                        Ok(outcome) => {
+                            eprintln!(
+                                "[gemini-web-acp] session/delete '{}': Gemini Web chat {:?} ({})",
+                                session_id, outcome, url
+                            );
+                            let outcome_str = match outcome {
+                                DeleteConversationOutcome::Deleted => "deleted",
+                                DeleteConversationOutcome::NotFoundInSidebar => {
+                                    "not_found_in_sidebar"
+                                }
+                            };
+                            audit_outcome = Some((outcome_str, None));
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[gemini-web-acp] warning: session/delete '{}' failed deleting Gemini Web chat ({}): {}; preserving local session mapping for retry/sync-deletes",
+                                session_id, url, e
+                            );
+                            preserve_local_mapping_for_retry = true;
+                            if rec.orca_session_id.is_some() && !rec.orca_confirmed_present {
+                                mark_confirmed_present = true;
+                            }
+                            close_tabs(session_id.to_string(), chat_id.clone()).await;
+                            audit_outcome = Some(("failed", Some(e)));
+                        }
+                    }
+                } else {
+                    close_tabs(session_id.to_string(), None).await;
+                    audit_outcome = Some(("local_only", None));
+                }
+            }
+
+            if preserve_local_mapping_for_retry {
+                if mark_confirmed_present {
+                    let store = store.lock().await;
+                    let _ = store.update(session_id, |r| {
+                        r.orca_confirmed_present = true;
+                    });
+                }
+            } else {
+                let store = store.lock().await;
+                if let Err(e) = store.delete(session_id) {
+                    eprintln!(
+                        "[gemini-web-acp] warning: session/delete '{}' failed removing from sessions.json: {}",
+                        session_id, e
+                    );
+                    if let Some((ref mut outcome_str, ref mut err_opt)) = audit_outcome {
+                        if *outcome_str == "local_only" {
+                            *outcome_str = "failed";
+                            *err_opt = Some(e);
+                        } else if err_opt.is_none() {
+                            *err_opt = Some(format!("failed removing local session: {}", e));
+                        }
+                    }
+                }
+            }
+
+            if !mock {
+                if let Some((outcome_str, error)) = audit_outcome {
+                    audit_record = Some(DeleteAuditRecord::new_delete(
+                        now_secs(),
+                        DeleteTrigger::AcpSessionDelete,
+                        outcome_str,
+                        rec.session_id,
+                        rec.orca_session_id,
+                        chat_id,
+                        rec.conversation_url,
+                        title_preview,
+                        error,
+                    ));
+                }
+            }
+        }
+        Ok(None) => {
+            let store = store.lock().await;
+            if let Err(e) = store.delete(session_id) {
+                eprintln!(
+                    "[gemini-web-acp] warning: session/delete '{}' failed removing from sessions.json: {}",
+                    session_id, e
+                );
+            }
+        }
+        Err(load_err) => {
+            eprintln!(
+                "[gemini-web-acp] warning: session/delete '{}' failed loading from sessions.json: {}",
+                session_id, load_err
+            );
+            let store = store.lock().await;
+            let _ = store.delete(session_id);
+            if !mock {
+                audit_record = Some(DeleteAuditRecord::new_delete(
+                    now_secs(),
+                    DeleteTrigger::AcpSessionDelete,
+                    "failed",
+                    session_id.to_string(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(load_err),
+                ));
+            }
+        }
+    }
+
+    if let Some(record) = audit_record {
+        DeleteAuditLogger::new(data_dir).append_record(&record);
+    }
+}
 
 #[cfg(test)]
 mod v081_permission_tests {

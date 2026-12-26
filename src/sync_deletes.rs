@@ -1,5 +1,9 @@
 use crate::cli::SyncDeletesArgs;
 use crate::config::DeliveryMode;
+use crate::delete_audit::{
+    extract_title_preview, format_audit_history, DeleteAuditLogger, DeleteAuditRecord,
+    DeleteTrigger, DEFAULT_HISTORY_LIMIT,
+};
 use crate::gemini_web::{
     extract_gemini_chat_id, DeleteConversationOutcome, GeminiWebManager,
 };
@@ -8,7 +12,8 @@ use crate::selectors::SelectorsConfig;
 use crate::session::{now_secs, SessionRecord, SessionStore};
 use crate::tab_pool::ManagedTabStore;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
@@ -521,11 +526,20 @@ fn query_orca_session_ids_platform(db_path: &Path) -> Result<HashSet<String>, St
     Ok(ids)
 }
 
-/// Run Orca -> Gemini Web delete reconciliation (used by `gemini-web-acp sync-deletes` CLI
-/// and by the rate-limited background hook).
+/// Run Orca -> Gemini Web delete reconciliation (CLI trigger by default).
 pub async fn execute_sync_deletes(
     args: &SyncDeletesArgs,
     extra_busy_sessions: &HashSet<String>,
+) -> Result<SyncDeletesReport, String> {
+    execute_sync_deletes_with_trigger(args, extra_busy_sessions, DeleteTrigger::CliSyncDeletes)
+        .await
+}
+
+/// Run Orca -> Gemini Web delete reconciliation with an explicit audit `trigger`.
+pub async fn execute_sync_deletes_with_trigger(
+    args: &SyncDeletesArgs,
+    extra_busy_sessions: &HashSet<String>,
+    trigger: DeleteTrigger,
 ) -> Result<SyncDeletesReport, String> {
     let Some(orca_db_path) = resolve_orca_db_path(args.orca_db_path.as_deref()) else {
         return Err(
@@ -539,51 +553,12 @@ pub async fn execute_sync_deletes(
         .await
         .map_err(|e| format!("Orca DB query task join error: {}", e))??;
 
-    let store = SessionStore::new(&args.data_dir)?;
-    let sessions = store.list_all()?;
-    let tab_store = ManagedTabStore::new(&args.data_dir);
-    let mut busy_sessions: HashSet<String> = tab_store
-        .list()
-        .into_iter()
-        .filter(|t| t.busy)
-        .map(|t| t.session_id)
-        .collect();
-    for sid in extra_busy_sessions {
-        busy_sessions.insert(sid.clone());
-    }
-
-    let now = now_secs();
-    let plan = plan_sync_deletes(&sessions, &orca_ids, &busy_sessions, now, args.grace_secs);
-
-    let mut confirmed_present_marked = 0usize;
-    if !args.dry_run {
-        for sid in &plan.confirm_present_session_ids {
-            if let Ok(Some(_)) = store.update(sid, |r| {
-                r.orca_confirmed_present = true;
-            }) {
-                confirmed_present_marked += 1;
-            }
-        }
-    }
-
-    let mut report = SyncDeletesReport {
-        dry_run: args.dry_run,
-        orca_db_path: orca_db_path.display().to_string(),
-        orca_session_count: orca_ids.len(),
-        total_local_sessions: sessions.len(),
-        confirmed_present_marked,
-        candidates: plan.candidates.clone(),
-        deleted: Vec::new(),
-        failed: Vec::new(),
-        skipped_no_orca_id: plan.skipped_no_orca_id,
-        skipped_no_conversation_url: plan.skipped_no_conversation_url,
-        skipped_still_in_orca: plan.skipped_still_in_orca,
-        skipped_busy: plan.skipped_busy,
-        skipped_within_grace: plan.skipped_within_grace,
-        skipped_unconfirmed_present: plan.skipped_unconfirmed_present,
-        skipped_shared_chat_id: plan.skipped_shared_chat_id,
-        aborted_reason: plan.aborted_reason.clone(),
-    };
+    let (store, sessions, plan, report) = prepare_sync_deletes_plan(
+        args,
+        orca_db_path.display().to_string(),
+        &orca_ids,
+        extra_busy_sessions,
+    )?;
 
     if args.dry_run || plan.aborted_reason.is_some() || plan.candidates.is_empty() {
         return Ok(report);
@@ -601,22 +576,165 @@ pub async fn execute_sync_deletes(
         6,
     );
 
+    Ok(apply_sync_deletes_candidates(
+        &store,
+        &args.data_dir,
+        &sessions,
+        &plan,
+        report,
+        trigger,
+        |session_id, conversation_url| {
+            let web_ref = &web;
+            async move {
+                web_ref
+                    .delete_conversation(&session_id, &conversation_url)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        },
+    )
+    .await)
+}
+
+/// Testable reconciliation entrypoint using an injected `orca_ids` set and remote `deleter`.
+pub async fn execute_sync_deletes_with_deleter<F, Fut>(
+    args: &SyncDeletesArgs,
+    orca_db_label: String,
+    orca_ids: &HashSet<String>,
+    extra_busy_sessions: &HashSet<String>,
+    trigger: DeleteTrigger,
+    deleter: F,
+) -> Result<SyncDeletesReport, String>
+where
+    F: FnMut(String, String) -> Fut,
+    Fut: Future<Output = Result<DeleteConversationOutcome, String>>,
+{
+    let (store, sessions, plan, report) =
+        prepare_sync_deletes_plan(args, orca_db_label, orca_ids, extra_busy_sessions)?;
+
+    if args.dry_run || plan.aborted_reason.is_some() || plan.candidates.is_empty() {
+        return Ok(report);
+    }
+
+    Ok(apply_sync_deletes_candidates(
+        &store,
+        &args.data_dir,
+        &sessions,
+        &plan,
+        report,
+        trigger,
+        deleter,
+    )
+    .await)
+}
+
+fn prepare_sync_deletes_plan(
+    args: &SyncDeletesArgs,
+    orca_db_label: String,
+    orca_ids: &HashSet<String>,
+    extra_busy_sessions: &HashSet<String>,
+) -> Result<(SessionStore, Vec<SessionRecord>, SyncDeletesPlan, SyncDeletesReport), String> {
+    let store = SessionStore::new(&args.data_dir)?;
+    let sessions = store.list_all()?;
+    let tab_store = ManagedTabStore::new(&args.data_dir);
+    let mut busy_sessions: HashSet<String> = tab_store
+        .list()
+        .into_iter()
+        .filter(|t| t.busy)
+        .map(|t| t.session_id)
+        .collect();
+    for sid in extra_busy_sessions {
+        busy_sessions.insert(sid.clone());
+    }
+
+    let now = now_secs();
+    let plan = plan_sync_deletes(&sessions, orca_ids, &busy_sessions, now, args.grace_secs);
+
+    let mut confirmed_present_marked = 0usize;
+    if !args.dry_run {
+        for sid in &plan.confirm_present_session_ids {
+            if let Ok(Some(_)) = store.update(sid, |r| {
+                r.orca_confirmed_present = true;
+            }) {
+                confirmed_present_marked += 1;
+            }
+        }
+    }
+
+    let report = SyncDeletesReport {
+        dry_run: args.dry_run,
+        orca_db_path: orca_db_label,
+        orca_session_count: orca_ids.len(),
+        total_local_sessions: sessions.len(),
+        confirmed_present_marked,
+        candidates: plan.candidates.clone(),
+        deleted: Vec::new(),
+        failed: Vec::new(),
+        skipped_no_orca_id: plan.skipped_no_orca_id,
+        skipped_no_conversation_url: plan.skipped_no_conversation_url,
+        skipped_still_in_orca: plan.skipped_still_in_orca,
+        skipped_busy: plan.skipped_busy,
+        skipped_within_grace: plan.skipped_within_grace,
+        skipped_unconfirmed_present: plan.skipped_unconfirmed_present,
+        skipped_shared_chat_id: plan.skipped_shared_chat_id,
+        aborted_reason: plan.aborted_reason.clone(),
+    };
+
+    Ok((store, sessions, plan, report))
+}
+
+async fn apply_sync_deletes_candidates<F, Fut>(
+    store: &SessionStore,
+    data_dir: &Path,
+    sessions: &[SessionRecord],
+    plan: &SyncDeletesPlan,
+    mut report: SyncDeletesReport,
+    trigger: DeleteTrigger,
+    mut deleter: F,
+) -> SyncDeletesReport
+where
+    F: FnMut(String, String) -> Fut,
+    Fut: Future<Output = Result<DeleteConversationOutcome, String>>,
+{
+    let title_previews: HashMap<&str, Option<String>> = sessions
+        .iter()
+        .map(|rec| (rec.session_id.as_str(), extract_title_preview(rec)))
+        .collect();
+    let audit_logger = DeleteAuditLogger::new(data_dir);
+
     for cand in &plan.candidates {
-        match web
-            .delete_conversation(&cand.session_id, &cand.conversation_url)
-            .await
-        {
+        let title_preview = title_previews
+            .get(cand.session_id.as_str())
+            .cloned()
+            .flatten();
+
+        match deleter(cand.session_id.clone(), cand.conversation_url.clone()).await {
             Ok(outcome) => {
                 let outcome_str = match outcome {
                     DeleteConversationOutcome::Deleted => "deleted",
                     DeleteConversationOutcome::NotFoundInSidebar => "not_found_in_sidebar",
                 };
+                let mut local_err: Option<String> = None;
                 if let Err(e) = store.delete(&cand.session_id) {
                     eprintln!(
                         "[gemini-web-acp] warning: deleted Gemini chat '{}' but failed removing local session '{}': {}",
                         cand.chat_id, cand.session_id, e
                     );
+                    local_err = Some(format!("failed removing local session: {}", e));
                 }
+                let record = DeleteAuditRecord::new_delete(
+                    now_secs(),
+                    trigger,
+                    outcome_str,
+                    cand.session_id.clone(),
+                    Some(cand.orca_session_id.clone()),
+                    Some(cand.chat_id.clone()),
+                    Some(cand.conversation_url.clone()),
+                    title_preview,
+                    local_err,
+                );
+                audit_logger.append_record(&record);
+
                 report.deleted.push(DeletedSessionEntry {
                     session_id: cand.session_id.clone(),
                     orca_session_id: cand.orca_session_id.clone(),
@@ -625,23 +743,65 @@ pub async fn execute_sync_deletes(
                     outcome: outcome_str.to_string(),
                 });
             }
-            Err(e) => {
+            Err(err_msg) => {
+                let record = DeleteAuditRecord::new_delete(
+                    now_secs(),
+                    trigger,
+                    "failed",
+                    cand.session_id.clone(),
+                    Some(cand.orca_session_id.clone()),
+                    Some(cand.chat_id.clone()),
+                    Some(cand.conversation_url.clone()),
+                    title_preview,
+                    Some(err_msg.clone()),
+                );
+                audit_logger.append_record(&record);
+
                 report.failed.push(FailedDeleteEntry {
                     session_id: cand.session_id.clone(),
                     orca_session_id: cand.orca_session_id.clone(),
                     conversation_url: cand.conversation_url.clone(),
                     chat_id: cand.chat_id.clone(),
-                    error: e.to_string(),
+                    error: err_msg,
                 });
             }
         }
     }
 
-    Ok(report)
+    if !report.deleted.is_empty() || !report.failed.is_empty() {
+        let summary = DeleteAuditRecord::new_sync_run(
+            now_secs(),
+            trigger,
+            report.candidates.len(),
+            report.deleted.len(),
+            report.failed.len(),
+            report.skipped_still_in_orca,
+            report.skipped_busy,
+            report.skipped_within_grace,
+            report.skipped_unconfirmed_present,
+            report.skipped_shared_chat_id,
+            report.skipped_no_orca_id,
+            report.skipped_no_conversation_url,
+        );
+        audit_logger.append_record(&summary);
+    }
+
+    report
 }
 
 pub async fn run_sync_deletes_cli(args: &SyncDeletesArgs) -> Result<(), String> {
-    let report = execute_sync_deletes(args, &HashSet::new()).await?;
+    if args.history {
+        let rendered = format_audit_history(&args.data_dir, args.limit, args.json)?;
+        println!("{}", rendered);
+        return Ok(());
+    }
+
+    let report = execute_sync_deletes_with_trigger(
+        args,
+        &HashSet::new(),
+        DeleteTrigger::CliSyncDeletes,
+    )
+    .await?;
     if args.json {
         let json = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("Failed to serialize sync-deletes report: {}", e))?;
@@ -728,9 +888,17 @@ pub async fn maybe_run_background_sync_deletes(
         dry_run: false,
         json: false,
         grace_secs: DEFAULT_SYNC_DELETE_GRACE_SECS,
+        history: false,
+        limit: DEFAULT_HISTORY_LIMIT,
     };
 
-    match execute_sync_deletes(&args, &extra_busy_sessions).await {
+    match execute_sync_deletes_with_trigger(
+        &args,
+        &extra_busy_sessions,
+        DeleteTrigger::AutoSyncDeletes,
+    )
+    .await
+    {
         Ok(report) => {
             if !report.deleted.is_empty() || !report.failed.is_empty() {
                 eprintln!(

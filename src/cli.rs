@@ -3,6 +3,7 @@ use crate::config::{
     resolve_default_session_mode, resolve_max_open_tabs, resolve_turn_idle_timeout_secs,
     resolve_turn_timeout_secs, AppConfig, DeliveryMode, ModelChoice, SessionMode,
 };
+use crate::delete_audit::DEFAULT_HISTORY_LIMIT;
 use crate::sync_deletes::DEFAULT_SYNC_DELETE_GRACE_SECS;
 use std::path::PathBuf;
 
@@ -110,6 +111,8 @@ pub struct SyncDeletesArgs {
     pub dry_run: bool,
     pub json: bool,
     pub grace_secs: u64,
+    pub history: bool,
+    pub limit: usize,
 }
 
 pub fn parse_args<I, S>(args: I) -> Result<Command, String>
@@ -206,6 +209,8 @@ where
     let mut json_flag = false;
     let mut cached_flag = false;
     let mut dry_run_flag = false;
+    let mut history_flag = false;
+    let mut history_limit = DEFAULT_HISTORY_LIMIT;
     let mut orca_db_path: Option<PathBuf> = None;
     let mut grace_secs = DEFAULT_SYNC_DELETE_GRACE_SECS;
     let mut cli_auto_sync_deletes: Option<bool> = None;
@@ -303,6 +308,17 @@ where
             "--dry-run" => {
                 dry_run_flag = true;
             }
+            "--history" => {
+                history_flag = true;
+            }
+            "--limit" => {
+                let val = next_val(tokens, &mut i, "--limit")?;
+                history_limit = val
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("Invalid --limit value '{}'", val))?;
+            }
             "--orca-db" => {
                 let val = next_val(tokens, &mut i, "--orca-db")?;
                 orca_db_path = Some(PathBuf::from(val));
@@ -357,6 +373,13 @@ where
                             grace_secs = val
                                 .parse::<u64>()
                                 .map_err(|_| format!("Invalid --grace-secs value '{}'", val))?;
+                        }
+                        "--limit" => {
+                            history_limit = val
+                                .parse::<usize>()
+                                .ok()
+                                .filter(|&v| v > 0)
+                                .ok_or_else(|| format!("Invalid --limit value '{}'", val))?;
                         }
                         "--turn-timeout-secs" => {
                             cli_turn_timeout_secs = Some(
@@ -473,6 +496,8 @@ where
             dry_run: dry_run_flag,
             json: json_flag,
             grace_secs,
+            history: history_flag,
+            limit: history_limit,
         })),
         _ => {
             let _ = acp_flag;
@@ -518,6 +543,7 @@ USAGE:
   gemini-web-acp doctor [OPTIONS]
   gemini-web-acp usage [--json] [--cached] [OPTIONS]
   gemini-web-acp sync-deletes [--dry-run] [--json] [--grace-secs <SECS>] [OPTIONS]
+  gemini-web-acp sync-deletes --history [--limit <N>] [--json] [OPTIONS]
   gemini-web-acp --version
 
 OPTIONS:
@@ -539,6 +565,8 @@ OPTIONS:
       --turn-timeout-secs <SECS>      Max total seconds per turn (default: 3600, env: GEMINI_WEB_ACP_TURN_TIMEOUT_SECS)
       --turn-idle-timeout-secs <SECS> Max idle seconds without new progress; 0 disables (default: 600, env: GEMINI_WEB_ACP_TURN_IDLE_TIMEOUT_SECS)
       --max-open-tabs <N>           Max managed Gemini tabs before LRU recycling (default: 6, env: GEMINI_WEB_ACP_MAX_OPEN_TABS)
+      --history                     (sync-deletes) Read-only view of persistent delete audit log (sync-deletes.jsonl)
+      --limit <N>                   (sync-deletes --history) Number of recent audit records to show (default: 20)
       --mock                        Run built-in mock backend without Chrome
 
 SUBCOMMANDS:
@@ -547,6 +575,6 @@ SUBCOMMANDS:
   show-chrome                       Restore dedicated Chrome window onto the desktop for login/inspection
   doctor                            Check Chrome CDP connectivity, tabs, and login state
   usage                             Fetch (or read --cached) Gemini Web usage limits (--json)
-  sync-deletes                      Reconcile deleted Orca sessions and remove mapped Gemini Web chats (--dry-run, --json)
+  sync-deletes                      Reconcile deleted Orca sessions or inspect audit log (--dry-run, --history, --limit, --json)
 "#
 }

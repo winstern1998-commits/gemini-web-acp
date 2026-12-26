@@ -149,15 +149,21 @@ powershell -ExecutionPolicy Bypass -File .\scripts\test-acp-mock.ps1
 - 登录 / 验证状态（仅只读检测，不会绕过鉴权）与模型选择器识别情况；
 - 当前生效的 `selectors.json` 来源路径。
 
-### 3. 同步删除已移除的 Orca 会话 (`sync-deletes`)
+### 3. 同步删除已移除的 Orca 会话与审计日志 (`sync-deletes`)
 
 ```powershell
-# 只读演练：查看待同步删除的孤立会话（不会修改 Gemini Web 或本地存储）
+# 只读演练：查看待同步删除的孤立会话（不会修改 Gemini Web 或本地存储，也不写审计日志）
 .\target\release\gemini-web-acp.exe sync-deletes --dry-run --json
 
 # 执行同步删除（可附带 --grace-secs <N> 调整宽限期）
 .\target\release\gemini-web-acp.exe sync-deletes --json
+
+# 只读查看持久化删除审计历史（默认最近 20 条，可指定 --limit 与 --json）
+.\target\release\gemini-web-acp.exe sync-deletes --history
+.\target\release\gemini-web-acp.exe sync-deletes --history --limit 50 --json
 ```
+
+> **持久化删除审计日志 (`sync-deletes.jsonl`)**：所有真实的 ACP `session/delete`、手动 `sync-deletes` 以及后台 `auto_sync_deletes` 删除尝试都会以 UTF-8 NDJSON 格式追加记录到 `%LOCALAPPDATA%\gemini-web-acp\sync-deletes.jsonl`（包含时间戳、触发来源、结果、`session_id` / `orca_session_id` / `gemini_chat_id`、首条用户消息简短预览与失败原因；`--dry-run` 与 0 候选空跑不刷屏写入）。日志文件超过 `1 MiB` 时自动轮转覆盖至 `sync-deletes.jsonl.1` 以保持磁盘占用有界，且写入失败采用 fail-open 策略，绝不阻塞删除或 ACP 响应。
 
 ### 4. 查询 Gemini Web 用量 (`usage`)
 
