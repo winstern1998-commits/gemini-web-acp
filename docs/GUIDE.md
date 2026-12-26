@@ -87,7 +87,7 @@
 
 ## 5. Orca 宿主上下文纠偏与每轮 Bridge 唤醒（`workspace-contexts.json`）
 
-通过配置 `%LOCALAPPDATA%\gemini-web-acp\workspace-contexts.json`（参考 [workspace-contexts.example.json](../workspace-contexts.example.json)），可为云端 Gemini Web 开启**首轮动态宿主纠偏 + 每轮轻量 MCP 唤醒**：
+搭配配套 Custom MCP 执行桥接 **[http_only-sandbox-bridge](https://github.com/winstern1998-commits/http_only-sandbox-bridge)**（在 Gemini Web 中配置为 Custom MCP，例如 `@Http Only Sandbox Bridge`）使用时，通过配置 `%LOCALAPPDATA%\gemini-web-acp\workspace-contexts.json`（参考 [workspace-contexts.example.json](../workspace-contexts.example.json)），可为云端 Gemini Web 开启**首轮动态宿主纠偏 + 每轮轻量 MCP 唤醒**，使其能够直接读写本机或远端文件并执行终端命令：
 
 - **匹配优先级**：具体路径最长前缀 `rules[]` > 通配规则 `path: "*"` > 全局 `default` > 环境变量基线。显式设为空字符串 `""`（如 `"per_turn_prefix": ""`）可针对特定目录关闭该项。
 - **模板变量**：`first_turn_prefix` 与 `per_turn_prefix` 支持 `{cwd}` 和 `{bridge_node}` 占位符。

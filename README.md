@@ -2,7 +2,7 @@
 
 将你的 **Gemini Web 订阅额度**通过一台专属的后台 Chrome 实例封装为标准 **ACP v1 (Agent Client Protocol) stdio JSON-RPC 2.0 Agent**，让 **Orca** 无需 API Key 即可原生使用 Gemini Web 进行对话、工具审批与任务编排。
 
-## 工作原理（三方架构）
+## 工作原理与配套架构
 
 ```text
 +-----------------------------------+
@@ -20,12 +20,19 @@
                   +-------------------------------------------------+
                   |     Dedicated Chrome (port 9223, 后台常驻)       |
                   |  独立 profile 保存登录态；隐藏于任务栏外执行对话与审批 |
+                  +------------------------+------------------------+
+                                           |  Gemini Web Custom MCP (推荐配套)
+                                           v
+                  +-------------------------------------------------+
+                  |       http_only-sandbox-bridge (配套组件)        |
+                  |  赋予 Gemini Web 读写本机/远端文件与执行命令的能力 |
                   +-------------------------------------------------+
 ```
 
 - **Orca（ACP 客户端 / 宿主）**：负责对话界面、Bot 与多 Agent 编排，按需通过 stdio 启动 `gemini-web-acp --acp`，并将本地会话元数据持久化到 `agent-session-domain.db`。
-- **`gemini-web-acp`（按需 ACP Agent + 可选 `watch-deletes` 守护进程）**：单个 Rust 二进制。对话时按需运行并负责 ACP JSON-RPC ↔ Chrome CDP 双向桥接；可选后台运行轻量级 `watch-deletes` 守护进程，原生监听 Orca SQLite 文件变更并将已删对话同步清理到 Gemini Web。
+- **`gemini-web-acp`（按需 ACP Agent + 可选 `watch-deletes` 守护进程）**：单个 Rust 二进制。对话时按需运行，负责桥接 **Orca ↔ Gemini Web**（ACP JSON-RPC ↔ Chrome CDP）并转发网页端 MCP 审批卡片；可选后台运行轻量级 `watch-deletes` 守护进程，原生监听 Orca SQLite 文件变更并将已删对话同步清理到 Gemini Web。
 - **Dedicated Chrome（9223 端口，后台常驻浏览器）**：使用独立用户目录保存 Google 登录态，在任务栏与 Alt+Tab 之外持续运行浏览器轮次与 MCP 确认卡片，不影响日常个人浏览器。
+- **配套执行桥接 — [http_only-sandbox-bridge](https://github.com/winstern1998-commits/http_only-sandbox-bridge)（推荐）**：配套的 Custom MCP 执行桥接服务。`gemini-web-acp` 负责打通 **Orca ↔ Gemini Web** 原生对话与审批链路，而 `http_only-sandbox-bridge` 为 Gemini Web 提供本机开发机与远端服务器的文件读写和命令执行能力，将其从纯聊天助手升级为可在 Orca 中落地的完整编码与运维 Agent。
 
 ## 核心特性
 
@@ -71,7 +78,11 @@ cargo build --release
    ```
 3. 将 Gemini 会话切换为 **Chat** 模式，即可在 Orca 中新建对话、切换模型与审批工具调用。
 
-### 4. （可选）一键配置静默开机自启
+### 4. （推荐）配置 Custom MCP 执行桥接
+
+仅接入 `gemini-web-acp` 时 Gemini Web 仅支持对话；如需让其在 Orca 中读写本机或远端文件、执行终端命令，请部署配套组件 **[http_only-sandbox-bridge](https://github.com/winstern1998-commits/http_only-sandbox-bridge)** 并在 Gemini Web 中添加为 Custom MCP，再按 [docs/GUIDE.md](docs/GUIDE.md) 配置 `workspace-contexts.json` 实现每轮自动唤醒与宿主机上下文纠偏。
+
+### 5. （可选）一键配置静默开机自启
 
 自动在 Windows 登录时无黑框拉起专属 Chrome（9223，隐藏于任务栏外）及 `watch-deletes` 守护进程：
 
@@ -86,7 +97,7 @@ cargo build --release
 .\target\release\gemini-web-acp.exe autostart uninstall
 ```
 
-### 5. （可选）安装 Orca 状态栏用量插件
+### 6. （可选）安装 Orca 状态栏用量插件
 
 ```powershell
 orca plugin validate .\orca-plugin
@@ -109,8 +120,9 @@ orca plugin install <path-to-repo>\orca-plugin
 
 > 运行 `gemini-web-acp <subcommand> --help` 可查看对应子命令的完整参数说明。
 
-## 进阶文档与变更记录
+## 进阶文档与配套项目
 
+- [http_only-sandbox-bridge（配套 Custom MCP 执行桥接）](https://github.com/winstern1998-commits/http_only-sandbox-bridge)：为 Gemini Web 提供本机与远端文件读写、命令执行能力，与 `gemini-web-acp` 组合构成完整的编码/运维 Agent 链路。
 - [详细配置与运维指南（docs/GUIDE.md）](docs/GUIDE.md)：环境变量优先级、自定义 `selectors.json`、`workspace-contexts.json`（宿主机纠偏 / Bot 模式 / 跨机 Bridge 节点）、删除同步安全边界、冒烟测试与排障。
 - [版本变更历史（docs/CHANGELOG.md）](docs/CHANGELOG.md)：v0.2 至 v0.9.5 的完整特性演进记录。
 - [Orca 用量状态栏插件（orca-plugin/）](orca-plugin/)：插件源码、校验与安装说明。
