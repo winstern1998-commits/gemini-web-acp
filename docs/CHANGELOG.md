@@ -2,6 +2,13 @@
 
 本文件记录 `gemini-web-acp` 各版本的主要功能与修复历史。自 `v26.1226.1` 起采用 **CalVer (`YY.(M)DD.R`)** 版本号规范（如 `26.1226.1` 表示 2026 年 12 月 26 日第 1 个发布版本）。
 
+## v26.1226.5
+
+- **`/usage` 刷新与后台维护临时标签页无感后台打开（CDP `Target.createTarget { background: true }`）**：
+  - 在 `CdpClient` 中新增 `create_background_tab`（通过浏览器级 CDP WebSocket 直接发送 `Target.createTarget { url, background: true }`，直连 TCP 绕过系统代理，不激活、不抢占用户当前正在查看的 Chrome 标签页，仅在浏览器级创建失败时回退至常规开页路径），并配套新增不触发前置激活的 `connect_to_resolved_target` 与关闭校验 `close_tab_verified`；
+  - `usage` 命令改用后台标签页静默抓取 `/usage`，抓取完成后无论成功、鉴权跳转还是超时均通过 `close_tab_verified` 无条件关闭临时标签页；
+  - `watch-deletes` 空闲回收前的裸 `/app` 保活页预建及侧边栏删聊临时维护标签页同步切换至后台开页，彻底消除后台定时任务与额度刷新导致的 Chrome 切页打断。
+
 ## v26.1226.4
 
 - **Gemini Web 回复图片内联渲染（网页搜索配图、轮播图 + AI 生成/标注图）**：
