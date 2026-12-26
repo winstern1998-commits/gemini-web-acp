@@ -124,5 +124,5 @@ orca plugin install <path-to-repo>\orca-plugin
 
 - [http_only-sandbox-bridge（配套 Custom MCP 执行桥接）](https://github.com/winstern1998-commits/http_only-sandbox-bridge)：为 Gemini Web 提供本机与远端文件读写、命令执行能力，与 `gemini-web-acp` 组合构成完整的编码/运维 Agent 链路。
 - [详细配置与运维指南（docs/GUIDE.md）](docs/GUIDE.md)：环境变量优先级、自定义 `selectors.json`、`workspace-contexts.json`（宿主机纠偏 / Bot 模式 / 跨机 Bridge 节点）、删除同步安全边界、冒烟测试与排障。
-- [版本变更历史（docs/CHANGELOG.md）](docs/CHANGELOG.md)：v0.2 至今及 CalVer（`YY.(M)DD.R`）的完整特性演进记录。
+- [版本变更历史（docs/CHANGELOG.md）](docs/CHANGELOG.md)：v0.2 至今及自 `v26.1226.1` 起的 CalVer（`YY.(M)DD.R`）完整特性演进记录。
 - [Orca 用量状态栏插件（orca-plugin/）](orca-plugin/)：插件源码、校验与安装说明。
