@@ -19,7 +19,8 @@ gemini-web-acp.exe (Rust)
 
 ### 核心特性
 
-- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.9.3)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **原生兼容 Orca `GEMINI_LAUNCH_SPEC`**：`--version` 返回 `0.68.0 (gemini-web-acp 0.9.4)`，满足版本探测要求；严格保持 `stdout` 仅输出换行分隔的 JSON-RPC 2.0 消息（所有诊断日志仅输出到 `stderr`）。
+- **持久化删除审计日志与 `--history` 查询（v0.9.4）**：为 ACP `session/delete`、手动 `sync-deletes` 与后台 `auto_sync_deletes` 增加 UTF-8 NDJSON 持久化审计日志（`%LOCALAPPDATA%\gemini-web-acp\sync-deletes.jsonl`，支持跨进程写锁、超过 1 MiB 自动轮转至 `.1` 及 fail-open 保护，`--dry-run` 与 0 候选空跑不写入），并新增只读 `sync-deletes --history [--limit <N>] [--json]` CLI 查询入口。
 - **Orca Bridge 会话凭证按命令注入指引（v0.9.3）**：在 OrcaHostEnv 严格白名单中新增非敏感 ORCA_TERMINAL_HANDLE（继续严禁透出 ORCA_AGENT_SESSION_SPAWN_TOKEN 等敏感 Token），Turn-1 上下文明确输出 ORCA_AGENT_SESSION_ID 及 PowerShell/bash 按命令注入示例与防误用 ORCA_SESSION_ID/防写死全局环境的提示，修复通过 Http Only Sandbox Bridge 执行 orca orchestration reply 失败的问题。
 - **防后台节流与流式尾块截断保护（v0.9.2）**：将隐藏标签页稳定轮询窗口提升至跨越 Chromium 1000ms 后台节流周期（DEFAULT_STABLE_POLLS = 10），新增有界尾部半截特征宽限保护（未闭合括号/反引号/加粗或末尾连接符），并在专属 Chrome 启动参数中加入 --disable-background-timer-throttling、--disable-backgrounding-occluded-windows、--disable-renderer-backgrounding，避免长回复末尾被提前截断。
 - **MCP 3 按钮确认卡片 `allow_always` 透传与跨轮同卡去重修复（v0.9.1）**：完整支持 Gemini Web 3 按钮 MCP 确认卡片（`Cancel` / `Allow once` / `Always allow`）的 ACP `allow_always` 选项透传与网页端按钮点击，同时修复同一会话跨轮弹出相同确认卡片被误判重复跳过的问题。
