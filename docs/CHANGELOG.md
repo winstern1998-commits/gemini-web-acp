@@ -2,7 +2,7 @@
 
 本文件记录 `gemini-web-acp` 各版本的主要功能与修复历史。自 `v26.1226.1` 起采用 **CalVer (`YY.(M)DD.R`)** 版本号规范（如 `26.1226.1` 表示 2026 年 12 月 26 日第 1 个发布版本）。
 
-## Unreleased
+## v26.1226.4
 
 - **Gemini Web 回复图片内联渲染（网页搜索配图、轮播图 + AI 生成/标注图）**：
   - 在 DOM 抽取（`stripExcluded` / `extractCleanBlocks`）与 Markdown 转换中安全解包 `[data-testid="image-media-container"]` 内的图片 `<button>`，同时继续剔除 `edit-image-button`、下载/更多、轮播翻页与操作栏等按钮 chrome，完整保留图注与原始 DOM 顺序，并将 `ImageGenerationOutput` 的超长多行 prompt `alt` 清洗为单行精简标签；

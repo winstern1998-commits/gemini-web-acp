@@ -1059,6 +1059,8 @@ pub fn is_dedicated_chrome_visible(cdp_url: &str, data_dir: &Path) -> bool {
             return true;
         }
     }
+    #[cfg(not(windows))]
+    let _ = cdp_url;
     false
 }
 
