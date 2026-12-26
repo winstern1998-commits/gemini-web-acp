@@ -112,5 +112,5 @@ orca plugin install <path-to-repo>\orca-plugin
 ## 进阶文档与变更记录
 
 - [详细配置与运维指南（docs/GUIDE.md）](docs/GUIDE.md)：环境变量优先级、自定义 `selectors.json`、`workspace-contexts.json`（宿主机纠偏 / Bot 模式 / 跨机 Bridge 节点）、删除同步安全边界、冒烟测试与排障。
-- [版本变更历史（docs/CHANGELOG.md）](docs/CHANGELOG.md)：v0.2 至最新版本的完整特性演进记录。
+- [版本变更历史（docs/CHANGELOG.md）](docs/CHANGELOG.md)：v0.2 至 v0.9.5 的完整特性演进记录。
 - [Orca 用量状态栏插件（orca-plugin/）](orca-plugin/)：插件源码、校验与安装说明。

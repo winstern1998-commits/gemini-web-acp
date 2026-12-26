@@ -2,7 +2,7 @@
 
 本文件记录 `gemini-web-acp` 各版本的主要功能与修复历史。
 
-## Unreleased (v0.9.5)
+## v0.9.5
 
 - **短会话即时存在确认与 15s 宽限期**：在 `session/prompt` 写入 `conversation_url` 及回合结束时执行 fail-open 快速只读 SQLite 单行检查，立即持久化 `orca_confirmed_present = true`；将已确认会话的默认删除宽限期从 `300s` 缩短至 `15s`（保留 `--grace-secs` 与 `config.json` 覆盖及全部 fail-closed 安全守卫），并在对账结果中输出 `next_grace_retry_secs`。
 - **原生轻量级 `watch-deletes` 守护进程**：新增单二进制子命令 `gemini-web-acp watch-deletes`（支持 `--grace-secs`、`--debounce-ms`、`--fallback-interval-secs`、`--ensure-chrome`、`--background`、`--orca-db`、`--port`），基于 OS 原生目录监听（Windows `ReadDirectoryChangesW`）监控 Orca SQLite 变更，内置单实例锁（`watch-deletes.lock`）、跨进程对账锁（`sync-deletes-run.lock`）、防抖合并、宽限期自动续闹钟（`s + 1` 秒）及 `watch_deletes` 审计触发类型。
