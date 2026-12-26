@@ -1085,14 +1085,24 @@ fn render_descendant_images(el: &Element, ctx: &mut RenderCtx) {
     }
 }
 
-fn is_blocked_unfetched_image_src(src: &str) -> bool {
+pub fn is_blocked_unfetched_image_src(src: &str) -> bool {
     let lower = src.trim().to_ascii_lowercase();
     if lower.starts_with("blob:") {
         return true;
     }
     // Google's generated-image URLs strictly require Chrome's authenticated cookies and
     // always return HTTP 403 if emitted raw into Orca Markdown without local caching.
-    lower.contains("lh3.google.com/gg/") || lower.contains("lh3.googleusercontent.com/gg/")
+    const COOKIE_GATED_HOSTS: &[&str] = &["lh3.google.com/", "lh3.googleusercontent.com/"];
+    const COOKIE_GATED_PREFIXES: &[&str] = &["gg/", "gg-dl/", "rd-gg/", "rd-gg-dl/"];
+    for host in COOKIE_GATED_HOSTS {
+        if let Some(pos) = lower.find(host) {
+            let rest = &lower[pos + host.len()..];
+            if COOKIE_GATED_PREFIXES.iter().any(|p| rest.starts_with(p)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn render_img_element(el: &Element, ctx: &mut RenderCtx) {

@@ -305,12 +305,15 @@ pub fn decode_data_image_url(
     Ok((bytes, mime))
 }
 
-/// Convert a local absolute filesystem path into a clean RFC 8089 `file:///` URI
-/// compatible with Orca's Markdown image renderer (`file:///C:/Users/.../media/<sha256>.webp`).
-/// Strips Windows `\\?\` verbatim prefixes, normalizes backslashes to `/`, and
-/// percent-encodes spaces, parentheses, `#`, `?`, `%`, and non-ASCII UTF-8 bytes.
+/// Convert a local filesystem path (absolute or relative, e.g. from `--data-dir ./cache`)
+/// into a clean RFC 8089 `file:///` URI compatible with Orca's Markdown image renderer
+/// (`file:///C:/Users/.../media/<sha256>.webp`).
+/// Canonicalizes/absolutizes relative paths, strips Windows `\\?\` verbatim prefixes,
+/// normalizes backslashes to `/`, and percent-encodes spaces, parentheses, `#`, `?`, `%`,
+/// and non-ASCII UTF-8 bytes.
 pub fn path_to_file_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy();
+    let resolved = absolutize_local_path(path);
+    let raw = resolved.to_string_lossy();
     let stripped = raw
         .strip_prefix(r"\\?\")
         .or_else(|| raw.strip_prefix("//?/"))
@@ -334,6 +337,54 @@ pub fn path_to_file_uri(path: &Path) -> String {
     }
 
     format!("file:///{}", encoded_segments.join("/"))
+}
+
+fn absolutize_local_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(&raw);
+    let norm_preview = stripped.replace('\\', "/");
+
+    // Preserve already-absolute Windows (`C:/...`) and POSIX (`/...`) paths directly.
+    if path.is_absolute()
+        || is_windows_drive_path(&norm_preview)
+        || norm_preview.starts_with('/')
+    {
+        return PathBuf::from(stripped);
+    }
+
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(canon_parent) = fs::canonicalize(parent) {
+                return canon_parent.join(file_name);
+            }
+        }
+    }
+    let joined = match std::env::current_dir() {
+        Ok(cwd) => cwd.join(path),
+        Err(_) => path.to_path_buf(),
+    };
+    normalize_lexical_path(&joined)
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn is_windows_drive_path(s: &str) -> bool {

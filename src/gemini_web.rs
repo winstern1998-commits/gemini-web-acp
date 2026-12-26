@@ -2635,9 +2635,13 @@ impl GeminiWebManager {
 
                     // Unwrap reply image wrapper <button>s BEFORE stripping excluded <button> chrome
                     // (e.g. <div data-testid="image-media-container"><button><img ...></button></div>).
-                    // Overlay action buttons (edit-image-button, download/more/copy) remain stripped!
+                    // Strictly scoped to replyImageContainerSelectorStr so non-reply buttons
+                    // containing <img>s and overlay action buttons remain stripped!
                     Array.from(clone.querySelectorAll('button')).forEach(btn => {{
                         if (isOverlayActionButton(btn)) return;
+                        let inReplyContainer = false;
+                        try {{ inReplyContainer = !!btn.closest(replyImageContainerSelectorStr); }} catch (_) {{}}
+                        if (!inReplyContainer) return;
                         const replyImgs = Array.from(btn.querySelectorAll('img[data-gwa-reply-img="1"]'));
                         if (replyImgs.length === 0) return;
                         const textOnly = (btn.textContent || '').replace(/\s+/g, '').trim();

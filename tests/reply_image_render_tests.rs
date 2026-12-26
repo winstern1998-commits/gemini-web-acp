@@ -5,7 +5,8 @@ use gemini_web_acp::gemini_web::{
     rewrite_html_img_sources, rewrite_snapshot_reply_images, ImageFetchOutcome,
 };
 use gemini_web_acp::markdown::{
-    html_to_markdown, sanitize_image_alt, DEFAULT_GENERATED_IMAGE_ALT,
+    html_to_markdown, is_blocked_unfetched_image_src, sanitize_image_alt,
+    DEFAULT_GENERATED_IMAGE_ALT,
 };
 use gemini_web_acp::media_cache::{
     decode_data_image_url, detect_image_extension, path_to_file_uri, sha256_hex, MediaCache,
@@ -437,6 +438,69 @@ fn path_to_file_uri_encodes_windows_spaces_parens_and_non_ascii_cleanly() {
         path_to_file_uri(posix_path),
         "file:///tmp/my%20folder/photo.jpg"
     );
+}
+
+#[test]
+fn path_to_file_uri_absolutizes_relative_data_dir_paths() {
+    let rel = Path::new("./relative-cache/../relative-cache/media/sample image.webp");
+    let uri = path_to_file_uri(rel);
+    assert!(uri.starts_with("file:///"), "expected file:/// URI, got {}", uri);
+    assert!(
+        !uri.contains("/./") && !uri.contains("/../"),
+        "relative dot segments were not normalized: {}",
+        uri
+    );
+    assert!(
+        uri.ends_with("/relative-cache/media/sample%20image.webp"),
+        "unexpected resolved suffix: {}",
+        uri
+    );
+    // Must resolve against cwd (contains an absolute root, e.g. drive letter on Windows)
+    let cwd_uri = path_to_file_uri(&std::env::current_dir().expect("cwd"));
+    assert!(
+        uri.starts_with(&cwd_uri),
+        "expected '{}' to start with cwd URI '{}'",
+        uri,
+        cwd_uri
+    );
+}
+
+#[test]
+fn blocks_all_cookie_gated_google_image_url_variants() {
+    for blocked in [
+        "https://lh3.google.com/gg/MOCK_1=s1151-rw",
+        "https://lh3.googleusercontent.com/gg/MOCK_2=s1151-rw",
+        "https://lh3.google.com/gg-dl/MOCK_3=s1024",
+        "https://lh3.googleusercontent.com/gg-dl/MOCK_4=s1024",
+        "https://lh3.google.com/rd-gg/MOCK_5=s1024",
+        "https://lh3.googleusercontent.com/rd-gg/MOCK_6=s1024",
+        "https://lh3.google.com/rd-gg-dl/MOCK_7=s1024",
+        "https://lh3.googleusercontent.com/rd-gg-dl/MOCK_8=s1024",
+        "blob:https://gemini.google.com/00000000-0000-0000-0000-000000000000",
+    ] {
+        assert!(
+            is_blocked_unfetched_image_src(blocked),
+            "expected blocked URL: {}",
+            blocked
+        );
+        let html = format!(
+            r#"<div data-stream-block="assistant_boq_bard_application_ast_ImageGenerationOutput"><div data-testid="image-media-container"><button><img alt="gen" src="{}"></button></div><div dir="ltr">Safe caption</div></div>"#,
+            blocked
+        );
+        assert_eq!(html_to_markdown(&html), "Safe caption");
+    }
+
+    for allowed in [
+        "file:///C:/cache/media/abc123.webp",
+        "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTest&s=10",
+        "https://lh3.googleusercontent.com/a/public-asset=s512",
+    ] {
+        assert!(
+            !is_blocked_unfetched_image_src(allowed),
+            "expected allowed URL: {}",
+            allowed
+        );
+    }
 }
 
 #[test]
