@@ -97,6 +97,7 @@ pub struct ShowChromeArgs {
     pub candidate_sessions: Vec<String>,
     pub url: Option<String>,
     pub cwd: Option<String>,
+    // Assumption: ORCA-A06 (see docs/ORCA_ASSUMPTIONS.md)
     pub worktree: Option<String>,
     pub orca_db_path: Option<PathBuf>,
     pub orca_profile_db_path: Option<PathBuf>,

@@ -361,10 +361,14 @@ fn strip_leading_tidy_up_marker(s: &str) -> Option<(&'static str, String, &str)>
     Some((kw, target.to_string(), rest))
 }
 
+fn is_marker_boundary_prev(ch: char) -> bool {
+    !ch.is_ascii_alphanumeric() && ch != '_'
+}
+
 fn split_inline_end_then_begin(line: &str) -> Option<(&str, String, &str)> {
-    let mut prev_ws = true;
+    let mut prev_boundary = true;
     for (idx, ch) in line.char_indices() {
-        if prev_ws && !ch.is_whitespace() {
+        if prev_boundary && !ch.is_whitespace() {
             if let Some(("END", target, rest)) = strip_leading_tidy_up_marker(&line[idx..]) {
                 if rest.starts_with(char::is_whitespace) {
                     let next_trimmed = rest.trim_start();
@@ -374,21 +378,21 @@ fn split_inline_end_then_begin(line: &str) -> Option<(&str, String, &str)> {
                 }
             }
         }
-        prev_ws = ch.is_whitespace();
+        prev_boundary = is_marker_boundary_prev(ch);
     }
     None
 }
 
 fn strip_trailing_end_marker(line: &str) -> Option<(&str, String)> {
     let trimmed_end = line.trim_end();
-    let mut prev_ws = false;
+    let mut prev_boundary = false;
     for (idx, ch) in trimmed_end.char_indices() {
-        if idx > 0 && prev_ws && !ch.is_whitespace() {
+        if idx > 0 && prev_boundary && !ch.is_whitespace() {
             if let Some(("END", target)) = parse_standalone_tidy_up_marker(&trimmed_end[idx..]) {
                 return Some((&trimmed_end[..idx], format!("END {}", target)));
             }
         }
-        prev_ws = ch.is_whitespace();
+        prev_boundary = is_marker_boundary_prev(ch);
     }
     None
 }

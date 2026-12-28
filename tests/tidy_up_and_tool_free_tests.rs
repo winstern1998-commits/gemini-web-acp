@@ -354,3 +354,116 @@ fn acp_mock_tool_free_session_defaults_to_chat_suppresses_tool_calls_and_normali
 
     client.shutdown();
 }
+
+#[test]
+fn normalize_splits_no_space_cjk_and_punctuation_glued_end_markers_without_mid_word_false_positives() {
+    // No-space CJK/ASCII punctuation glued END markers
+    let input = concat!(
+        "BEGIN MEMORY.md\n",
+        "- 2026-12-28 教训：无空格句号粘连。END MEMORY.md\n",
+        "BEGIN memory/nas.md\n",
+        "- Drive layout note.END memory/nas.md\n",
+        "BEGIN REPLACED\n",
+        "- （旧主题说明）END REPLACED"
+    );
+    let expected = concat!(
+        "BEGIN MEMORY.md\n",
+        "- 2026-12-28 教训：无空格句号粘连。\n",
+        "END MEMORY.md\n",
+        "BEGIN memory/nas.md\n",
+        "- Drive layout note.\n",
+        "END memory/nas.md\n",
+        "BEGIN REPLACED\n",
+        "- （旧主题说明）\n",
+        "END REPLACED"
+    );
+    assert_eq!(normalize_orca_tidy_up_reply(input), expected);
+
+    // No-space CJK punctuation glued before inline `END ... BEGIN ...`
+    let inline_glued = "- 教训总结。END MEMORY.md BEGIN memory/nas.md\n- 下一条。END memory/nas.md";
+    let inline_expected = concat!(
+        "- 教训总结。\n",
+        "END MEMORY.md\n",
+        "BEGIN memory/nas.md\n",
+        "- 下一条。\n",
+        "END memory/nas.md"
+    );
+    assert_eq!(normalize_orca_tidy_up_reply(inline_glued), inline_expected);
+
+    // Negative mid-word / identifier false-positive protection
+    let negative = concat!(
+        "BEGIN MEMORY.md\n",
+        "- Use APPEND MEMORY.md for logging.\n",
+        "- Do not split APPEND MEMORY.md\n",
+        "- Keep MY_END MEMORY.md intact\n",
+        "END MEMORY.md"
+    );
+    assert_eq!(normalize_orca_tidy_up_reply(negative), negative);
+}
+
+#[test]
+fn acp_mock_tool_free_session_allows_explicit_session_mode_override_to_task() {
+    let tmp = TempDir::new().unwrap();
+    let mut client = RpcClient::spawn(tmp.path(), &["--session-mode", "task"], 5);
+
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": 1 }
+    }));
+    let (_, init_resp) = client.read_until_id(1);
+    assert_eq!(init_resp["result"]["protocolVersion"], 1);
+
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+            "cwd": "/tmp/orca/roaming/acp-tool-free/run-override",
+            "mcpServers": []
+        }
+    }));
+    let (_, new_resp) = client.read_until_id(2);
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+
+    let initial_mode = new_resp["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "session_mode")
+        .unwrap()["currentValue"]
+        .as_str()
+        .unwrap();
+    assert_eq!(initial_mode, "chat");
+
+    // Explicit user override via session/set_config_option must switch to task
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/set_config_option",
+        "params": {
+            "sessionId": session_id,
+            "configId": "session_mode",
+            "value": "task"
+        }
+    }));
+    let (_, set_resp) = client.read_until_id(3);
+    let updated_mode = set_resp["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "session_mode")
+        .unwrap()["currentValue"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        updated_mode, "task",
+        "explicit session/set_config_option must override acp-tool-free Chat default"
+    );
+
+    client.shutdown();
+}
