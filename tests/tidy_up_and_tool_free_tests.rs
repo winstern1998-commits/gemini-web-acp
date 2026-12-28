@@ -1,0 +1,356 @@
+use gemini_web_acp::workspace_context::{
+    is_orca_tidy_up_prompt, is_orca_tool_free_cwd, normalize_orca_tidy_up_reply,
+    WorkspaceContextsConfig,
+};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_gemini-web-acp");
+
+struct RpcClient {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl RpcClient {
+    fn spawn(data_dir: &Path, extra_args: &[&str], mock_delay_ms: u64) -> Self {
+        let mut cmd = Command::new(BIN);
+        cmd.env_remove("GEMINI_WEB_ACP_CDP_URL")
+            .arg("--acp")
+            .arg("--approval-mode")
+            .arg("default")
+            .arg("--mock")
+            .arg("--data-dir")
+            .arg(data_dir)
+            .args(extra_args)
+            .env("GEMINI_WEB_ACP_MOCK_DELAY_MS", mock_delay_ms.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().expect("failed to spawn gemini-web-acp");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    fn send(&mut self, msg: &Value) {
+        let line = serde_json::to_string(msg).unwrap();
+        writeln!(self.stdin, "{}", line).expect("write to stdin");
+        self.stdin.flush().expect("flush stdin");
+    }
+
+    fn read_msg(&mut self) -> Value {
+        let mut line = String::new();
+        let n = self.stdout.read_line(&mut line).expect("read stdout line");
+        assert!(n > 0, "unexpected EOF from gemini-web-acp stdout");
+        serde_json::from_str(line.trim()).unwrap_or_else(|e| {
+            panic!("stdout emitted non-JSON line ({}): {:?}", e, line);
+        })
+    }
+
+    fn read_until_id(&mut self, expected_id: u64) -> (Vec<Value>, Value) {
+        let mut notifications = Vec::new();
+        loop {
+            let msg = self.read_msg();
+            if msg.get("id").and_then(|v| v.as_u64()) == Some(expected_id) {
+                return (notifications, msg);
+            }
+            notifications.push(msg);
+        }
+    }
+
+    fn shutdown(mut self) {
+        drop(self.stdin);
+        let status = self.child.wait().expect("wait for child");
+        assert!(status.success(), "child exited with {:?}", status);
+    }
+}
+
+#[test]
+fn detects_orca_tool_free_cwd_windows_posix_and_case_insensitive() {
+    assert!(is_orca_tool_free_cwd(Path::new(
+        r"C:\Users\example\AppData\Roaming\orca\acp-tool-free\run-123456"
+    )));
+    assert!(is_orca_tool_free_cwd(Path::new(
+        "/home/example/.config/orca/acp-tool-free/run-abcdef"
+    )));
+    assert!(is_orca_tool_free_cwd(Path::new(
+        r"D:\data\roaming\ACP-TOOL-FREE\run-999"
+    )));
+    assert!(is_orca_tool_free_cwd(Path::new(
+        "/tmp/orca/acp-tool-free"
+    )));
+
+    // Negative cases: normal workspaces and partial segment names
+    assert!(!is_orca_tool_free_cwd(Path::new(
+        r"C:\projects\gemini-web-acp"
+    )));
+    assert!(!is_orca_tool_free_cwd(Path::new(
+        "/home/example/acp-tool-free-backup/run-1"
+    )));
+    assert!(!is_orca_tool_free_cwd(Path::new(
+        "/home/example/my-acp-tool-free/run-1"
+    )));
+    assert!(!is_orca_tool_free_cwd(Path::new("")));
+}
+
+#[test]
+fn detects_orca_tidy_up_prompt_positive_and_negative() {
+    let prompt = "Tidy-up: tidy your memory files.\n\nReply with:\nBEGIN MEMORY.md\n...\nEND MEMORY.md\n\nOr reply with: MEMORY.md unchanged";
+    assert!(is_orca_tidy_up_prompt(prompt));
+
+    // Leading whitespace and case-insensitive prefix
+    let prompt_ws = "\n  tidy-up: tidy your memory\nUse BEGIN MEMORY.md and END MEMORY.md.";
+    assert!(is_orca_tidy_up_prompt(prompt_ws));
+
+    // Negative cases
+    assert!(!is_orca_tidy_up_prompt("Please tidy up this Rust module."));
+    assert!(!is_orca_tidy_up_prompt(
+        "Explain how BEGIN MEMORY.md and END MEMORY.md work in Orca."
+    ));
+    assert!(!is_orca_tidy_up_prompt(
+        "Tidy-up: tidy your memory without any protocol markers."
+    ));
+}
+
+#[test]
+fn workspace_contexts_skips_injection_for_acp_tool_free_cwd() {
+    let cfg: WorkspaceContextsConfig = serde_json::from_value(json!({
+        "default": {
+            "bridge_node": "demo-node",
+            "per_turn_prefix": "@Http Only Sandbox Bridge",
+            "inject_orca_host_env": true
+        }
+    }))
+    .unwrap();
+
+    assert!(cfg
+        .resolve_for_cwd(r"C:\Users\example\AppData\Roaming\orca\acp-tool-free\run-abc123")
+        .is_none());
+    assert!(cfg
+        .resolve_for_cwd("/home/example/.config/orca/acp-tool-free/run-xyz")
+        .is_none());
+    assert!(cfg.resolve_for_cwd(r"C:\projects\my-repo").is_some());
+}
+
+#[test]
+fn normalize_splits_glued_end_memory_marker_repro_case() {
+    let input = "BEGIN MEMORY.md\n# Memory\n\n- 2026-12-28 教训：检查解析器边界与行尾标记。 END MEMORY.md";
+    let expected =
+        "BEGIN MEMORY.md\n# Memory\n\n- 2026-12-28 教训：检查解析器边界与行尾标记。\nEND MEMORY.md";
+    assert_eq!(normalize_orca_tidy_up_reply(input), expected);
+}
+
+#[test]
+fn normalize_handles_multi_block_glued_end_and_begin_markers() {
+    let input = "BEGIN MEMORY.md # Main Memory\n- Item A END MEMORY.md BEGIN memory/nas-setup.md\n- Drive layout note END memory/nas-setup.md BEGIN REPLACED\nold-topic.md END REPLACED";
+    let expected = concat!(
+        "BEGIN MEMORY.md\n",
+        "# Main Memory\n",
+        "- Item A\n",
+        "END MEMORY.md\n",
+        "BEGIN memory/nas-setup.md\n",
+        "- Drive layout note\n",
+        "END memory/nas-setup.md\n",
+        "BEGIN REPLACED\n",
+        "old-topic.md\n",
+        "END REPLACED"
+    );
+    assert_eq!(normalize_orca_tidy_up_reply(input), expected);
+}
+
+#[test]
+fn normalize_unwraps_outer_markdown_and_text_code_fences() {
+    let input = "```markdown\nBEGIN MEMORY.md\n- Clean bullet END MEMORY.md\n```";
+    let expected = "BEGIN MEMORY.md\n- Clean bullet\nEND MEMORY.md";
+    assert_eq!(normalize_orca_tidy_up_reply(input), expected);
+
+    let input_text = "```text\nBEGIN MEMORY.md\n- Line 1\nEND MEMORY.md\n```";
+    let expected_text = "BEGIN MEMORY.md\n- Line 1\nEND MEMORY.md";
+    assert_eq!(normalize_orca_tidy_up_reply(input_text), expected_text);
+}
+
+#[test]
+fn normalize_strips_bold_and_backtick_marker_wrappers() {
+    let input = "**BEGIN MEMORY.md**\n- Note one\n- Note two ` END MEMORY.md `\n**BEGIN memory/project_v2.md**\n- Detail\n**END memory/project_v2.md**";
+    let expected = concat!(
+        "BEGIN MEMORY.md\n",
+        "- Note one\n",
+        "- Note two\n",
+        "END MEMORY.md\n",
+        "BEGIN memory/project_v2.md\n",
+        "- Detail\n",
+        "END memory/project_v2.md"
+    );
+    assert_eq!(normalize_orca_tidy_up_reply(input), expected);
+}
+
+#[test]
+fn normalize_preserves_memory_unchanged_plain_bold_and_fenced() {
+    assert_eq!(
+        normalize_orca_tidy_up_reply("MEMORY.md unchanged"),
+        "MEMORY.md unchanged"
+    );
+    assert_eq!(
+        normalize_orca_tidy_up_reply("**MEMORY.md unchanged**"),
+        "MEMORY.md unchanged"
+    );
+    assert_eq!(
+        normalize_orca_tidy_up_reply("` MEMORY.md unchanged `"),
+        "MEMORY.md unchanged"
+    );
+    assert_eq!(
+        normalize_orca_tidy_up_reply("```text\nMEMORY.md unchanged\n```"),
+        "MEMORY.md unchanged"
+    );
+}
+
+#[test]
+fn normalize_is_idempotent_on_clean_reply() {
+    let clean = concat!(
+        "BEGIN MEMORY.md\n",
+        "# Memory\n\n",
+        "- Note: Orca expects BEGIN MEMORY.md and END MEMORY.md on their own lines.\n",
+        "END MEMORY.md\n\n",
+        "BEGIN memory/setup-notes.md\n",
+        "- Keep lines concise.\n",
+        "END memory/setup-notes.md"
+    );
+    assert_eq!(normalize_orca_tidy_up_reply(clean), clean);
+    assert_eq!(
+        normalize_orca_tidy_up_reply(&normalize_orca_tidy_up_reply(clean)),
+        clean
+    );
+}
+
+#[test]
+fn acp_mock_tool_free_session_defaults_to_chat_suppresses_tool_calls_and_normalizes_tidy_up() {
+    let tmp = TempDir::new().unwrap();
+    // Explicitly start server with default_session_mode=task + bridge env baseline
+    // to verify acp-tool-free overrides to Chat, skips Bridge injection, suppresses tool_call,
+    // and normalizes Tidy-up END MEMORY.md onto its own line.
+    let mut client = RpcClient::spawn(
+        tmp.path(),
+        &["--session-mode", "task", "--delivery-mode", "stream"],
+        5,
+    );
+
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": 1 }
+    }));
+    let (_, init_resp) = client.read_until_id(1);
+    assert_eq!(init_resp["result"]["protocolVersion"], 1);
+
+    // Create session in an Orca acp-tool-free workspace
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+            "cwd": "/tmp/orca/roaming/acp-tool-free/run-test01",
+            "mcpServers": []
+        }
+    }));
+    let (_, new_resp) = client.read_until_id(2);
+    let session_id = new_resp["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+
+    // Verify default session_mode is automatically Chat (not Task)
+    let config_options = new_resp["result"]["configOptions"]
+        .as_array()
+        .expect("configOptions array");
+    let session_mode_opt = config_options
+        .iter()
+        .find(|o| o["id"] == "session_mode")
+        .expect("session_mode config option");
+    assert_eq!(
+        session_mode_opt["currentValue"], "chat",
+        "acp-tool-free session must default to Chat mode"
+    );
+
+    // 1. Send a prompt with [mock-confirm] to verify tool_call / permission requests are suppressed
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "Summarize briefly [mock-confirm]" }]
+        }
+    }));
+    let (confirm_notifs, confirm_resp) = client.read_until_id(3);
+    assert_eq!(confirm_resp["result"]["stopReason"], "end_turn");
+    assert!(
+        confirm_notifs.iter().all(|n| {
+            let su = n.pointer("/params/update/sessionUpdate").and_then(|v| v.as_str());
+            su != Some("tool_call") && su != Some("tool_call_update")
+                && n.get("method").and_then(|v| v.as_str()) != Some("session/request_permission")
+        }),
+        "acp-tool-free session must never emit tool_call, tool_call_update, or session/request_permission: {:?}",
+        confirm_notifs
+    );
+
+    // 2. Send an Orca Tidy-up prompt and verify normalized END MEMORY.md on its own line
+    let tidy_prompt = "Tidy-up: tidy your memory.\nWrap output with BEGIN MEMORY.md and END MEMORY.md.";
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": tidy_prompt }]
+        }
+    }));
+    let (tidy_notifs, tidy_resp) = client.read_until_id(4);
+    assert_eq!(tidy_resp["result"]["stopReason"], "end_turn");
+    assert!(
+        tidy_notifs.iter().all(|n| {
+            let su = n.pointer("/params/update/sessionUpdate").and_then(|v| v.as_str());
+            su != Some("tool_call") && su != Some("tool_call_update")
+        }),
+        "Tidy-up turn must never emit tool_call notifications: {:?}",
+        tidy_notifs
+    );
+
+    let msg_chunks: Vec<&str> = tidy_notifs
+        .iter()
+        .filter(|n| n.pointer("/params/update/sessionUpdate").and_then(|v| v.as_str()) == Some("agent_message_chunk"))
+        .filter_map(|n| n.pointer("/params/update/content/text").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(
+        msg_chunks.len(),
+        1,
+        "Tidy-up turn should emit a single normalized final agent_message_chunk: {:?}",
+        msg_chunks
+    );
+    let reply = msg_chunks[0];
+    let lines: Vec<&str> = reply.lines().collect();
+    assert_eq!(
+        lines.first().copied(),
+        Some("BEGIN MEMORY.md"),
+        "expected BEGIN MEMORY.md on first line: {:?}",
+        reply
+    );
+    assert_eq!(
+        lines.last().copied(),
+        Some("END MEMORY.md"),
+        "expected END MEMORY.md strictly on its own line: {:?}",
+        reply
+    );
+
+    client.shutdown();
+}

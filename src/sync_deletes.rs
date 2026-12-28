@@ -230,6 +230,7 @@ pub fn plan_sync_deletes(
     plan
 }
 
+// Assumption: ORCA-A03 (see docs/ORCA_ASSUMPTIONS.md)
 /// Resolve Orca's authoritative local session SQLite database path.
 /// Priority: explicit override -> `GEMINI_WEB_ACP_ORCA_DB` env var -> `%APPDATA%\orca\agent-session-domain.db`.
 pub fn resolve_orca_db_path(explicit: Option<&Path>) -> Option<PathBuf> {

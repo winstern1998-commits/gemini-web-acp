@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
+// Assumption: ORCA-A04 (see docs/ORCA_ASSUMPTIONS.md)
 /// Mobile-safe target ceiling for static raster images (~2.38 MiB), safely below
 /// Orca Mobile's ~2.997 MiB (`3,142,570` B) `files.readChatImage` raw binary cap.
 pub const MOBILE_SAFE_STATIC_IMAGE_BYTES: usize = 2_500_000;

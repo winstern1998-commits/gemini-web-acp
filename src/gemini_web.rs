@@ -532,6 +532,43 @@ impl GeminiWebManager {
         model: ModelChoice,
         session_mode: SessionMode,
         existing_conversation_url: Option<&str>,
+        cancel_rx: watch::Receiver<bool>,
+        on_event: F,
+        on_conversation_url: U,
+        on_confirmation: P,
+    ) -> Result<PromptRunResult, GeminiError>
+    where
+        F: FnMut(CaptureEvent),
+        U: FnMut(String),
+        P: FnMut(ConfirmationCard, watch::Receiver<bool>) -> PFut,
+        PFut: Future<Output = PermissionDecision>,
+    {
+        self.run_prompt_with_delivery_mode(
+            session_id,
+            prompt_text,
+            image_paths,
+            model,
+            session_mode,
+            existing_conversation_url,
+            self.delivery_mode,
+            cancel_rx,
+            on_event,
+            on_conversation_url,
+            on_confirmation,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_prompt_with_delivery_mode<F, U, P, PFut>(
+        &self,
+        session_id: &str,
+        prompt_text: &str,
+        image_paths: &[String],
+        model: ModelChoice,
+        session_mode: SessionMode,
+        existing_conversation_url: Option<&str>,
+        delivery_mode: DeliveryMode,
         mut cancel_rx: watch::Receiver<bool>,
         mut on_event: F,
         mut on_conversation_url: U,
@@ -603,7 +640,7 @@ impl GeminiWebManager {
         drop(setup_lock);
 
         // Poll two-phase DOM state machine
-        let mut machine = ResponseCaptureMachine::new(self.delivery_mode);
+        let mut machine = ResponseCaptureMachine::new(delivery_mode);
         let mut captured_url = existing_conversation_url.map(|s| s.to_string());
         let mut timeout_tracker = TurnTimeoutTracker::new(
             std::time::Instant::now(),

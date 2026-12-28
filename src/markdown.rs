@@ -13,6 +13,7 @@ struct Element {
     children: Vec<Node>,
 }
 
+// Assumption: GEMINI-A01 (see docs/ORCA_ASSUMPTIONS.md)
 /// Convert Gemini Web response HTML into clean Markdown.
 /// Preserves headings, fenced code blocks with language tags, inline code,
 /// lists (nested ul/ol), links, GFM tables, blockquotes, and emphasis.

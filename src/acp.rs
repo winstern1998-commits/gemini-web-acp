@@ -13,7 +13,10 @@ use crate::selectors::SelectorsConfig;
 use crate::session::{now_secs, SessionStore, TurnRecord};
 use crate::skills_index::{discover_skills_with_bot, DEFAULT_MAX_SKILLS};
 use crate::state_machine::{CaptureEvent, ConfirmationCard, PermissionDecision};
-use crate::workspace_context::{OrcaHostEnv, WorkspaceContextsConfig};
+use crate::workspace_context::{
+    is_orca_tidy_up_prompt, is_orca_tool_free_cwd, looks_like_orca_tidy_up_reply,
+    normalize_orca_tidy_up_reply, OrcaHostEnv, WorkspaceContextsConfig,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -756,12 +759,20 @@ impl AcpServer {
                     }
                 }
 
+                // Assumption: ORCA-A01 (see docs/ORCA_ASSUMPTIONS.md)
+                // Orca `acp-tool-free` runs forbid tool calls and benefit from lightweight Chat mode.
+                let initial_session_mode = if is_orca_tool_free_cwd(Path::new(&cwd)) {
+                    SessionMode::Chat
+                } else {
+                    self.config.default_session_mode
+                };
+
                 let created = {
                     let store = self.store.lock().await;
                     store.create_with_mode_and_orca_id(
                         cwd,
                         self.config.default_model,
-                        self.config.default_session_mode,
+                        initial_session_mode,
                         self.orca_host_env.agent_session_id.clone(),
                     )
                 };
@@ -1108,43 +1119,60 @@ impl AcpServer {
             }
         };
 
+        // Assumption: ORCA-A01 (see docs/ORCA_ASSUMPTIONS.md)
+        let is_tool_free = is_orca_tool_free_cwd(Path::new(&rec.cwd));
+        // Assumption: ORCA-A02 (see docs/ORCA_ASSUMPTIONS.md)
+        let is_tidy_up_prompt = is_orca_tidy_up_prompt(&payload.text);
+        let buffer_for_tidy_up = is_tidy_up_prompt || is_tool_free;
+
         // Only attempt first-turn injection if context wasn't already injected AND either:
         // - this is a brand-new session (empty history & no conversation_url), OR
         // - a previous Turn 1 skipped host-env injection (e.g. slash command) and explicitly deferred it.
         // Legacy pre-v0.3 resumed sessions (history non-empty or conversation_url set with context_deferred=false)
         // will NOT receive a surprise Turn-1 injection.
-        let needs_first_turn_context = !rec.context_injected
+        // Always skip host-env/Bridge injection for `acp-tool-free` and Orca Tidy-up runs.
+        let needs_first_turn_context = !is_tool_free
+            && !is_tidy_up_prompt
+            && !rec.context_injected
             && (rec.context_deferred
                 || (rec.history.is_empty() && rec.conversation_url.is_none()));
-        let composed = match &self.workspace_contexts {
-            Some(wc) => {
-                let skills_index = if needs_first_turn_context {
-                    wc.resolve_for_cwd(&rec.cwd)
-                        .filter(|r| r.inject_skills_index)
-                        .map(|r| {
-                            discover_skills_with_bot(
-                                Some(Path::new(&rec.cwd)),
-                                r.bot_mode,
-                                DEFAULT_MAX_SKILLS,
-                            )
-                        })
-                } else {
-                    None
-                };
-                wc.compose_prompt_with_skills(
-                    &rec.cwd,
-                    &payload.text,
-                    needs_first_turn_context,
-                    !payload.images.is_empty(),
-                    &self.orca_host_env,
-                    skills_index.as_ref(),
-                )
-            }
-            None => crate::workspace_context::ComposedPrompt {
+        let composed = if is_tool_free || is_tidy_up_prompt {
+            crate::workspace_context::ComposedPrompt {
                 effective_text: payload.text.clone(),
                 injected_first_turn_context: false,
                 injected_per_turn_prefix: false,
-            },
+            }
+        } else {
+            match &self.workspace_contexts {
+                Some(wc) => {
+                    let skills_index = if needs_first_turn_context {
+                        wc.resolve_for_cwd(&rec.cwd)
+                            .filter(|r| r.inject_skills_index)
+                            .map(|r| {
+                                discover_skills_with_bot(
+                                    Some(Path::new(&rec.cwd)),
+                                    r.bot_mode,
+                                    DEFAULT_MAX_SKILLS,
+                                )
+                            })
+                    } else {
+                        None
+                    };
+                    wc.compose_prompt_with_skills(
+                        &rec.cwd,
+                        &payload.text,
+                        needs_first_turn_context,
+                        !payload.images.is_empty(),
+                        &self.orca_host_env,
+                        skills_index.as_ref(),
+                    )
+                }
+                None => crate::workspace_context::ComposedPrompt {
+                    effective_text: payload.text.clone(),
+                    injected_first_turn_context: false,
+                    injected_per_turn_prefix: false,
+                },
+            }
         };
         let injected_first_turn_context = composed.injected_first_turn_context;
         let effective_text = composed.effective_text;
@@ -1159,8 +1187,16 @@ impl AcpServer {
                 text: effective_text.clone(),
                 images: payload.images.clone(),
             };
-            self.run_mock_prompt(&rec.session_id, &mock_payload, rec.model, cancel_rx)
-                .await
+            self.run_mock_prompt(
+                &rec.session_id,
+                &mock_payload,
+                rec.model,
+                is_tool_free,
+                is_tidy_up_prompt,
+                buffer_for_tidy_up,
+                cancel_rx,
+            )
+            .await
         } else if let Some(web) = &self.web {
             let materialized = if payload.images.is_empty() {
                 None
@@ -1190,14 +1226,24 @@ impl AcpServer {
                 Arc::new(Mutex::new(Vec::new()));
             let active_tool_calls_for_perm = Arc::clone(&active_tool_calls);
 
+            // Assumption: ORCA-A02 (see docs/ORCA_ASSUMPTIONS.md)
+            // Buffer Tidy-up / `acp-tool-free` turns in Final mode so marker normalization runs once
+            // on the complete reply with zero streaming chunk-boundary races.
+            let effective_delivery_mode = if buffer_for_tidy_up {
+                DeliveryMode::Final
+            } else {
+                self.config.delivery_mode
+            };
+
             let res = web
-                .run_prompt(
+                .run_prompt_with_delivery_mode(
                     &rec.session_id,
                     &effective_text,
                     &image_paths,
                     rec.model,
                     rec.session_mode,
                     rec.conversation_url.as_deref(),
+                    effective_delivery_mode,
                     cancel_rx,
                     move |ev| match ev {
                         CaptureEvent::ThoughtChunk(text) => {
@@ -1208,11 +1254,13 @@ impl AcpServer {
                             );
                         }
                         CaptureEvent::MessageChunk(text) => {
-                            server_for_events.send_session_update(
-                                &sid_for_events,
-                                "agent_message_chunk",
-                                &text,
-                            );
+                            if !buffer_for_tidy_up {
+                                server_for_events.send_session_update(
+                                    &sid_for_events,
+                                    "agent_message_chunk",
+                                    &text,
+                                );
+                            }
                         }
                         CaptureEvent::MediaAttachment {
                             id,
@@ -1220,13 +1268,21 @@ impl AcpServer {
                             mime_type,
                             base64_data,
                         } => {
-                            server_for_events.send_media_attachment(
-                                &sid_for_events,
-                                &id,
-                                &title,
-                                &mime_type,
-                                &base64_data,
-                            );
+                            // Assumption: ORCA-A01 (see docs/ORCA_ASSUMPTIONS.md)
+                            if is_tool_free {
+                                eprintln!(
+                                    "[gemini-web-acp] suppressing MediaAttachment tool_call '{}' in acp-tool-free session '{}'",
+                                    id, sid_for_events
+                                );
+                            } else {
+                                server_for_events.send_media_attachment(
+                                    &sid_for_events,
+                                    &id,
+                                    &title,
+                                    &mime_type,
+                                    &base64_data,
+                                );
+                            }
                         }
                     },
                     move |new_url| {
@@ -1278,6 +1334,15 @@ impl AcpServer {
                         let sid = sid_for_perm.clone();
                         let active_calls = Arc::clone(&active_tool_calls_for_perm);
                         async move {
+                            // Assumption: ORCA-A01 (see docs/ORCA_ASSUMPTIONS.md)
+                            // Never emit `tool_call` / `session/request_permission` inside `acp-tool-free`.
+                            if is_tool_free {
+                                eprintln!(
+                                    "[gemini-web-acp] suppressing confirmation tool_call '{}' in acp-tool-free session '{}'",
+                                    card.title, sid
+                                );
+                                return PermissionDecision::Cancel;
+                            }
                             // Close any earlier in-progress confirmation tool call before opening a new one
                             {
                                 let mut calls = active_calls.lock().await;
@@ -1408,7 +1473,21 @@ impl AcpServer {
         };
 
         match outcome {
-            Ok(result) => {
+            Ok(mut result) => {
+                // Assumption: ORCA-A02 (see docs/ORCA_ASSUMPTIONS.md)
+                let should_normalize_tidy_up = is_tidy_up_prompt
+                    || (is_tool_free && looks_like_orca_tidy_up_reply(&result.full_markdown));
+                if should_normalize_tidy_up {
+                    result.full_markdown = normalize_orca_tidy_up_reply(&result.full_markdown);
+                }
+                if buffer_for_tidy_up && !result.full_markdown.is_empty() {
+                    self.send_session_update(
+                        &rec.session_id,
+                        "agent_message_chunk",
+                        &result.full_markdown,
+                    );
+                }
+
                 let updated_rec = {
                     let store = self.store.lock().await;
                     match store.update(&session_id, |r| {
@@ -1532,11 +1611,15 @@ impl AcpServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_mock_prompt(
         &self,
         session_id: &str,
         payload: &PromptPayload,
         model: ModelChoice,
+        is_tool_free: bool,
+        is_tidy_up_prompt: bool,
+        buffer_for_tidy_up: bool,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<crate::gemini_web::PromptRunResult, GeminiError> {
         let delay_ms: u64 = std::env::var("GEMINI_WEB_ACP_MOCK_DELAY_MS")
@@ -1564,7 +1647,8 @@ impl AcpServer {
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
 
-        if trigger_mock_confirm {
+        // Assumption: ORCA-A01 (see docs/ORCA_ASSUMPTIONS.md)
+        if trigger_mock_confirm && !is_tool_free {
             return self
                 .run_mock_confirmation_prompt(
                     session_id,
@@ -1574,6 +1658,35 @@ impl AcpServer {
                     cancel_rx,
                 )
                 .await;
+        }
+
+        if is_tidy_up_prompt {
+            let thoughts = vec![format!(
+                "Tidying memory with {}...",
+                model.display_name()
+            )];
+            for step in &thoughts {
+                if *cancel_rx.borrow() {
+                    return Err(GeminiError::Cancelled);
+                }
+                self.send_session_update(
+                    session_id,
+                    "agent_thought_chunk",
+                    &format!("{}\n", step),
+                );
+                if sleep_or_cancel(delay_ms, &mut cancel_rx).await {
+                    return Err(GeminiError::Cancelled);
+                }
+            }
+            let raw_markdown =
+                "BEGIN MEMORY.md\n# Memory\n\n- 2026-12-28 Mock tidy-up entry. END MEMORY.md"
+                    .to_string();
+            let short_id: String = session_id.chars().take(8).collect();
+            return Ok(crate::gemini_web::PromptRunResult {
+                full_markdown: raw_markdown,
+                thoughts,
+                conversation_url: Some(format!("https://gemini.google.com/app/mock-{}", short_id)),
+            });
         }
 
         let thoughts = vec![
@@ -1622,23 +1735,25 @@ impl AcpServer {
 
         let full_markdown = chunks.concat();
 
-        match self.config.delivery_mode {
-            DeliveryMode::Stream => {
-                for chunk in &chunks {
-                    if *cancel_rx.borrow() {
-                        return Err(GeminiError::Cancelled);
-                    }
-                    self.send_session_update(session_id, "agent_message_chunk", chunk);
-                    if sleep_or_cancel(delay_ms, &mut cancel_rx).await {
-                        return Err(GeminiError::Cancelled);
+        if !buffer_for_tidy_up {
+            match self.config.delivery_mode {
+                DeliveryMode::Stream => {
+                    for chunk in &chunks {
+                        if *cancel_rx.borrow() {
+                            return Err(GeminiError::Cancelled);
+                        }
+                        self.send_session_update(session_id, "agent_message_chunk", chunk);
+                        if sleep_or_cancel(delay_ms, &mut cancel_rx).await {
+                            return Err(GeminiError::Cancelled);
+                        }
                     }
                 }
-            }
-            DeliveryMode::Final => {
-                if sleep_or_cancel(delay_ms * 2, &mut cancel_rx).await {
-                    return Err(GeminiError::Cancelled);
+                DeliveryMode::Final => {
+                    if sleep_or_cancel(delay_ms * 2, &mut cancel_rx).await {
+                        return Err(GeminiError::Cancelled);
+                    }
+                    self.send_session_update(session_id, "agent_message_chunk", &full_markdown);
                 }
-                self.send_session_update(session_id, "agent_message_chunk", &full_markdown);
             }
         }
 
@@ -2357,6 +2472,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+// Assumption: ORCA-A04 (see docs/ORCA_ASSUMPTIONS.md)
 /// Build the initial ACP `session/update` `tool_call` notification for an oversized
 /// animated image attachment (stored by Orca into `agent-session-attachments`).
 pub fn build_media_attachment_tool_call_notification(

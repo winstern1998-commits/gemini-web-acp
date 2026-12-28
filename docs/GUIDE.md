@@ -1,6 +1,6 @@
 # gemini-web-acp 详细配置与运维指南
 
-本文档收录 `gemini-web-acp` 的环境变量、持久化配置、DOM 选择器覆写、Orca 宿主上下文规则、删除同步机制与排障方法。快速入门请参见仓库根目录 [README.md](../README.md)。
+本文档收录 `gemini-web-acp` 的环境变量、持久化配置、DOM 选择器覆写、Orca 宿主上下文规则、删除同步机制与排障方法。快速入门请参见仓库根目录 [README.md](../README.md)；所有隐式上游 Orca / Gemini Web 约定与代码锚点请参见 [上游假设登记表（ORCA_ASSUMPTIONS.md）](ORCA_ASSUMPTIONS.md)。
 
 ## 1. 启动参数与环境变量完整参考
 

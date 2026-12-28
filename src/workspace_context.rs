@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PER_TURN_PREFIX: &str = "@Http Only Sandbox Bridge";
 
+// Assumption: ORCA-A05 (see docs/ORCA_ASSUMPTIONS.md)
 /// Strict allowlist of non-sensitive Orca host process environment variables.
 /// NEVER reads arbitrary `std::env::vars()`, `ORCA_AGENT_SESSION_SPAWN_TOKEN`,
 /// `ORCA_AGENT_SESSION_TOOL_TOKEN`, `ORCA_AGENT_LAUNCH_TOKEN`,
@@ -141,6 +142,7 @@ pub struct ComposedPrompt {
     pub injected_per_turn_prefix: bool,
 }
 
+// Assumption: ORCA-A05 (see docs/ORCA_ASSUMPTIONS.md)
 /// Detect whether `cwd` is an Orca Bot workspace:
 /// 1. Path matches `/.orca/bots/<name>` (slash-normalized, case-insensitive on Windows), OR
 /// 2. Directory contains both `bot.json` and `SOUL.md` (read-only existence check; never reads secrets).
@@ -160,6 +162,274 @@ pub fn is_orca_bot_workspace(cwd: &str) -> bool {
     }
     let dir = Path::new(trimmed);
     dir.join("bot.json").is_file() && dir.join("SOUL.md").is_file()
+}
+
+// Assumption: ORCA-A01 (see docs/ORCA_ASSUMPTIONS.md)
+/// Detect whether `cwd` belongs to an Orca `acp-tool-free` isolated run directory
+/// (e.g. `.../acp-tool-free/run-xxxxxx`). Works identically on Windows and POSIX paths.
+pub fn is_orca_tool_free_cwd(cwd: &Path) -> bool {
+    let raw = cwd.to_string_lossy();
+    raw.split(['/', '\\'])
+        .any(|seg| seg.eq_ignore_ascii_case("acp-tool-free"))
+}
+
+// Assumption: ORCA-A02 (see docs/ORCA_ASSUMPTIONS.md)
+/// Detect Orca's Memory Tidy-up maintenance prompt.
+pub fn is_orca_tidy_up_prompt(prompt: &str) -> bool {
+    let trimmed = prompt.trim_start_matches('\u{feff}').trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("tidy-up: tidy your memory") {
+        return false;
+    }
+    trimmed.contains("BEGIN MEMORY.md") && trimmed.contains("END MEMORY.md")
+}
+
+// Assumption: ORCA-A02 (see docs/ORCA_ASSUMPTIONS.md)
+/// Heuristic check for whether a reply inside an `acp-tool-free` run contains
+/// Orca Memory Tidy-up protocol markers.
+pub fn looks_like_orca_tidy_up_reply(text: &str) -> bool {
+    text.contains("BEGIN MEMORY.md")
+        || text.contains("END MEMORY.md")
+        || text.contains("MEMORY.md unchanged")
+        || text.contains("BEGIN REPLACED")
+        || text.contains("END REPLACED")
+}
+
+// Assumption: ORCA-A02 (see docs/ORCA_ASSUMPTIONS.md)
+/// Normalize an Orca Memory Tidy-up reply so protocol markers (`BEGIN <target>`,
+/// `END <target>`, and `MEMORY.md unchanged`) always appear cleanly on their own lines:
+/// 1. Unwraps a single outer fenced code block (e.g. ```` ```markdown ... ``` ````).
+/// 2. Preserves `MEMORY.md unchanged` cleanly (stripping accidental bold/backticks/fence).
+/// 3. Strips Markdown emphasis/backtick wrappers around protocol markers.
+/// 4. Splits glued `BEGIN <target> <content>`, `<content> END <target>`, and
+///    `END <target> BEGIN <next_target>` onto separate lines.
+pub fn normalize_orca_tidy_up_reply(text: &str) -> String {
+    let normalized_newlines = text.replace("\r\n", "\n").replace('\r', "\n");
+    let unwrapped = unwrap_single_outer_code_fence(&normalized_newlines);
+
+    if strip_emphasis_wrappers(unwrapped.trim()) == "MEMORY.md unchanged" {
+        return "MEMORY.md unchanged".to_string();
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in unwrapped.split('\n') {
+        normalize_tidy_up_line(line, &mut out_lines);
+    }
+    out_lines.join("\n")
+}
+
+fn unwrap_single_outer_code_fence(s: &str) -> &str {
+    let trimmed = s.trim();
+    let fence_char = if trimmed.starts_with("```") {
+        '`'
+    } else if trimmed.starts_with("~~~") {
+        '~'
+    } else {
+        return s;
+    };
+
+    let Some(first_nl) = trimmed.find('\n') else {
+        return s;
+    };
+    let opening = &trimmed[..first_nl];
+    let fence_len = opening.chars().take_while(|&c| c == fence_char).count();
+    if fence_len < 3 {
+        return s;
+    }
+    let info = opening[fence_len..].trim();
+    if fence_char == '`' && info.contains('`') {
+        return s;
+    }
+
+    let Some(last_nl) = trimmed.rfind('\n') else {
+        return s;
+    };
+    if last_nl <= first_nl {
+        return s;
+    }
+    let closing = trimmed[last_nl + 1..].trim();
+    if closing.len() < fence_len || !closing.chars().all(|c| c == fence_char) {
+        return s;
+    }
+
+    let interior = &trimmed[first_nl + 1..last_nl];
+    for line in interior.split('\n') {
+        let lt = line.trim();
+        if lt.len() >= fence_len && lt.chars().all(|c| c == fence_char) {
+            return s;
+        }
+    }
+
+    interior
+}
+
+fn strip_emphasis_wrappers(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        let next = if let Some(inner) = trimmed.strip_prefix("**").and_then(|r| r.strip_suffix("**"))
+        {
+            inner
+        } else if let Some(inner) = trimmed.strip_prefix("__").and_then(|r| r.strip_suffix("__")) {
+            inner
+        } else if let Some(inner) = trimmed.strip_prefix('`').and_then(|r| r.strip_suffix('`')) {
+            inner
+        } else if let Some(inner) = trimmed.strip_prefix('*').and_then(|r| r.strip_suffix('*')) {
+            inner
+        } else if let Some(inner) = trimmed.strip_prefix('_').and_then(|r| r.strip_suffix('_')) {
+            inner
+        } else {
+            return trimmed;
+        };
+        if next.trim().is_empty() {
+            return trimmed;
+        }
+        s = next;
+    }
+}
+
+fn is_valid_tidy_up_target(target: &str) -> bool {
+    if target == "MEMORY.md" || target == "REPLACED" {
+        return true;
+    }
+    if let Some(rest) = target.strip_prefix("memory/") {
+        if let Some(slug) = rest.strip_suffix(".md") {
+            return !slug.is_empty()
+                && !slug.contains("..")
+                && slug.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+                && slug
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        }
+    }
+    false
+}
+
+fn parse_standalone_tidy_up_marker(raw: &str) -> Option<(&'static str, String)> {
+    let cleaned = strip_emphasis_wrappers(raw);
+    let (kw, rest) = if let Some(r) = cleaned.strip_prefix("BEGIN") {
+        ("BEGIN", r)
+    } else if let Some(r) = cleaned.strip_prefix("END") {
+        ("END", r)
+    } else {
+        return None;
+    };
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let target = rest.trim();
+    if target.contains(char::is_whitespace) || !is_valid_tidy_up_target(target) {
+        return None;
+    }
+    Some((kw, target.to_string()))
+}
+
+fn strip_leading_tidy_up_marker(s: &str) -> Option<(&'static str, String, &str)> {
+    let trimmed = s.trim_start();
+    for delim in ["**", "__", "`", "*", "_"] {
+        if let Some(after_open) = trimmed.strip_prefix(delim) {
+            if let Some(close_idx) = after_open.find(delim) {
+                let inner = &after_open[..close_idx];
+                let after = &after_open[close_idx + delim.len()..];
+                if after.is_empty() || after.starts_with(char::is_whitespace) {
+                    if let Some((kw, target)) = parse_standalone_tidy_up_marker(inner) {
+                        return Some((kw, target, after));
+                    }
+                }
+            }
+        }
+    }
+
+    let (kw, after_kw) = if let Some(r) = trimmed.strip_prefix("BEGIN") {
+        ("BEGIN", r)
+    } else if let Some(r) = trimmed.strip_prefix("END") {
+        ("END", r)
+    } else {
+        return None;
+    };
+    if !after_kw.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after_ws = after_kw.trim_start();
+    let end_idx = after_ws
+        .find(char::is_whitespace)
+        .unwrap_or(after_ws.len());
+    let target = &after_ws[..end_idx];
+    if !is_valid_tidy_up_target(target) {
+        return None;
+    }
+    let rest = &after_ws[end_idx..];
+    Some((kw, target.to_string(), rest))
+}
+
+fn split_inline_end_then_begin(line: &str) -> Option<(&str, String, &str)> {
+    let mut prev_ws = true;
+    for (idx, ch) in line.char_indices() {
+        if prev_ws && !ch.is_whitespace() {
+            if let Some(("END", target, rest)) = strip_leading_tidy_up_marker(&line[idx..]) {
+                if rest.starts_with(char::is_whitespace) {
+                    let next_trimmed = rest.trim_start();
+                    if let Some(("BEGIN", _, _)) = strip_leading_tidy_up_marker(next_trimmed) {
+                        return Some((&line[..idx], format!("END {}", target), next_trimmed));
+                    }
+                }
+            }
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    None
+}
+
+fn strip_trailing_end_marker(line: &str) -> Option<(&str, String)> {
+    let trimmed_end = line.trim_end();
+    let mut prev_ws = false;
+    for (idx, ch) in trimmed_end.char_indices() {
+        if idx > 0 && prev_ws && !ch.is_whitespace() {
+            if let Some(("END", target)) = parse_standalone_tidy_up_marker(&trimmed_end[idx..]) {
+                return Some((&trimmed_end[..idx], format!("END {}", target)));
+            }
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    None
+}
+
+fn normalize_tidy_up_line(line: &str, out: &mut Vec<String>) {
+    if let Some((kw, target)) = parse_standalone_tidy_up_marker(line.trim()) {
+        out.push(format!("{} {}", kw, target));
+        return;
+    }
+
+    if let Some((kw, target, rest)) = strip_leading_tidy_up_marker(line) {
+        out.push(format!("{} {}", kw, target));
+        let rest_trimmed = rest.trim_start();
+        if !rest_trimmed.is_empty() {
+            normalize_tidy_up_line(rest_trimmed, out);
+        }
+        return;
+    }
+
+    if let Some((before, end_marker, after)) = split_inline_end_then_begin(line) {
+        let before_trimmed = before.trim_end();
+        if !before_trimmed.is_empty() {
+            out.push(before_trimmed.to_string());
+        }
+        out.push(end_marker);
+        if !after.is_empty() {
+            normalize_tidy_up_line(after, out);
+        }
+        return;
+    }
+
+    if let Some((before, end_marker)) = strip_trailing_end_marker(line) {
+        let before_trimmed = before.trim_end();
+        if !before_trimmed.is_empty() {
+            out.push(before_trimmed.to_string());
+        }
+        out.push(end_marker);
+        return;
+    }
+
+    out.push(line.to_string());
 }
 
 impl WorkspaceContextsConfig {
@@ -357,6 +627,11 @@ impl WorkspaceContextsConfig {
     /// Any field left `None` in a more specific layer inherits from the lower layer;
     /// an explicit empty string `""` disables that field.
     pub fn resolve_for_cwd(&self, cwd: &str) -> Option<ResolvedWorkspaceContext> {
+        // Assumption: ORCA-A01 (see docs/ORCA_ASSUMPTIONS.md)
+        // Never inject Bridge/Bot/host-env context into Orca's isolated `acp-tool-free` runs.
+        if is_orca_tool_free_cwd(Path::new(cwd.trim())) {
+            return None;
+        }
         let matched = self.match_rule(cwd);
         let wildcard = self.wildcard_rule();
 

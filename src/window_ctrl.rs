@@ -1684,6 +1684,7 @@ pub fn resolve_show_target_from_candidates(
     }
 }
 
+// Assumption: ORCA-A03 (see docs/ORCA_ASSUMPTIONS.md)
 /// Match a `sessions.json` record for an authoritative Orca active tab:
 /// 1. Match `session_id == adopted_native_id` FIRST (handles legacy sessions where
 ///    `orca_session_id` is `null` AND cleanly disambiguates duplicate `orca_session_id` rows).
