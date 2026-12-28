@@ -2,6 +2,15 @@
 
 本文件记录 `gemini-web-acp` 各版本的主要功能与修复历史。自 `v26.1226.1` 起采用 **CalVer (`YY.(M)DD.R`)** 版本号规范（如 `26.1226.1` 表示 2026 年 12 月 26 日第 1 个发布版本）。
 
+## v26.1228.2
+
+- **恢复 Gemini Web 吞掉的 `memory/<topic>.md` 占位符（`normalize_orca_tidy_up_reply`）**：
+  - 在 `normalize_orca_tidy_up_reply` 中自动还原被 Gemini Web 误当未知 HTML 标签剥离的 `memory/<topic>.md`（`memory/.md`）占位符，避免在 Orca 记忆整理中产生误导性标题行 diff。
+- **Orca Tidy-up 隐藏新增行上限守卫（`augment_orca_tidy_up_prompt`）**：
+  - 通过 `augment_orca_tidy_up_prompt` 在 Orca Tidy-up 提示词末尾追加精简的单行格式与行数预算提醒，主动规避 Orca 隐藏的 `added <= removed + 6`（`tidyUpTooManyAdded`）校验上限。
+- **更新上游契约假设文档（`docs/ORCA_ASSUMPTIONS.md`）**：
+  - 补充更新 `ORCA-A02` 与 `GEMINI-A01` 条目以记录上述占位符剥离与新增行预算约束。
+
 ## v26.1228.1
 
 - **Orca `acp-tool-free` 无工具工作区兼容**：
