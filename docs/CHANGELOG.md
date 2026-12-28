@@ -2,6 +2,15 @@
 
 本文件记录 `gemini-web-acp` 各版本的主要功能与修复历史。自 `v26.1226.1` 起采用 **CalVer (`YY.(M)DD.R`)** 版本号规范（如 `26.1226.1` 表示 2026 年 12 月 26 日第 1 个发布版本）。
 
+## v26.1228.1
+
+- **Orca `acp-tool-free` 无工具工作区兼容**：
+  - 自动识别 Orca `acp-tool-free` 工作区，默认切入轻量 Chat 模式（支持通过 `session/set_config_option` 覆盖），跳过宿主机环境与 MCP 桥接上下文注入，并抑制 `tool_call` 与 `MediaAttachment` 事件发送，避免破坏无工具纯文本会话契约。
+- **Orca Memory Tidy-up 缓冲终态交付与标记行边界修复（`normalize_orca_tidy_up_reply`）**：
+  - 对 Orca 记忆整理（Tidy-up）会话启用终态缓冲交付，并在输出前执行 `normalize_orca_tidy_up_reply` 恢复 `END MEMORY.md`、`END memory/<topic>.md` 与 `END REPLACED` 标记的独立行边界，兼容 CommonMark 懒续行粘连（含中文及标点边界）、外层代码块包裹以及加粗/反引号包裹的标记格式。
+- **上游契约假设登记表（`docs/ORCA_ASSUMPTIONS.md`）**：
+  - 新增 `docs/ORCA_ASSUMPTIONS.md` 集中记录全部上游 Orca 与 Gemini Web 耦合假设（`ORCA-A01`–`ORCA-A06`、`GEMINI-A01`），并在源码对应位置补充内联锚点注释及 `README.md` / `docs/GUIDE.md` 索引链接。
+
 ## v26.1227.2
 
 - **移动端兼容的静态大图 WebP 压缩（Chrome CDP Canvas）**：
