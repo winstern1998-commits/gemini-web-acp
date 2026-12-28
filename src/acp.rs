@@ -14,8 +14,9 @@ use crate::session::{now_secs, SessionStore, TurnRecord};
 use crate::skills_index::{discover_skills_with_bot, DEFAULT_MAX_SKILLS};
 use crate::state_machine::{CaptureEvent, ConfirmationCard, PermissionDecision};
 use crate::workspace_context::{
-    is_orca_tidy_up_prompt, is_orca_tool_free_cwd, looks_like_orca_tidy_up_reply,
-    normalize_orca_tidy_up_reply, OrcaHostEnv, WorkspaceContextsConfig,
+    augment_orca_tidy_up_prompt, is_orca_tidy_up_prompt, is_orca_tool_free_cwd,
+    looks_like_orca_tidy_up_reply, normalize_orca_tidy_up_reply, OrcaHostEnv,
+    WorkspaceContextsConfig,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -1137,8 +1138,14 @@ impl AcpServer {
             && (rec.context_deferred
                 || (rec.history.is_empty() && rec.conversation_url.is_none()));
         let composed = if is_tool_free || is_tidy_up_prompt {
+            // Assumption: ORCA-A02 (see docs/ORCA_ASSUMPTIONS.md)
+            let effective_text = if is_tidy_up_prompt {
+                augment_orca_tidy_up_prompt(&payload.text)
+            } else {
+                payload.text.clone()
+            };
             crate::workspace_context::ComposedPrompt {
-                effective_text: payload.text.clone(),
+                effective_text,
                 injected_first_turn_context: false,
                 injected_per_turn_prefix: false,
             }

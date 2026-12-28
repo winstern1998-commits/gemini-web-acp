@@ -1,6 +1,6 @@
 use gemini_web_acp::workspace_context::{
-    is_orca_tidy_up_prompt, is_orca_tool_free_cwd, normalize_orca_tidy_up_reply,
-    WorkspaceContextsConfig,
+    augment_orca_tidy_up_prompt, is_orca_tidy_up_prompt, is_orca_tool_free_cwd,
+    normalize_orca_tidy_up_reply, WorkspaceContextsConfig, ORCA_TIDY_UP_FORMATTING_NOTE,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -466,4 +466,82 @@ fn acp_mock_tool_free_session_allows_explicit_session_mode_override_to_task() {
     );
 
     client.shutdown();
+}
+
+#[test]
+fn normalize_restores_swallowed_memory_topic_placeholder_without_altering_valid_slugs() {
+    let input = concat!(
+        "BEGIN MEMORY.md\n",
+        "# Memory\n\n",
+        "One line per fact, newest first. Longer notes go in memory/.md.\n\n",
+        "- Release process lives in memory/release.md.\n",
+        "- Storage notes live in memory/nas-setup.md.\n",
+        "- Standalone placeholder `memory/.md` also restores.\n",
+        "- Guarded non-tokens: mymemory/.md and memory/.mdx stay untouched.\n",
+        "END MEMORY.md\n\n",
+        "BEGIN memory/release.md\n",
+        "- Tag after QA passes.\n",
+        "END memory/release.md\n\n",
+        "BEGIN memory/nas-setup.md\n",
+        "- Drive bay map.\n",
+        "END memory/nas-setup.md"
+    );
+    let expected = concat!(
+        "BEGIN MEMORY.md\n",
+        "# Memory\n\n",
+        "One line per fact, newest first. Longer notes go in memory/<topic>.md.\n\n",
+        "- Release process lives in memory/release.md.\n",
+        "- Storage notes live in memory/nas-setup.md.\n",
+        "- Standalone placeholder `memory/<topic>.md` also restores.\n",
+        "- Guarded non-tokens: mymemory/.md and memory/.mdx stay untouched.\n",
+        "END MEMORY.md\n\n",
+        "BEGIN memory/release.md\n",
+        "- Tag after QA passes.\n",
+        "END memory/release.md\n\n",
+        "BEGIN memory/nas-setup.md\n",
+        "- Drive bay map.\n",
+        "END memory/nas-setup.md"
+    );
+    assert_eq!(normalize_orca_tidy_up_reply(input), expected);
+    // Idempotent on second pass
+    assert_eq!(normalize_orca_tidy_up_reply(expected), expected);
+
+    // Also restores echoed template literals `BEGIN memory/.md` / `END memory/.md`
+    let echoed = "BEGIN memory/.md\n- Example\nEND memory/.md";
+    assert_eq!(
+        normalize_orca_tidy_up_reply(echoed),
+        "BEGIN memory/<topic>.md\n- Example\nEND memory/<topic>.md"
+    );
+}
+
+#[test]
+fn augment_orca_tidy_up_prompt_appends_cap_reminder_only_for_tidy_up() {
+    let tidy_prompt = concat!(
+        "Tidy-up: tidy your memory files.\n\n",
+        "Reply with:\n",
+        "BEGIN MEMORY.md\n",
+        "...\n",
+        "END MEMORY.md\n"
+    );
+    let augmented = augment_orca_tidy_up_prompt(tidy_prompt);
+    assert!(augmented.starts_with(tidy_prompt.trim_end()));
+    assert!(augmented.ends_with(ORCA_TIDY_UP_FORMATTING_NOTE));
+    assert!(augmented.contains("at most 6"));
+    assert!(augmented.contains("memory/<topic>.md"));
+    assert!(is_orca_tidy_up_prompt(&augmented));
+    // Idempotent if called twice
+    assert_eq!(augment_orca_tidy_up_prompt(&augmented), augmented);
+
+    // Strict no-op on non-Tidy-up prompts (normal chat and acp-tool-free chat naming)
+    let normal_chat = "Help me refactor this Rust function.";
+    assert_eq!(augment_orca_tidy_up_prompt(normal_chat), normal_chat);
+
+    let chat_naming = "Generate a concise 3-5 word title for this conversation.";
+    assert_eq!(augment_orca_tidy_up_prompt(chat_naming), chat_naming);
+
+    let mentions_markers = "Explain what BEGIN MEMORY.md and END MEMORY.md mean.";
+    assert_eq!(
+        augment_orca_tidy_up_prompt(mentions_markers),
+        mentions_markers
+    );
 }

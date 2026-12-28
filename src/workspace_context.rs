@@ -185,6 +185,24 @@ pub fn is_orca_tidy_up_prompt(prompt: &str) -> bool {
 }
 
 // Assumption: ORCA-A02 (see docs/ORCA_ASSUMPTIONS.md)
+/// Concise formatting and net-added-line budget reminder appended to Orca Memory Tidy-up prompts.
+pub const ORCA_TIDY_UP_FORMATTING_NOTE: &str = "[Formatting note: Keep new net added lines in MEMORY.md to at most 6 per run (Orca rejects runs adding more than removed+6 lines), preserve the exact header line including memory/<topic>.md, and leave a blank line before every END marker.]";
+
+// Assumption: ORCA-A02 (see docs/ORCA_ASSUMPTIONS.md)
+/// Append a concise formatting/budget reminder to Orca Memory Tidy-up prompts to guard
+/// Orca's hidden `added.length <= removed.length + 6` (`tidyUpTooManyAdded`) validation cap
+/// and Gemini Web CommonMark quirks. Strict no-op on non-Tidy-up prompts.
+pub fn augment_orca_tidy_up_prompt(prompt: &str) -> String {
+    if !is_orca_tidy_up_prompt(prompt) {
+        return prompt.to_string();
+    }
+    if prompt.contains(ORCA_TIDY_UP_FORMATTING_NOTE) {
+        return prompt.to_string();
+    }
+    format!("{}\n\n{}", prompt.trim_end(), ORCA_TIDY_UP_FORMATTING_NOTE)
+}
+
+// Assumption: ORCA-A02 (see docs/ORCA_ASSUMPTIONS.md)
 /// Heuristic check for whether a reply inside an `acp-tool-free` run contains
 /// Orca Memory Tidy-up protocol markers.
 pub fn looks_like_orca_tidy_up_reply(text: &str) -> bool {
@@ -203,6 +221,8 @@ pub fn looks_like_orca_tidy_up_reply(text: &str) -> bool {
 /// 3. Strips Markdown emphasis/backtick wrappers around protocol markers.
 /// 4. Splits glued `BEGIN <target> <content>`, `<content> END <target>`, and
 ///    `END <target> BEGIN <next_target>` onto separate lines.
+/// 5. Restores swallowed `memory/.md` -> `memory/<topic>.md` placeholders stripped by
+///    Gemini Web's HTML renderer (`GEMINI-A01`).
 pub fn normalize_orca_tidy_up_reply(text: &str) -> String {
     let normalized_newlines = text.replace("\r\n", "\n").replace('\r', "\n");
     let unwrapped = unwrap_single_outer_code_fence(&normalized_newlines);
@@ -215,7 +235,50 @@ pub fn normalize_orca_tidy_up_reply(text: &str) -> String {
     for line in unwrapped.split('\n') {
         normalize_tidy_up_line(line, &mut out_lines);
     }
+    for line in &mut out_lines {
+        if line.contains("memory/.md") {
+            *line = restore_swallowed_topic_placeholder(line);
+        }
+    }
     out_lines.join("\n")
+}
+
+// Assumption: GEMINI-A01 (see docs/ORCA_ASSUMPTIONS.md)
+/// Restore `memory/.md` -> `memory/<topic>.md` when Gemini Web's Markdown-to-DOM
+/// renderer strips the unescaped `<topic>` HTML-like placeholder from Orca's
+/// default `MEMORY.md` header (`Longer notes go in memory/<topic>.md.`) or echoed
+/// template literals (`BEGIN memory/.md` / `END memory/.md`).
+/// Never alters valid topic paths such as `memory/nas.md` or `memory/release.md`.
+fn restore_swallowed_topic_placeholder(line: &str) -> String {
+    const NEEDLE: &str = "memory/.md";
+    const REPLACEMENT: &str = "memory/<topic>.md";
+    if !line.contains(NEEDLE) {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len() + 16);
+    let mut rest = line;
+    let mut prev_char: Option<char> = None;
+    while let Some(idx) = rest.find(NEEDLE) {
+        let prefix = &rest[..idx];
+        out.push_str(prefix);
+        if let Some(ch) = prefix.chars().next_back() {
+            prev_char = Some(ch);
+        }
+        let after = &rest[idx + NEEDLE.len()..];
+        let next_char = after.chars().next();
+        let left_ok =
+            prev_char.map_or(true, |c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+        let right_ok = next_char.map_or(true, |c| !c.is_ascii_alphanumeric() && c != '_');
+        if left_ok && right_ok {
+            out.push_str(REPLACEMENT);
+        } else {
+            out.push_str(NEEDLE);
+        }
+        prev_char = Some('d');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn unwrap_single_outer_code_fence(s: &str) -> &str {

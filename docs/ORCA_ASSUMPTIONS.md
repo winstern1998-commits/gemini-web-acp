@@ -9,12 +9,12 @@ Whenever a feature or compatibility workaround depends on an undocumented or ver
 | ID | Upstream Component | Verified Scope | Primary Code Anchors | Failure Mode on Drift |
 | --- | --- | --- | --- | --- |
 | `ORCA-A01` | Orca `acp-tool-free` runner | Desktop/Mobile background tool-free ACP runs | `src/workspace_context.rs`, `src/acp.rs` | Run aborted by Orca `toolFree` guard on `tool_call` / `tool_call_update`; wasted Task quota |
-| `ORCA-A02` | Orca Memory Tidy-up parser | Background memory consolidation prompt & reply parser | `src/workspace_context.rs`, `src/acp.rs` | `tidyUpNoDraft` (`null` parsed draft) when `BEGIN`/`END` markers are glued or wrapped |
+| `ORCA-A02` | Orca Memory Tidy-up parser & validator | Background memory consolidation prompt, reply parser & `+6` line cap | `src/workspace_context.rs`, `src/acp.rs` | `tidyUpNoDraft` (`null` parsed draft) or `tidyUpTooManyAdded` (`added.length > removed.length + 6`) |
 | `ORCA-A03` | Orca SQLite persistence | `profile-state.db` & `agent-session-domain.db` schemas | `src/sync_deletes.rs`, `src/window_ctrl.rs` | `show-chrome` active-tab miss; `watch-deletes` / `sync-deletes` fails closed (skips cleanup) |
 | `ORCA-A04` | Orca Mobile & Desktop image pipeline | `files.readChatImage` (~2.997 MiB) & `agent-session-attachments` (10 MiB) | `src/media_cache.rs`, `src/acp.rs` | Mobile image load error (>4 MiB JSON-RPC frame) or broken oversized animated GIF/WebP |
 | `ORCA-A05` | Orca Host Env & Bot Workspace | `ORCA_AGENT_SESSION_ID` env vars & `.orca/bots/<name>` layout | `src/workspace_context.rs` | Missing session ID in Bridge CLI calls; Bot mode not auto-detected |
 | `ORCA-A06` | Orca Plugin Host & CLI contract | `orca-plugin/orca-plugin.json` & `show-chrome --worktree` | `orca-plugin/orca-plugin.json`, `orca-plugin/src/worker.ts`, `src/cli.rs` | Plugin fails `orca plugin validate` or toolbar action cannot resolve active worktree tab |
-| `GEMINI-A01` | Gemini Web DOM & CommonMark | Lazy list continuation, HTML tag structure, CSS selectors | `src/markdown.rs`, `src/selectors.rs`, `selectors.json` | Soft newlines collapsed before `END ...`; selector miss during prompt/response capture |
+| `GEMINI-A01` | Gemini Web DOM & CommonMark | Lazy list continuation, `<topic>` tag stripping, HTML tag structure, CSS selectors | `src/markdown.rs`, `src/workspace_context.rs`, `src/selectors.rs`, `selectors.json` | Soft newlines collapsed before `END ...`; `<topic>` stripped (`memory/.md`); selector miss during capture |
 
 ---
 
@@ -39,21 +39,23 @@ Whenever a feature or compatibility workaround depends on an undocumented or ver
 
 ---
 
-### ORCA-A02 — Orca Memory Tidy-up Prompt Prefix & Strict Line-by-Line Block Parser
+### ORCA-A02 — Orca Memory Tidy-up Prompt Prefix, Strict Line-by-Line Block Parser & `+6` Added-Line Cap
 
 - **ID**: `ORCA-A02`
-- **Upstream Component & Verified Scope**: Orca Memory maintenance (Tidy-up) prompt template and reply parser.
+- **Upstream Component & Verified Scope**: Orca Memory maintenance (Tidy-up) prompt template, reply parser, and diff validator.
 - **Exact Implicit Premise**:
   1. Orca's Tidy-up prompt begins with `Tidy-up: tidy your memory` and instructs the model to emit plain-text blocks delimited by `BEGIN <target>` and `END <target>` (targets: `MEMORY.md`, `memory/<topic>.md`, `REPLACED`) or the literal sentinel `MEMORY.md unchanged`.
   2. Orca's parser matches closing markers strictly by full line (`line.trim() === "END " + name`) and only parses the final assembled assistant reply after `session/prompt` completes.
-  3. Because Gemini Web's CommonMark renderer can fold `END MEMORY.md` onto the tail of the preceding list item (see `GEMINI-A01`), or wrap markers in Markdown emphasis/code fences, Tidy-up turns must buffer in `DeliveryMode::Final` and run `normalize_orca_tidy_up_reply` before emitting a single clean `agent_message_chunk`.
+  3. Orca's Tidy-up validator enforces an undocumented net-added-lines cap: `added.length <= removed.length + 6` (rejecting drafts exceeding this bound with `tidyUpTooManyAdded`, even though Orca's own prompt does not mention the `+6` limit). Because a mutated header line (`memory/<topic>.md` -> `memory/.md`, see `GEMINI-A01`) counts as 1 spurious added line, adding 6 facts on a fresh bot becomes `1 + 6 = 7 > 6` and fails.
+  4. Because Gemini Web's CommonMark renderer can fold `END MEMORY.md` onto the tail of the preceding list item or strip `<topic>` (see `GEMINI-A01`), or wrap markers in Markdown emphasis/code fences, Tidy-up turns must append a concise formatting/budget reminder (`augment_orca_tidy_up_prompt`), buffer in `DeliveryMode::Final`, and run `normalize_orca_tidy_up_reply` before emitting a single clean `agent_message_chunk`.
 - **Code Anchors**:
-  - `src/workspace_context.rs`: `is_orca_tidy_up_prompt`, `looks_like_orca_tidy_up_reply`, `normalize_orca_tidy_up_reply`
-  - `src/acp.rs`: `AcpServer::handle_prompt` (forces `DeliveryMode::Final` buffering and post-generation normalization on Tidy-up / `acp-tool-free` turns)
+  - `src/workspace_context.rs`: `is_orca_tidy_up_prompt`, `ORCA_TIDY_UP_FORMATTING_NOTE`, `augment_orca_tidy_up_prompt`, `looks_like_orca_tidy_up_reply`, `normalize_orca_tidy_up_reply`, `restore_swallowed_topic_placeholder`
+  - `src/acp.rs`: `AcpServer::handle_prompt` (applies `augment_orca_tidy_up_prompt` on Tidy-up turns only; forces `DeliveryMode::Final` buffering and post-generation normalization on Tidy-up / `acp-tool-free` turns)
 - **Failure Mode if Upstream Changes**:
   - If Orca changes the Tidy-up prompt prefix or adds new block target namespaces beyond `MEMORY.md`, `REPLACED`, and `memory/<slug>.md`, `is_orca_tidy_up_prompt` or `is_valid_tidy_up_target` may miss normalization, causing Orca to fail parsing with `tidyUpNoDraft` (`null`).
+  - If Orca lowers the `added.length <= removed.length + 6` cap further, `ORCA_TIDY_UP_FORMATTING_NOTE` may need its budget guidance tightened to avoid `tidyUpTooManyAdded`.
 - **How to Verify / Detect Drift**:
-  - Trigger a Memory Tidy-up in Orca and check whether Orca accepts the drafted `MEMORY.md` without `tidyUpNoDraft`.
+  - Trigger a Memory Tidy-up in Orca and check whether Orca accepts the drafted `MEMORY.md` without `tidyUpNoDraft` or `tidyUpTooManyAdded`.
   - Run `cargo test --test tidy_up_and_tool_free_tests`.
 
 ---
@@ -143,10 +145,12 @@ Whenever a feature or compatibility workaround depends on an undocumented or ver
 - **Upstream Component & Verified Scope**: `https://gemini.google.com/app` web client Markdown-to-HTML renderer and DOM structure.
 - **Exact Implicit Premise**:
   1. **CommonMark lazy list continuation**: When Gemini outputs a Markdown bullet list (`- ...`) followed immediately by `END MEMORY.md` without an intervening blank line, Gemini Web's CommonMark parser treats `END MEMORY.md` as a lazy continuation line inside the last `<li><p>`. When `html_to_markdown` collapses soft whitespace inside `<p>` to spaces, `END MEMORY.md` is glued onto the end of the bullet line (`- ... END MEMORY.md`). This is mitigated for Tidy-up runs by `normalize_orca_tidy_up_reply` (`ORCA-A02`).
-  2. **HTML-to-Markdown conversion**: `src/markdown.rs` maps Gemini Web DOM nodes (`<code-block>`, `[data-testid="code-block"]`, KaTeX `data-math`/`<annotation>`, reply image `<button>` wrappers, `<p>`, `<li>`, `<br>`, tables) back to clean Markdown while stripping UI chrome buttons.
-  3. **DOM selectors**: Input box, send/stop buttons, model picker, thinking steps, confirmation cards, and sidebar delete controls rely on fallback CSS selector chains externalized in `selectors.json` / `src/selectors.rs`.
+  2. **Stripped unescaped HTML-like placeholders (`<topic>`)**: When Gemini outputs unescaped angle-bracket placeholders such as `memory/<topic>.md` (from Orca's default `MEMORY.md` header `One line per fact, newest first. Longer notes go in memory/<topic>.md.`), Gemini Web's Markdown-to-DOM renderer treats `<topic>` as an unknown raw HTML tag and strips it, yielding `memory/.md` in the DOM. This is mitigated for Tidy-up replies by `restore_swallowed_topic_placeholder` inside `normalize_orca_tidy_up_reply`.
+  3. **HTML-to-Markdown conversion**: `src/markdown.rs` maps Gemini Web DOM nodes (`<code-block>`, `[data-testid="code-block"]`, KaTeX `data-math`/`<annotation>`, reply image `<button>` wrappers, `<p>`, `<li>`, `<br>`, tables) back to clean Markdown while stripping UI chrome buttons.
+  4. **DOM selectors**: Input box, send/stop buttons, model picker, thinking steps, confirmation cards, and sidebar delete controls rely on fallback CSS selector chains externalized in `selectors.json` / `src/selectors.rs`.
 - **Code Anchors**:
   - `src/markdown.rs`: `html_to_markdown`, `render_element`
+  - `src/workspace_context.rs`: `restore_swallowed_topic_placeholder`
   - `src/selectors.rs`, `selectors.json`
 - **Failure Mode if Upstream Changes**:
   - Gemini Web frontend redesigns can change `data-testid` / class names or wrap content in new custom elements, causing `doctor` or response/thinking capture to degrade until `selectors.json` or `src/markdown.rs` is updated.
