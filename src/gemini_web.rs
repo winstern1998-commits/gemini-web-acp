@@ -165,6 +165,7 @@ struct SnapshotActivitySignature {
     loaded_reply_image_count: usize,
     confirmation_card_fp: Option<String>,
     confirmation_card_index: Option<usize>,
+    turn_error: Option<String>,
 }
 
 impl SnapshotActivitySignature {
@@ -190,6 +191,7 @@ impl SnapshotActivitySignature {
                 .as_ref()
                 .map(|c| c.fingerprint.clone()),
             confirmation_card_index: s.active_confirmation_card.as_ref().and_then(|c| c.card_index),
+            turn_error: s.turn_error.clone(),
         }
     }
 }
@@ -227,6 +229,7 @@ pub struct TurnBaseline {
     pub response_count: usize,
     pub last_turn_id: Option<String>,
     pub stop_visible: bool,
+    pub is_generating: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -275,7 +278,8 @@ pub fn is_prompt_submitted(
         || probe.response_count > baseline.response_count
         || (probe.last_turn_id.is_some() && probe.last_turn_id != baseline.last_turn_id);
 
-    let generation_started = (probe.stop_visible || probe.is_generating) && !baseline.stop_visible;
+    let generation_started = (probe.stop_visible && !baseline.stop_visible)
+        || (probe.is_generating && !baseline.is_generating);
 
     let composer_cleared = match (expected.has_text, expected.has_images) {
         (true, true) => !probe.composer_text_non_empty && probe.attachment_preview_count == 0,
@@ -298,7 +302,7 @@ pub fn should_retry_submit(
     if is_prompt_submitted(baseline, probe, expected) {
         return false;
     }
-    if probe.stop_visible || probe.is_generating {
+    if probe.stop_visible || (probe.is_generating && !baseline.is_generating) {
         return false;
     }
     (expected.has_text && probe.composer_text_non_empty)
@@ -319,6 +323,8 @@ pub fn parse_submit_probe_value(val: &Value) -> SubmitProbeState {
         last_turn_id: val
             .get("lastTurnId")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string()),
         stop_visible: val
             .get("stopVisible")
@@ -713,6 +719,9 @@ impl GeminiWebManager {
             match machine.step(&snapshot) {
                 StepOutcome::AuthRequired(reason) => {
                     return Err(auth_required_error(&snapshot.url, &reason));
+                }
+                StepOutcome::Failed(msg) => {
+                    return Err(GeminiError::Transport(format!("Gemini Web error: {}", msg)));
                 }
                 StepOutcome::Continue(events) => {
                     if !events.is_empty() {
@@ -1804,100 +1813,9 @@ impl GeminiWebManager {
     }
 
     async fn read_turn_baseline(&self, conn: &mut CdpConnection) -> Result<TurnBaseline, String> {
-        let selectors_json = serde_json::to_string(&self.selectors).map_err(|e| e.to_string())?;
-        let expr = format!(
-            r#"(() => {{
-                const cfg = {cfg};
-                const isVisible = (el) => {{
-                    if (!el) return false;
-                    const style = window.getComputedStyle(el);
-                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-                    const rect = el.getBoundingClientRect();
-                    return rect.width > 0 || rect.height > 0;
-                }};
-                let turnCount = 0;
-                let lastTurnId = null;
-                for (const s of cfg.turn_containers || []) {{
-                    try {{
-                        const els = document.querySelectorAll(s);
-                        if (els.length > 0) {{
-                            turnCount = els.length;
-                            const last = els[els.length - 1];
-                            const idHolder = last.querySelector('[data-model-response-turn-id]') || last;
-                            lastTurnId = idHolder.getAttribute('data-model-response-turn-id')
-                                || last.getAttribute('data-ve-uid')
-                                || null;
-                            break;
-                        }}
-                    }} catch (_) {{}}
-                }}
-                const userTurnSelectors = [
-                    "user-query",
-                    "[data-test-id='user-query']",
-                    "[data-testid='user-query']",
-                    "section[data-test-id='user-message']",
-                    "section[data-testid='user-message']",
-                    "[data-test-id='user-turn']",
-                    "[data-testid='user-turn']",
-                    ".user-query-container"
-                ];
-                let userTurnCount = 0;
-                for (const s of userTurnSelectors) {{
-                    try {{
-                        const els = document.querySelectorAll(s);
-                        if (els.length > 0) {{
-                            userTurnCount = els.length;
-                            break;
-                        }}
-                    }} catch (_) {{}}
-                }}
-                let responseCount = 0;
-                for (const s of cfg.response_containers || []) {{
-                    try {{
-                        const els = document.querySelectorAll(s);
-                        if (els.length > 0) {{
-                            responseCount = els.length;
-                            break;
-                        }}
-                    }} catch (_) {{}}
-                }}
-                let stopVisible = false;
-                for (const s of cfg.stop_button || []) {{
-                    try {{
-                        const els = document.querySelectorAll(s);
-                        for (const el of els) {{
-                            if (isVisible(el)) {{
-                                stopVisible = true;
-                                break;
-                            }}
-                        }}
-                        if (stopVisible) break;
-                    }} catch (_) {{}}
-                }}
-                return {{ turnCount, userTurnCount, responseCount, lastTurnId, stopVisible }};
-            }})()"#,
-            cfg = selectors_json
-        );
+        let expr = build_read_turn_baseline_expr(&self.selectors)?;
         let val = conn.evaluate_json(&expr).await?;
-        Ok(TurnBaseline {
-            turn_count: val.get("turnCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-            user_turn_count: val
-                .get("userTurnCount")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-            response_count: val
-                .get("responseCount")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-            last_turn_id: val
-                .get("lastTurnId")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            stop_visible: val
-                .get("stopVisible")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-        })
+        Ok(parse_turn_baseline_value(&val))
     }
 
     async fn probe_submit_state(
@@ -1905,147 +1823,7 @@ impl GeminiWebManager {
         conn: &mut CdpConnection,
         selectors_json: &str,
     ) -> Result<SubmitProbeState, String> {
-        let expr = format!(
-            r#"(() => {{
-                const cfg = {cfg};
-                const isVisible = (el) => {{
-                    if (!el) return false;
-                    const style = window.getComputedStyle(el);
-                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-                    const rect = el.getBoundingClientRect();
-                    return rect.width > 0 || rect.height > 0;
-                }};
-                const isVisibleBox = (el) => {{
-                    if (!el) return false;
-                    const style = window.getComputedStyle(el);
-                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-                    const rect = el.getBoundingClientRect();
-                    return rect.width > 0 && rect.height > 0;
-                }};
-                let turnCount = 0;
-                let lastTurnId = null;
-                for (const s of cfg.turn_containers || []) {{
-                    try {{
-                        const els = document.querySelectorAll(s);
-                        if (els.length > 0) {{
-                            turnCount = els.length;
-                            const last = els[els.length - 1];
-                            const idHolder = last.querySelector('[data-model-response-turn-id]') || last;
-                            lastTurnId = idHolder.getAttribute('data-model-response-turn-id')
-                                || last.getAttribute('data-ve-uid')
-                                || null;
-                            break;
-                        }}
-                    }} catch (_) {{}}
-                }}
-                const userTurnSelectors = [
-                    "user-query",
-                    "[data-test-id='user-query']",
-                    "[data-testid='user-query']",
-                    "section[data-test-id='user-message']",
-                    "section[data-testid='user-message']",
-                    "[data-test-id='user-turn']",
-                    "[data-testid='user-turn']",
-                    ".user-query-container"
-                ];
-                let userTurnCount = 0;
-                for (const s of userTurnSelectors) {{
-                    try {{
-                        const els = document.querySelectorAll(s);
-                        if (els.length > 0) {{
-                            userTurnCount = els.length;
-                            break;
-                        }}
-                    }} catch (_) {{}}
-                }}
-                let responseCount = 0;
-                for (const s of cfg.response_containers || []) {{
-                    try {{
-                        const els = document.querySelectorAll(s);
-                        if (els.length > 0) {{
-                            responseCount = els.length;
-                            break;
-                        }}
-                    }} catch (_) {{}}
-                }}
-                let stopVisible = false;
-                for (const s of cfg.stop_button || []) {{
-                    try {{
-                        const els = document.querySelectorAll(s);
-                        for (const el of els) {{
-                            if (isVisible(el)) {{
-                                stopVisible = true;
-                                break;
-                            }}
-                        }}
-                        if (stopVisible) break;
-                    }} catch (_) {{}}
-                }}
-                const composerExcludeSelector = "[data-chat-composer-dock], [data-testid='attachment-tile'], [data-test-id='attachment-tile'], input-area-v2, rich-textarea, .input-area-container, .text-input-field";
-                let streamVisible = false;
-                for (const s of cfg.streaming_indicators || []) {{
-                    try {{
-                        const els = document.querySelectorAll(s);
-                        for (const el of els) {{
-                            if (el.closest && el.closest(composerExcludeSelector)) continue;
-                            if (isVisible(el)) {{
-                                streamVisible = true;
-                                break;
-                            }}
-                        }}
-                        if (streamVisible) break;
-                    }} catch (_) {{}}
-                }}
-                let composerTextNonEmpty = false;
-                for (const s of cfg.prompt_input || []) {{
-                    try {{
-                        const el = document.querySelector(s);
-                        if (el) {{
-                            const raw = el.tagName === 'TEXTAREA'
-                                ? (el.value || '')
-                                : (el.innerText || el.textContent || '');
-                            composerTextNonEmpty = raw.replace(/[\u200B\u00A0]/g, ' ').trim().length > 0;
-                            break;
-                        }}
-                    }} catch (_) {{}}
-                }}
-                let attachmentPreviewCount = 0;
-                for (const s of cfg.attachment_preview || []) {{
-                    try {{
-                        const n = document.querySelectorAll(s).length;
-                        if (n > attachmentPreviewCount) attachmentPreviewCount = n;
-                    }} catch (_) {{}}
-                }}
-                let sendEnabled = false;
-                for (const s of cfg.send_button || []) {{
-                    try {{
-                        const el = document.querySelector(s);
-                        if (
-                            el
-                            && isVisibleBox(el)
-                            && !el.disabled
-                            && el.getAttribute('disabled') === null
-                            && (el.getAttribute('aria-disabled') || '').toLowerCase() !== 'true'
-                        ) {{
-                            sendEnabled = true;
-                            break;
-                        }}
-                    }} catch (_) {{}}
-                }}
-                return {{
-                    turnCount,
-                    userTurnCount,
-                    responseCount,
-                    lastTurnId,
-                    stopVisible,
-                    isGenerating: !!(stopVisible || streamVisible),
-                    composerTextNonEmpty,
-                    attachmentPreviewCount,
-                    sendEnabled
-                }};
-            }})()"#,
-            cfg = selectors_json
-        );
+        let expr = build_probe_submit_state_expr_from_json(selectors_json);
         let val = conn.evaluate_json(&expr).await?;
         Ok(parse_submit_probe_value(&val))
     }
@@ -2370,11 +2148,324 @@ impl GeminiWebManager {
         conn: &mut CdpConnection,
         baseline: &TurnBaseline,
     ) -> Result<DomSnapshot, String> {
-        let selectors_json = serde_json::to_string(&self.selectors).map_err(|e| e.to_string())?;
-        let last_turn_id_json =
-            serde_json::to_string(&baseline.last_turn_id).map_err(|e| e.to_string())?;
+        let expr = build_capture_dom_snapshot_expr(&self.selectors, baseline)?;
+        let val = conn.evaluate_json(&expr).await?;
+        Ok(parse_snapshot_value(&val))
+    }
+}
 
-        let expr = format!(
+// Assumption: GEMINI-A02 (see docs/ORCA_ASSUMPTIONS.md)
+const TURN_STATUS_AND_STREAMING_HELPER_JS: &str = r#"
+                const TERMINAL_TURN_STATUSES = new Set(['settled', 'failed', 'error', 'cancelled', 'aborted']);
+                const FAILURE_CARD_SELECTOR = "[data-testid='response-failure-inline-card'], [data-test-id='response-failure-inline-card']";
+                const FAILURE_MSG_SELECTOR = "[data-testid='response-failure-inline-message'], [data-test-id='response-failure-inline-message']";
+                const MODEL_RESPONSE_SELECTOR = "section[data-test-id='model-response'], section[data-testid='model-response'], .conversation-container, conversation-container, model-response";
+                const COMPOSER_EXCLUDE_SELECTOR = "[data-chat-composer-dock], [data-testid='attachment-tile'], [data-test-id='attachment-tile'], input-area-v2, rich-textarea, .input-area-container, .text-input-field";
+
+                const isTerminalTurnEl = (turnEl) => {
+                    if (!turnEl) return false;
+                    const st = (turnEl.getAttribute && turnEl.getAttribute('data-turn-status') || '').trim().toLowerCase();
+                    if (TERMINAL_TURN_STATUSES.has(st)) return true;
+                    try {
+                        if (turnEl.querySelector && turnEl.querySelector(FAILURE_CARD_SELECTOR)) return true;
+                    } catch (_) {}
+                    return false;
+                };
+
+                const extractTurnId = (turnEl) => {
+                    if (!turnEl) return null;
+                    const idHolder = (turnEl.querySelector && turnEl.querySelector('[data-model-response-turn-id]')) || turnEl;
+                    const rawRespId = (idHolder.getAttribute && idHolder.getAttribute('data-model-response-turn-id') || '').trim();
+                    if (rawRespId) return rawRespId;
+                    const rawVeUid = (turnEl.getAttribute && turnEl.getAttribute('data-ve-uid') || '').trim();
+                    if (rawVeUid) return rawVeUid;
+                    return null;
+                };
+
+                const findActiveStreamingIndicator = (list, activeTurn, visibleFn) => {
+                    for (const s of list || []) {
+                        try {
+                            const els = document.querySelectorAll(s);
+                            for (const el of els) {
+                                if (!el) continue;
+                                if (el.closest && el.closest(COMPOSER_EXCLUDE_SELECTOR)) continue;
+                                const selfStatus = (el.getAttribute && el.getAttribute('data-turn-status') || '').trim().toLowerCase();
+                                if (TERMINAL_TURN_STATUSES.has(selfStatus)) continue;
+                                let hasSelfFailureCard = false;
+                                try {
+                                    hasSelfFailureCard = !!(el.querySelector && el.querySelector(FAILURE_CARD_SELECTOR));
+                                } catch (_) {}
+                                if (hasSelfFailureCard) continue;
+                                const turnContainer = (el.closest && el.closest(MODEL_RESPONSE_SELECTOR)) || null;
+                                if (turnContainer) {
+                                    if (isTerminalTurnEl(turnContainer)) continue;
+                                    if (activeTurn && turnContainer !== activeTurn && !activeTurn.contains(turnContainer) && !turnContainer.contains(activeTurn)) {
+                                        continue;
+                                    }
+                                }
+                                if (visibleFn(el)) return el;
+                            }
+                        } catch (_) {}
+                    }
+                    return null;
+                };
+"#;
+
+pub fn parse_turn_baseline_value(val: &Value) -> TurnBaseline {
+    TurnBaseline {
+        turn_count: val.get("turnCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        user_turn_count: val
+            .get("userTurnCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        response_count: val
+            .get("responseCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        last_turn_id: val
+            .get("lastTurnId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
+        stop_visible: val
+            .get("stopVisible")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        is_generating: val
+            .get("isGenerating")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    }
+}
+
+pub fn build_read_turn_baseline_expr(selectors: &SelectorsConfig) -> Result<String, String> {
+    let selectors_json = serde_json::to_string(selectors).map_err(|e| e.to_string())?;
+    Ok(format!(
+        r#"(() => {{
+                const cfg = {cfg};
+                const isVisible = (el) => {{
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 || rect.height > 0;
+                }};
+                {turn_helper}
+                let turnCount = 0;
+                let lastTurnId = null;
+                for (const s of cfg.turn_containers || []) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        if (els.length > 0) {{
+                            turnCount = els.length;
+                            const last = els[els.length - 1];
+                            lastTurnId = extractTurnId(last);
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                const userTurnSelectors = [
+                    "user-query",
+                    "[data-test-id='user-query']",
+                    "[data-testid='user-query']",
+                    "section[data-test-id='user-message']",
+                    "section[data-testid='user-message']",
+                    "[data-test-id='user-turn']",
+                    "[data-testid='user-turn']",
+                    ".user-query-container"
+                ];
+                let userTurnCount = 0;
+                for (const s of userTurnSelectors) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        if (els.length > 0) {{
+                            userTurnCount = els.length;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                let responseCount = 0;
+                for (const s of cfg.response_containers || []) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        if (els.length > 0) {{
+                            responseCount = els.length;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                let stopVisible = false;
+                for (const s of cfg.stop_button || []) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        for (const el of els) {{
+                            if (isVisible(el)) {{
+                                stopVisible = true;
+                                break;
+                            }}
+                        }}
+                        if (stopVisible) break;
+                    }} catch (_) {{}}
+                }}
+                const streamVisible = !!findActiveStreamingIndicator(cfg.streaming_indicators, null, isVisible);
+                return {{
+                    turnCount,
+                    userTurnCount,
+                    responseCount,
+                    lastTurnId,
+                    stopVisible,
+                    isGenerating: !!(stopVisible || streamVisible)
+                }};
+            }})()"#,
+        cfg = selectors_json,
+        turn_helper = TURN_STATUS_AND_STREAMING_HELPER_JS,
+    ))
+}
+
+pub fn build_probe_submit_state_expr(selectors: &SelectorsConfig) -> Result<String, String> {
+    let selectors_json = serde_json::to_string(selectors).map_err(|e| e.to_string())?;
+    Ok(build_probe_submit_state_expr_from_json(&selectors_json))
+}
+
+fn build_probe_submit_state_expr_from_json(selectors_json: &str) -> String {
+    format!(
+        r#"(() => {{
+                const cfg = {cfg};
+                const isVisible = (el) => {{
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 || rect.height > 0;
+                }};
+                const isVisibleBox = (el) => {{
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }};
+                {turn_helper}
+                let turnCount = 0;
+                let lastTurnId = null;
+                for (const s of cfg.turn_containers || []) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        if (els.length > 0) {{
+                            turnCount = els.length;
+                            const last = els[els.length - 1];
+                            lastTurnId = extractTurnId(last);
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                const userTurnSelectors = [
+                    "user-query",
+                    "[data-test-id='user-query']",
+                    "[data-testid='user-query']",
+                    "section[data-test-id='user-message']",
+                    "section[data-testid='user-message']",
+                    "[data-test-id='user-turn']",
+                    "[data-testid='user-turn']",
+                    ".user-query-container"
+                ];
+                let userTurnCount = 0;
+                for (const s of userTurnSelectors) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        if (els.length > 0) {{
+                            userTurnCount = els.length;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                let responseCount = 0;
+                for (const s of cfg.response_containers || []) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        if (els.length > 0) {{
+                            responseCount = els.length;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                let stopVisible = false;
+                for (const s of cfg.stop_button || []) {{
+                    try {{
+                        const els = document.querySelectorAll(s);
+                        for (const el of els) {{
+                            if (isVisible(el)) {{
+                                stopVisible = true;
+                                break;
+                            }}
+                        }}
+                        if (stopVisible) break;
+                    }} catch (_) {{}}
+                }}
+                const streamVisible = !!findActiveStreamingIndicator(cfg.streaming_indicators, null, isVisible);
+                let composerTextNonEmpty = false;
+                for (const s of cfg.prompt_input || []) {{
+                    try {{
+                        const el = document.querySelector(s);
+                        if (el) {{
+                            const raw = el.tagName === 'TEXTAREA'
+                                ? (el.value || '')
+                                : (el.innerText || el.textContent || '');
+                            composerTextNonEmpty = raw.replace(/[\u200B\u00A0]/g, ' ').trim().length > 0;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                let attachmentPreviewCount = 0;
+                for (const s of cfg.attachment_preview || []) {{
+                    try {{
+                        const n = document.querySelectorAll(s).length;
+                        if (n > attachmentPreviewCount) attachmentPreviewCount = n;
+                    }} catch (_) {{}}
+                }}
+                let sendEnabled = false;
+                for (const s of cfg.send_button || []) {{
+                    try {{
+                        const el = document.querySelector(s);
+                        if (
+                            el
+                            && isVisibleBox(el)
+                            && !el.disabled
+                            && el.getAttribute('disabled') === null
+                            && (el.getAttribute('aria-disabled') || '').toLowerCase() !== 'true'
+                        ) {{
+                            sendEnabled = true;
+                            break;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                return {{
+                    turnCount,
+                    userTurnCount,
+                    responseCount,
+                    lastTurnId,
+                    stopVisible,
+                    isGenerating: !!(stopVisible || streamVisible),
+                    composerTextNonEmpty,
+                    attachmentPreviewCount,
+                    sendEnabled
+                }};
+            }})()"#,
+        cfg = selectors_json,
+        turn_helper = TURN_STATUS_AND_STREAMING_HELPER_JS,
+    )
+}
+
+pub fn build_capture_dom_snapshot_expr(
+    selectors: &SelectorsConfig,
+    baseline: &TurnBaseline,
+) -> Result<String, String> {
+    let selectors_json = serde_json::to_string(selectors).map_err(|e| e.to_string())?;
+    let last_turn_id_json =
+        serde_json::to_string(&baseline.last_turn_id).map_err(|e| e.to_string())?;
+
+    Ok(format!(
             r#"(() => {{
                 const cfg = {cfg};
                 const baseTurns = {base_turns};
@@ -2433,6 +2524,8 @@ impl GeminiWebManager {
                     }}
                 }}
 
+                {turn_helper}
+
                 // 2. Locate NEWEST turn container (strictly newer than baseline!)
                 let newTurn = null;
                 let currentTurnId = null;
@@ -2441,10 +2534,7 @@ impl GeminiWebManager {
                         const turns = document.querySelectorAll(s);
                         if (turns.length > 0) {{
                             const candidate = turns[turns.length - 1];
-                            const idHolder = candidate.querySelector('[data-model-response-turn-id]') || candidate;
-                            const candId = idHolder.getAttribute('data-model-response-turn-id')
-                                || candidate.getAttribute('data-ve-uid')
-                                || null;
+                            const candId = extractTurnId(candidate);
                             if (turns.length > baseTurns || (candId && candId !== baseLastTurnId)) {{
                                 newTurn = candidate;
                                 currentTurnId = candId || ('turn-' + turns.length);
@@ -2454,25 +2544,41 @@ impl GeminiWebManager {
                     }} catch (_) {{}}
                 }}
 
-                // 3. Generating & positive completion status
+                // 3. Generating, terminal failure & positive completion status
+                // Assumption: GEMINI-A02 (see docs/ORCA_ASSUMPTIONS.md)
                 const stopBtn = findFirstVisible(cfg.stop_button);
-                const streamInd = findFirstVisible(cfg.streaming_indicators);
-                const newTurnStatus = newTurn ? (newTurn.getAttribute('data-turn-status') || '') : '';
+                const streamInd = findActiveStreamingIndicator(cfg.streaming_indicators, newTurn, isVisible);
+                const newTurnStatus = newTurn ? (newTurn.getAttribute('data-turn-status') || '').trim() : '';
                 const hasTurnStatusAttr = !!(newTurn && newTurn.hasAttribute('data-turn-status'));
-                const turnSettled = hasTurnStatusAttr && newTurnStatus.toLowerCase() === 'settled';
-                const turnNotSettled = hasTurnStatusAttr && !turnSettled;
+                const statusLower = newTurnStatus.toLowerCase();
+                const turnSettled = hasTurnStatusAttr && statusLower === 'settled';
+                let failureCard = null;
+                if (newTurn) {{
+                    try {{ failureCard = newTurn.querySelector(FAILURE_CARD_SELECTOR); }} catch (_) {{}}
+                }}
+                const turnFailed = !!(newTurn && (statusLower === 'failed' || statusLower === 'error' || failureCard));
+                const turnTerminal = !!(newTurn && (TERMINAL_TURN_STATUSES.has(statusLower) || turnFailed));
+                const turnNotSettled = hasTurnStatusAttr && !turnTerminal;
+                let turnError = null;
+                if (turnFailed) {{
+                    let msgEl = null;
+                    try {{ msgEl = newTurn.querySelector(FAILURE_MSG_SELECTOR); }} catch (_) {{}}
+                    const msgText = cleanText(msgEl);
+                    const cardText = cleanText(failureCard);
+                    turnError = msgText || cardText || 'Gemini Web turn failed';
+                }}
                 const bodyEl = newTurn
                     ? (newTurn.querySelector('[data-model-response-turn-id]')
                         || newTurn.querySelector('message-content .markdown')
                         || newTurn.querySelector('.markdown-main-panel')
                         || newTurn.querySelector('.markdown'))
                     : null;
-                const awaitingBody = !!(newTurn && !bodyEl && !turnSettled);
+                const awaitingBody = !!(newTurn && !bodyEl && !turnTerminal);
                 const hasCompletionBar = !!(newTurn && findFirstVisible(cfg.completion_indicators, newTurn));
                 const completionConfirmed = newTurn
                     ? (hasTurnStatusAttr ? (turnSettled && hasCompletionBar) : hasCompletionBar)
                     : null;
-                const isGenerating = !!(stopBtn || streamInd || turnNotSettled || awaitingBody);
+                const isGenerating = turnFailed ? !!stopBtn : !!(stopBtn || streamInd || turnNotSettled || awaitingBody);
 
                 // 4. Phase 1: Thinking / hidden tool timeline (strictly scoped to newTurn!)
                 let thoughtHeading = null;
@@ -3069,18 +3175,16 @@ impl GeminiWebManager {
                     responseBlocksPendingMedia,
                     hasPendingMedia,
                     replyImages,
-                    activeConfirmationCard
+                    activeConfirmationCard,
+                    turnError
                 }};
             }})()"#,
             cfg = selectors_json,
             base_turns = baseline.turn_count,
             base_responses = baseline.response_count,
             base_last_id = last_turn_id_json,
-        );
-
-        let val = conn.evaluate_json(&expr).await?;
-        Ok(parse_snapshot_value(&val))
-    }
+            turn_helper = TURN_STATUS_AND_STREAMING_HELPER_JS,
+        ))
 }
 
 /// Resolve newly loaded reply images from a DOM snapshot with full Orca Desktop & Mobile
@@ -3610,7 +3714,7 @@ fn html_escape_attr_value(val: &str) -> String {
     out
 }
 
-fn parse_snapshot_value(val: &Value) -> DomSnapshot {
+pub fn parse_snapshot_value(val: &Value) -> DomSnapshot {
     let url = val
         .get("url")
         .and_then(|v| v.as_str())
@@ -3628,6 +3732,8 @@ fn parse_snapshot_value(val: &Value) -> DomSnapshot {
     let turn_id = val
         .get("turnId")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
     let thought_heading = val
         .get("thoughtHeading")
@@ -3716,6 +3822,12 @@ fn parse_snapshot_value(val: &Value) -> DomSnapshot {
     let active_confirmation_card = val
         .get("activeConfirmationCard")
         .and_then(parse_confirmation_card_value);
+    let turn_error = val
+        .get("turnError")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
 
     DomSnapshot {
         url,
@@ -3732,6 +3844,7 @@ fn parse_snapshot_value(val: &Value) -> DomSnapshot {
         has_pending_media,
         reply_images,
         active_confirmation_card,
+        turn_error,
     }
 }
 

@@ -67,6 +67,22 @@ fn default_thinking_steps() -> Vec<String> {
     ]
 }
 
+// Assumption: GEMINI-A02 (see docs/ORCA_ASSUMPTIONS.md)
+fn default_streaming_indicators() -> Vec<String> {
+    vec![
+        "section[data-test-id='model-response']:not([data-turn-status='settled']):not([data-turn-status='failed']):not([data-turn-status='error']):not([data-turn-status='cancelled']):not([data-turn-status='aborted'])".to_string(),
+        "section[data-testid='model-response']:not([data-turn-status='settled']):not([data-turn-status='failed']):not([data-turn-status='error']):not([data-turn-status='cancelled']):not([data-turn-status='aborted'])".to_string(),
+        "[data-turn-status='streaming']".to_string(),
+        "[data-turn-status='pending']".to_string(),
+        "[data-turn-status='generating']".to_string(),
+        ".response-streaming".to_string(),
+        "[data-is-streaming='true']".to_string(),
+        ".avatar_spinner_animation".to_string(),
+        "bard-avatar[is-loading='true']".to_string(),
+        ".loading-spinner".to_string(),
+    ]
+}
+
 fn default_completion_indicators() -> Vec<String> {
     vec![
         "[data-testid='chat-response-action-bar']".to_string(),
@@ -452,7 +468,7 @@ pub struct SelectorsConfig {
     pub reply_image_containers: Vec<String>,
     #[serde(default = "default_response_exclude_selectors")]
     pub response_exclude_selectors: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_streaming_indicators")]
     pub streaming_indicators: Vec<String>,
     #[serde(default = "default_completion_indicators")]
     pub completion_indicators: Vec<String>,

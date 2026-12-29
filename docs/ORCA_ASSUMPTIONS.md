@@ -15,6 +15,7 @@ Whenever a feature or compatibility workaround depends on an undocumented or ver
 | `ORCA-A05` | Orca Host Env & Bot Workspace | `ORCA_AGENT_SESSION_ID` env vars & `.orca/bots/<name>` layout | `src/workspace_context.rs` | Missing session ID in Bridge CLI calls; Bot mode not auto-detected |
 | `ORCA-A06` | Orca Plugin Host & CLI contract | `orca-plugin/orca-plugin.json` & `show-chrome --worktree` | `orca-plugin/orca-plugin.json`, `orca-plugin/src/worker.ts`, `src/cli.rs` | Plugin fails `orca plugin validate` or toolbar action cannot resolve active worktree tab |
 | `GEMINI-A01` | Gemini Web DOM & CommonMark | Lazy list continuation, `<topic>` tag stripping, HTML tag structure, CSS selectors | `src/markdown.rs`, `src/workspace_context.rs`, `src/selectors.rs`, `selectors.json` | Soft newlines collapsed before `END ...`; `<topic>` stripped (`memory/.md`); selector miss during capture |
+| `GEMINI-A02` | Gemini Web Turn Status & Inline Failure DOM | `section[data-test-id='model-response']` `data-turn-status` lifecycle (`settled` vs `failed`/`error`/`cancelled`/`aborted`) & `response-failure-inline-card` | `selectors.json`, `src/selectors.rs`, `src/gemini_web.rs`, `src/state_machine.rs` | Historical failed turn poisons global `streaming_indicators` (`is_generating=true` forever), causing submit false-positives, tail truncation, or 600s hangs |
 
 ---
 
@@ -157,3 +158,25 @@ Whenever a feature or compatibility workaround depends on an undocumented or ver
 - **How to Verify / Detect Drift**:
   - Run `gemini-web-acp doctor` against a live logged-in Chrome tab to verify selector matches.
   - Run `cargo test --test markdown_tests --test cli_and_selectors_tests`.
+
+---
+
+### GEMINI-A02 — Gemini Web `data-turn-status` Lifecycle, Inline Failure Cards & Turn-Scoped Streaming Indicators
+
+- **ID**: `GEMINI-A02`
+- **Upstream Component & Verified Scope**: `https://gemini.google.com/app` web client turn container (`section[data-test-id='model-response']`) status attributes and inline failure card DOM.
+- **Exact Implicit Premise**:
+  1. **Terminal vs. active `data-turn-status` values**: Gemini Web marks completed response turns with `data-turn-status="settled"`, and leaves failed/offline/backend-error turns permanently in the conversation DOM with terminal non-settled statuses (`failed`, `error`, `cancelled`, `aborted`). A failed turn also renders an inline error card (`[data-testid='response-failure-inline-card']`) containing a human-readable message (`[data-testid='response-failure-inline-message']`, e.g. `"Can't reach Gemini."`).
+  2. **Empty `data-model-response-turn-id` on failed turns**: On failed turns, `data-model-response-turn-id` may be the empty string `""`, requiring fallback to `data-ve-uid` (treating `""` as `null` identically in `read_turn_baseline`, `probe_submit_state`, and `capture_dom_snapshot`).
+  3. **Turn-scoped streaming indicator filtering**: Global `streaming_indicators` selectors must exclude all terminal statuses (`settled`, `failed`, `error`, `cancelled`, `aborted`), and in-page JS (`findActiveStreamingIndicator`) must additionally ignore any indicator inside a terminal turn, inside a turn containing `response-failure-inline-card`, or belonging to a historical turn container other than the active `newTurn` (protecting users even if they have a stale custom `selectors.json` override on disk).
+  4. **Fail-fast inline error detection**: When `newTurn` enters `data-turn-status="failed"` / `"error"` or renders `response-failure-inline-card` without an active stop button, `capture_dom_snapshot` reports `turnError` with `isGenerating = false` and `ResponseCaptureMachine` fails fast (`StepOutcome::Failed`) after `DEFAULT_TURN_ERROR_CONFIRM_POLLS` consecutive non-generating polls instead of hanging until the 600s turn timeout.
+- **Code Anchors**:
+  - `selectors.json`, `src/selectors.rs`: `streaming_indicators` / `default_streaming_indicators`
+  - `src/gemini_web.rs`: `TURN_STATUS_AND_STREAMING_HELPER_JS`, `build_read_turn_baseline_expr`, `build_probe_submit_state_expr`, `build_capture_dom_snapshot_expr`, `is_prompt_submitted`, `should_retry_submit`
+  - `src/state_machine.rs`: `DomSnapshot::turn_error`, `StepOutcome::Failed`, `DEFAULT_TURN_ERROR_CONFIRM_POLLS`, `ResponseCaptureMachine::step`
+- **Failure Mode if Upstream Changes**:
+  - If Gemini Web introduces a new terminal `data-turn-status` string (beyond `settled`/`failed`/`error`/`cancelled`/`aborted`) without a `response-failure-inline-card`, historical turns with that status could match `:not(...)` selectors or set `turnNotSettled = true`, causing `is_generating` to stay `true`.
+  - If Gemini Web renames `response-failure-inline-card` / `response-failure-inline-message`, `turnError` falls back to `"Gemini Web turn failed"` when `data-turn-status` is `failed`/`error`, or waits until timeout if `data-turn-status` is absent.
+- **How to Verify / Detect Drift**:
+  - Inspect `section[data-test-id='model-response']` attributes in Chrome DevTools after simulating an offline/failed turn on `https://gemini.google.com/app`.
+  - Run `cargo test --test failed_turn_hardening_tests --test submit_prompt_verify_tests`.

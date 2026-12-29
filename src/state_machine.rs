@@ -11,6 +11,7 @@ pub const DEFAULT_EMPTY_GRACE_POLLS: usize = 25;
 pub const DEFAULT_PENDING_MEDIA_GRACE_POLLS: usize = 60;
 pub const DEFAULT_MAX_CONFIRMATION_PROMPTS: usize = 20;
 pub const DEFAULT_POST_CONFIRM_GRACE_POLLS: usize = 25;
+pub const DEFAULT_TURN_ERROR_CONFIRM_POLLS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionDecision {
@@ -740,6 +741,10 @@ pub struct DomSnapshot {
     /// Active interactive confirmation card (`[ Cancel ] [ Confirm ]`) detected inside
     /// the latest model response turn, if visible and enabled.
     pub active_confirmation_card: Option<ConfirmationCard>,
+    /// Terminal inline error reported on the latest model response turn (e.g.
+    /// `data-turn-status="failed"` or `[data-testid="response-failure-inline-card"]`
+    /// such as "Can't reach Gemini.").
+    pub turn_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -766,6 +771,7 @@ pub enum StepOutcome {
         full_markdown: String,
         thoughts: Vec<String>,
     },
+    Failed(String),
     AuthRequired(String),
 }
 
@@ -818,6 +824,9 @@ pub struct ResponseCaptureMachine {
     post_confirm_baseline_thoughts: Vec<String>,
     post_confirm_baseline_turn_id: Option<String>,
     post_confirm_active: bool,
+    /// Fail-fast consecutive poll tracking for terminal Gemini Web inline errors
+    pending_turn_error: Option<String>,
+    pending_turn_error_polls: usize,
 }
 
 impl ResponseCaptureMachine {
@@ -862,6 +871,8 @@ impl ResponseCaptureMachine {
             post_confirm_baseline_thoughts: Vec::new(),
             post_confirm_baseline_turn_id: None,
             post_confirm_active: false,
+            pending_turn_error: None,
+            pending_turn_error_polls: 0,
         }
     }
 
@@ -925,11 +936,42 @@ impl ResponseCaptureMachine {
         self.pending_media_wait_polls = 0;
         self.stable_poll_count = 0;
         self.last_observed_signature = None;
+        self.pending_turn_error = None;
+        self.pending_turn_error_polls = 0;
     }
 
     pub fn step(&mut self, snapshot: &DomSnapshot) -> StepOutcome {
         if let Some(reason) = &snapshot.auth_blocked {
             return StepOutcome::AuthRequired(reason.clone());
+        }
+
+        // Fail-fast on terminal Gemini Web inline errors (e.g. "Can't reach Gemini.").
+        // Require consecutive non-generating polls so a transient DOM glitch cannot false-trigger.
+        // Assumption: GEMINI-A02 (see docs/ORCA_ASSUMPTIONS.md)
+        if let Some(raw_err) = snapshot
+            .turn_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !snapshot.is_generating {
+                if self.pending_turn_error.as_deref() == Some(raw_err) {
+                    self.pending_turn_error_polls += 1;
+                } else {
+                    self.pending_turn_error = Some(raw_err.to_string());
+                    self.pending_turn_error_polls = 1;
+                }
+                if self.pending_turn_error_polls >= DEFAULT_TURN_ERROR_CONFIRM_POLLS {
+                    return StepOutcome::Failed(raw_err.to_string());
+                }
+                return StepOutcome::Continue(Vec::new());
+            } else {
+                self.pending_turn_error = None;
+                self.pending_turn_error_polls = 0;
+            }
+        } else {
+            self.pending_turn_error = None;
+            self.pending_turn_error_polls = 0;
         }
 
         // Detect if Gemini Web opened a brand-new response turn container after confirmation
@@ -1345,6 +1387,8 @@ impl ResponseCaptureMachine {
         self.pending_card_stable_polls = 0;
         self.stable_poll_count = 0;
         self.last_observed_signature = None;
+        self.pending_turn_error = None;
+        self.pending_turn_error_polls = 0;
     }
 
     fn flush_unemitted_markdown(&mut self, events: &mut Vec<CaptureEvent>) {

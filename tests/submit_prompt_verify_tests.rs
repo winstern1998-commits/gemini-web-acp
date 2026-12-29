@@ -13,6 +13,7 @@ fn normal_submission_verified_by_composer_and_attachments_cleared() {
         response_count: 1,
         last_turn_id: Some("turn-1".to_string()),
         stop_visible: false,
+        is_generating: false,
     };
     let expected = SubmitExpectation {
         has_text: true,
@@ -51,6 +52,7 @@ fn submission_verified_by_new_user_turn_or_stop_button_even_if_composer_read_lag
         response_count: 2,
         last_turn_id: Some("turn-2".to_string()),
         stop_visible: false,
+        is_generating: false,
     };
     let expected = SubmitExpectation {
         has_text: true,
@@ -125,6 +127,7 @@ fn swallowed_click_leaves_prompt_in_composer_and_allows_retry() {
         response_count: 0,
         last_turn_id: None,
         stop_visible: false,
+        is_generating: false,
     };
     let expected = SubmitExpectation {
         has_text: true,
@@ -172,6 +175,7 @@ fn double_submit_protection_blocks_retry_when_turn_or_generation_active() {
         response_count: 1,
         last_turn_id: Some("turn-1".to_string()),
         stop_visible: false,
+        is_generating: false,
     };
     let expected = SubmitExpectation {
         has_text: true,
@@ -212,6 +216,7 @@ fn double_submit_protection_blocks_retry_when_turn_or_generation_active() {
     // Not treated as newly submitted by stop_visible alone, yet double-submit guard STILL blocks retry.
     let busy_baseline = TurnBaseline {
         stop_visible: true,
+        is_generating: true,
         ..baseline
     };
     let probe_still_busy = SubmitProbeState {

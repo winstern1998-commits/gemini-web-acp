@@ -174,7 +174,8 @@
     "button"
   ],
   "streaming_indicators": [
-    "section[data-test-id='model-response']:not([data-turn-status='settled'])",
+    "section[data-test-id='model-response']:not([data-turn-status='settled']):not([data-turn-status='failed']):not([data-turn-status='error']):not([data-turn-status='cancelled']):not([data-turn-status='aborted'])",
+    "section[data-testid='model-response']:not([data-turn-status='settled']):not([data-turn-status='failed']):not([data-turn-status='error']):not([data-turn-status='cancelled']):not([data-turn-status='aborted'])",
     "[data-turn-status='streaming']",
     "[data-turn-status='pending']",
     "[data-turn-status='generating']",
