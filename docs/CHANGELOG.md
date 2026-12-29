@@ -2,6 +2,17 @@
 
 本文件记录 `gemini-web-acp` 各版本的主要功能与修复历史。自 `v26.1226.1` 起采用 **CalVer (`YY.(M)DD.R`)** 版本号规范（如 `26.1226.1` 表示 2026 年 12 月 26 日第 1 个发布版本）。
 
+## [26.1229.1] - 2026-12-29
+
+- **历史失败回合不再污染 `streaming` / `isGenerating` 状态**：
+  - 将流式指示器与生成态判定严格限定在当前最新回合作用域内，避免历史失败回合残留的 DOM 状态持续误判为仍在生成中。
+- **Gemini Web 失败卡片秒级 fail-fast**：
+  - 强化失败回合检测逻辑，识别 Gemini Web 失败卡片后立即快速失败并结束当前轮次，不再陷入长超时挂起。
+- **提交状态判定 `TurnBaseline.is_generating` 对称性修复**：
+  - 修复 `TurnBaseline.is_generating` 在提交前后校验中的状态对称性，确保新回合提交确认与生成状态判定一致。
+- **上游契约登记与回归测试（`GEMINI-A02`）**：
+  - 在 `docs/ORCA_ASSUMPTIONS.md` 中登记 `GEMINI-A02` 假设条目，并新增 `tests/failed_turn_hardening_tests.rs` 及 `tests/submit_prompt_verify_tests.rs` 回归测试覆盖。
+
 ## v26.1228.2
 
 - **恢复 Gemini Web 吞掉的 `memory/<topic>.md` 占位符（`normalize_orca_tidy_up_reply`）**：
