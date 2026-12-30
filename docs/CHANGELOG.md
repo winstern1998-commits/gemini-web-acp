@@ -2,6 +2,11 @@
 
 本文件记录 `gemini-web-acp` 各版本的主要功能与修复历史。自 `v26.1226.1` 起采用 **CalVer (`YY.(M)DD.R`)** 版本号规范（如 `26.1226.1` 表示 2026 年 12 月 26 日第 1 个发布版本）。
 
+## [26.1230.2] - 2026-12-30
+
+### Added
+- **Turn-1 automatic `<cwd>/GEMINI.md` injection**: Automatically reads `<cwd>/GEMINI.md` (bounded 32 KiB UTF-8 safe read/truncation) and injects it into Turn-1 workspace context, aligning with official Gemini CLI and Orca's native Bot `GEMINI.md` (which compiles Bot rules, `SOUL.md`, and `MEMORY.md`). Supports `inject_gemini_md: false` opt-out, Turn-1-only / slash-command deferral, `acp-tool-free` skip, deduplication, and clean `sessions.json` history.
+
 ## [26.1230.1] - 2026-12-30
 
 ### Fixed
