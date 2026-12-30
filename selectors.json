@@ -90,6 +90,8 @@
   "thinking_container": [
     "[data-testid='spark-thinking-steps']",
     "[data-test-id='spark-thinking-steps']",
+    "spark-thinking-steps",
+    ".spark-thinking-container",
     "model-thoughts",
     ".thoughts-container",
     "[data-test-id='thoughts-container']",
@@ -100,6 +102,7 @@
   "thinking_heading": [
     "[data-testid='spark-thinking-steps-header']",
     "[data-test-id='spark-thinking-steps-header']",
+    ".thinking-header",
     ".thoughts-header-button",
     "[data-test-id='thoughts-header']",
     ".thought-summary-heading",
@@ -108,6 +111,8 @@
   "thinking_steps": [
     "[data-testid='spark-thinking-step']",
     "[data-test-id='spark-thinking-step']",
+    ".steps-list .step-row",
+    ".step-row",
     "[data-testid='spark-thinking-steps'] [id$='-content'] p",
     "[data-testid='spark-thinking-steps'] [id$='-content'] li",
     "[data-testid='spark-thinking-steps'] [role='listitem']",
@@ -132,6 +137,7 @@
   "thinking_complete_markers": [
     "Complete",
     "Completed",
+    "已完成",
     "完成"
   ],
   "response_containers": [
@@ -161,10 +167,16 @@
     "[data-testid='chat-response-action-bar']",
     "[data-testid='spark-thinking-steps']",
     "[data-test-id='spark-thinking-steps']",
+    "spark-thinking-steps",
+    ".spark-thinking-container",
     "section[data-test-id='confirmation-action-card']",
     "section[data-testid='confirmation-action-card']",
     "[data-test-id='confirmation-action-card']",
     "[data-testid='confirmation-action-card']",
+    "[data-test-id='gem-banner-description-slot']",
+    "[data-testid='gem-banner-description-slot']",
+    ".v2-body-content:has(.button-row)",
+    ".v2-body-content:has(.button-group)",
     "[data-card-style='permission']",
     "[data-card-style='draftApproval']",
     "[data-test-id='confirmation-buttons-row']",
@@ -237,12 +249,18 @@
     "section[data-testid='confirmation-action-card']",
     "[data-test-id='confirmation-action-card']",
     "[data-testid='confirmation-action-card']",
+    "[data-test-id='gem-banner-description-slot']",
+    "[data-testid='gem-banner-description-slot']",
+    ".v2-body-content:has(.button-row)",
+    ".v2-body-content:has(.button-group)",
     "[data-card-style='permission']",
     "[data-card-style='draftApproval']"
   ],
   "confirmation_buttons_rows": [
     "[data-test-id='confirmation-buttons-row']",
-    "[data-testid='confirmation-buttons-row']"
+    "[data-testid='confirmation-buttons-row']",
+    ".button-row",
+    ".button-group"
   ],
   "confirmation_confirm_buttons": [
     "button[data-test-id^='confirmation-primary-button']",
