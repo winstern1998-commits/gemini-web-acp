@@ -2938,10 +2938,12 @@ pub fn build_capture_dom_snapshot_expr(
                                     if (h.classList && h.classList.contains('done')) {{
                                         thoughtComplete = true;
                                     }}
-                                    const t = cleanText(h)
+                                    const normalizeHeading = (raw) => (raw || '')
                                         .replace(/\b(?:keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less)\b/gi, '')
                                         .replace(/\s+/g, ' ')
                                         .trim();
+                                    const t = normalizeHeading(cleanText(h))
+                                        || normalizeHeading((h.getAttribute && h.getAttribute('aria-label')) || '');
                                     if (t) {{ thoughtHeading = t; break; }}
                                 }}
                             }} catch (_) {{}}
