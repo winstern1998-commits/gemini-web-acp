@@ -52,10 +52,39 @@ fn default_attachment_preview() -> Vec<String> {
     ]
 }
 
+fn default_thinking_container() -> Vec<String> {
+    vec![
+        "[data-testid='spark-thinking-steps']".to_string(),
+        "[data-test-id='spark-thinking-steps']".to_string(),
+        "spark-thinking-steps".to_string(),
+        ".spark-thinking-container".to_string(),
+        "model-thoughts".to_string(),
+        ".thoughts-container".to_string(),
+        "[data-test-id='thoughts-container']".to_string(),
+        ".thought-process".to_string(),
+        ".thinking-timeline".to_string(),
+        "thoughts-container".to_string(),
+    ]
+}
+
+fn default_thinking_heading() -> Vec<String> {
+    vec![
+        "[data-testid='spark-thinking-steps-header']".to_string(),
+        "[data-test-id='spark-thinking-steps-header']".to_string(),
+        ".thinking-header".to_string(),
+        ".thoughts-header-button".to_string(),
+        "[data-test-id='thoughts-header']".to_string(),
+        ".thought-summary-heading".to_string(),
+        "summary".to_string(),
+    ]
+}
+
 fn default_thinking_steps() -> Vec<String> {
     vec![
         "[data-testid='spark-thinking-step']".to_string(),
         "[data-test-id='spark-thinking-step']".to_string(),
+        ".steps-list .step-row".to_string(),
+        ".step-row".to_string(),
         "[data-testid='spark-thinking-steps'] [id$='-content'] p".to_string(),
         "[data-testid='spark-thinking-steps'] [id$='-content'] li".to_string(),
         "[data-testid='spark-thinking-steps'] [role='listitem']".to_string(),
@@ -64,6 +93,15 @@ fn default_thinking_steps() -> Vec<String> {
         ".timeline-step".to_string(),
         ".thoughts-content p".to_string(),
         ".thoughts-content li".to_string(),
+    ]
+}
+
+fn default_thinking_complete_markers() -> Vec<String> {
+    vec![
+        "Complete".to_string(),
+        "Completed".to_string(),
+        "已完成".to_string(),
+        "完成".to_string(),
     ]
 }
 
@@ -114,10 +152,16 @@ fn default_response_exclude_selectors() -> Vec<String> {
         "[data-testid='chat-response-action-bar']".to_string(),
         "[data-testid='spark-thinking-steps']".to_string(),
         "[data-test-id='spark-thinking-steps']".to_string(),
+        "spark-thinking-steps".to_string(),
+        ".spark-thinking-container".to_string(),
         "section[data-test-id='confirmation-action-card']".to_string(),
         "section[data-testid='confirmation-action-card']".to_string(),
         "[data-test-id='confirmation-action-card']".to_string(),
         "[data-testid='confirmation-action-card']".to_string(),
+        "[data-test-id='gem-banner-description-slot']".to_string(),
+        "[data-testid='gem-banner-description-slot']".to_string(),
+        ".v2-body-content:has(.button-row)".to_string(),
+        ".v2-body-content:has(.button-group)".to_string(),
         "[data-card-style='permission']".to_string(),
         "[data-card-style='draftApproval']".to_string(),
         "[data-test-id='confirmation-buttons-row']".to_string(),
@@ -134,6 +178,10 @@ fn default_confirmation_card_containers() -> Vec<String> {
         "section[data-testid='confirmation-action-card']".to_string(),
         "[data-test-id='confirmation-action-card']".to_string(),
         "[data-testid='confirmation-action-card']".to_string(),
+        "[data-test-id='gem-banner-description-slot']".to_string(),
+        "[data-testid='gem-banner-description-slot']".to_string(),
+        ".v2-body-content:has(.button-row)".to_string(),
+        ".v2-body-content:has(.button-group)".to_string(),
         "[data-card-style='permission']".to_string(),
         "[data-card-style='draftApproval']".to_string(),
     ]
@@ -143,6 +191,8 @@ fn default_confirmation_buttons_rows() -> Vec<String> {
     vec![
         "[data-test-id='confirmation-buttons-row']".to_string(),
         "[data-testid='confirmation-buttons-row']".to_string(),
+        ".button-row".to_string(),
+        ".button-group".to_string(),
     ]
 }
 
@@ -452,15 +502,15 @@ pub struct SelectorsConfig {
     pub session_mode_aliases: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub turn_containers: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_thinking_container")]
     pub thinking_container: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_thinking_heading")]
     pub thinking_heading: Vec<String>,
     #[serde(default = "default_thinking_steps")]
     pub thinking_steps: Vec<String>,
     #[serde(default)]
     pub thinking_tool_badges: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_thinking_complete_markers")]
     pub thinking_complete_markers: Vec<String>,
     #[serde(default)]
     pub response_containers: Vec<String>,

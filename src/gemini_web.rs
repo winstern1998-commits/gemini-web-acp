@@ -2104,31 +2104,40 @@ impl GeminiWebManager {
     }
 
     async fn click_stop_button(&self, conn: &mut CdpConnection) -> Result<(), String> {
-        let selectors_json = serde_json::to_string(&self.selectors).map_err(|e| e.to_string())?;
-        let expr = format!(
-            r#"(() => {{
-                const cfg = {cfg};
-                const isVisible = (el) => {{
-                    if (!el) return false;
-                    const style = window.getComputedStyle(el);
-                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-                    const rect = el.getBoundingClientRect();
-                    return rect.width > 0 && rect.height > 0;
-                }};
-                for (const s of cfg.stop_button || []) {{
-                    try {{
-                        const el = document.querySelector(s);
-                        if (el && isVisible(el)) {{
-                            el.click();
-                            return true;
-                        }}
-                    }} catch (_) {{}}
-                }}
-                return false;
-            }})()"#,
-            cfg = selectors_json
-        );
-        let _ = conn.evaluate_json(&expr).await?;
+        let click_expr = build_click_stop_button_expr(&self.selectors)?;
+        let clicked = conn
+            .evaluate_json(&click_expr)
+            .await?
+            .as_bool()
+            .unwrap_or(false);
+        if !clicked {
+            return Ok(());
+        }
+
+        // On the newer Angular frontend in Task/Agent mode, clicking Stop opens a
+        // cancel-confirmation dialog ("要取消生成回答吗?" / "Cancel response?").
+        // Briefly poll (~900ms, 6 x 150ms) and auto-confirm it when present.
+        let confirm_expr = build_confirm_stop_cancel_dialog_expr();
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            match conn.evaluate_json(&confirm_expr).await {
+                Ok(val) => {
+                    let status = val
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("no_dialog");
+                    if status == "confirmed" {
+                        let text = val.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        eprintln!(
+                            "[gemini-web-acp] confirmed post-stop cancel dialog ('{}')",
+                            text
+                        );
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
         Ok(())
     }
 
@@ -2152,6 +2161,271 @@ impl GeminiWebManager {
         let val = conn.evaluate_json(&expr).await?;
         Ok(parse_snapshot_value(&val))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopCancelDialogMatch {
+    /// Dialog appears to be a delete/destructive modal; must never click anything inside it.
+    IgnoredDialog,
+    /// Button is a dismiss/keep-going/delete action; must never be clicked.
+    RejectedButton,
+    /// Button is an explicit confirm-cancel action inside a valid stop-cancel dialog.
+    ConfirmCancel,
+    /// Button did not match confirm-cancel labels.
+    NotMatched,
+}
+
+fn normalize_stop_dialog_text(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn normalize_stop_dialog_compact_comma(norm: &str) -> String {
+    norm.replace('，', ",")
+        .replace(", ", ",")
+        .replace(" ,", ",")
+}
+
+/// Pure helper mirroring the in-browser post-stop cancel-confirmation dialog classifier.
+/// Strictly guards against clicking dismiss/keep-going buttons (`不要`, `No`, `Keep going`)
+/// or unrelated/delete dialogs (`删除`, `Delete`).
+pub fn classify_stop_cancel_dialog_button(
+    dialog_text: &str,
+    button_label: &str,
+) -> StopCancelDialogMatch {
+    const DELETE_KEYWORDS: &[&str] = &[
+        "delete",
+        "删除",
+        "刪除",
+        "削除",
+        "supprimer",
+        "löschen",
+        "eliminar",
+        "permanently remove",
+        "remove chat",
+    ];
+    const DISMISS_SUBSTRINGS: &[&str] = &[
+        "不要",
+        "不取消",
+        "继续",
+        "keep going",
+        "keep generating",
+        "continue",
+        "don't cancel",
+        "do not cancel",
+        "dismiss",
+        "close",
+        "关闭",
+        "保留",
+    ];
+    const DISMISS_EXACT: &[&str] = &["no", "否", "不"];
+    const STOP_DIALOG_CONTEXT_CUES: &[&str] = &[
+        "取消生成",
+        "取消回答",
+        "停止生成",
+        "停止回答",
+        "要取消",
+        "要停止",
+        "cancel response",
+        "cancel generation",
+        "stop generating",
+        "stop response",
+        "cancel this response",
+        "stop this response",
+    ];
+    const EXPLICIT_CONFIRM_LABELS: &[&str] = &[
+        "是,取消",
+        "是,停止",
+        "确认取消",
+        "确定取消",
+        "停止生成",
+        "取消生成",
+        "停止回答",
+        "取消回答",
+        "yes,cancel",
+        "yes,stop",
+        "cancel response",
+        "stop generating",
+        "stop response",
+        "cancel generation",
+        "confirm cancel",
+    ];
+    const CONTEXTUAL_SHORT_CONFIRM_LABELS: &[&str] = &["stop", "停止"];
+
+    let dialog_norm = normalize_stop_dialog_text(dialog_text);
+    if DELETE_KEYWORDS.iter().any(|kw| dialog_norm.contains(kw)) {
+        return StopCancelDialogMatch::IgnoredDialog;
+    }
+
+    let btn_norm = normalize_stop_dialog_text(button_label);
+    if btn_norm.is_empty() {
+        return StopCancelDialogMatch::NotMatched;
+    }
+    let btn_compact = normalize_stop_dialog_compact_comma(&btn_norm);
+
+    if DELETE_KEYWORDS.iter().any(|kw| btn_norm.contains(kw)) {
+        return StopCancelDialogMatch::RejectedButton;
+    }
+    if DISMISS_SUBSTRINGS.iter().any(|kw| btn_norm.contains(kw)) {
+        return StopCancelDialogMatch::RejectedButton;
+    }
+    if DISMISS_EXACT.iter().any(|ex| {
+        btn_compact == *ex
+            || btn_compact.starts_with(&format!("{},", ex))
+            || btn_norm.starts_with(&format!("{} ", ex))
+    }) {
+        return StopCancelDialogMatch::RejectedButton;
+    }
+
+    if EXPLICIT_CONFIRM_LABELS.iter().any(|lbl| btn_compact == *lbl) {
+        return StopCancelDialogMatch::ConfirmCancel;
+    }
+
+    let has_stop_context = STOP_DIALOG_CONTEXT_CUES
+        .iter()
+        .any(|cue| dialog_norm.contains(cue));
+    if has_stop_context
+        && CONTEXTUAL_SHORT_CONFIRM_LABELS
+            .iter()
+            .any(|lbl| btn_compact == *lbl)
+    {
+        return StopCancelDialogMatch::ConfirmCancel;
+    }
+
+    StopCancelDialogMatch::NotMatched
+}
+
+pub fn build_click_stop_button_expr(selectors: &SelectorsConfig) -> Result<String, String> {
+    let selectors_json = serde_json::to_string(selectors).map_err(|e| e.to_string())?;
+    Ok(format!(
+        r#"(() => {{
+                const cfg = {cfg};
+                const isVisible = (el) => {{
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }};
+                for (const s of cfg.stop_button || []) {{
+                    try {{
+                        const el = document.querySelector(s);
+                        if (el && isVisible(el)) {{
+                            el.click();
+                            return true;
+                        }}
+                    }} catch (_) {{}}
+                }}
+                return false;
+            }})()"#,
+        cfg = selectors_json
+    ))
+}
+
+pub fn build_confirm_stop_cancel_dialog_expr() -> String {
+    r#"(() => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                };
+                const isEnabledVisibleButton = (btn) => {
+                    if (!btn || !isVisible(btn)) return false;
+                    if (btn.disabled) return false;
+                    if (btn.getAttribute('disabled') !== null) return false;
+                    if ((btn.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return false;
+                    return true;
+                };
+                const cleanText = (el) => {
+                    if (!el) return '';
+                    const clone = el.cloneNode(true);
+                    clone.querySelectorAll("[aria-hidden='true'], mat-icon, svg").forEach(n => n.remove());
+                    return (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
+                };
+                const norm = (s) => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                const compactComma = (s) => s.replace(/，/g, ',').replace(/,\s+/g, ',').replace(/\s+,/g, ',');
+
+                const DIALOG_SELECTORS = [
+                    "[role='dialog']",
+                    "[role='alertdialog']",
+                    "mat-dialog-container",
+                    ".mdc-dialog--open"
+                ];
+                const DELETE_KEYWORDS = [
+                    "delete", "删除", "刪除", "削除", "supprimer", "löschen", "eliminar",
+                    "permanently remove", "remove chat"
+                ];
+                const DISMISS_SUBSTRINGS = [
+                    "不要", "不取消", "继续", "keep going", "keep generating", "continue",
+                    "don't cancel", "do not cancel", "dismiss", "close", "关闭", "保留"
+                ];
+                const DISMISS_EXACT = ["no", "否", "不"];
+                const STOP_DIALOG_CONTEXT_CUES = [
+                    "取消生成", "取消回答", "停止生成", "停止回答", "要取消", "要停止",
+                    "cancel response", "cancel generation", "stop generating", "stop response",
+                    "cancel this response", "stop this response"
+                ];
+                const EXPLICIT_CONFIRM_LABELS = [
+                    "是,取消", "是,停止", "确认取消", "确定取消", "停止生成", "取消生成",
+                    "停止回答", "取消回答", "yes,cancel", "yes,stop", "cancel response",
+                    "stop generating", "stop response", "cancel generation", "confirm cancel"
+                ];
+                const CONTEXTUAL_SHORT_CONFIRM_LABELS = ["stop", "停止"];
+
+                const dialogs = [];
+                for (const sel of DIALOG_SELECTORS) {
+                    try {
+                        for (const d of document.querySelectorAll(sel)) {
+                            if (isVisible(d) && !dialogs.includes(d)) dialogs.push(d);
+                        }
+                    } catch (_) {}
+                }
+                if (dialogs.length === 0) {
+                    return { status: 'no_dialog' };
+                }
+
+                let sawIgnored = false;
+                for (let idx = dialogs.length - 1; idx >= 0; idx--) {
+                    const dialog = dialogs[idx];
+                    const dialogText = norm(cleanText(dialog));
+                    if (DELETE_KEYWORDS.some(kw => dialogText.includes(kw))) {
+                        sawIgnored = true;
+                        continue;
+                    }
+                    const buttons = Array.from(dialog.querySelectorAll('button')).filter(isEnabledVisibleButton);
+                    if (buttons.some(b => {
+                        const t = norm(cleanText(b) + ' ' + (b.getAttribute('aria-label') || ''));
+                        return DELETE_KEYWORDS.some(kw => t.includes(kw));
+                    })) {
+                        sawIgnored = true;
+                        continue;
+                    }
+                    const hasStopContext = STOP_DIALOG_CONTEXT_CUES.some(cue => dialogText.includes(cue));
+
+                    for (const btn of buttons) {
+                        const rawLabel = cleanText(btn) || (btn.getAttribute('aria-label') || '').trim();
+                        const btnNorm = norm(rawLabel);
+                        if (!btnNorm) continue;
+                        const btnCompact = compactComma(btnNorm);
+                        if (DELETE_KEYWORDS.some(kw => btnNorm.includes(kw))) continue;
+                        if (DISMISS_SUBSTRINGS.some(kw => btnNorm.includes(kw))) continue;
+                        if (DISMISS_EXACT.some(ex => btnCompact === ex || btnCompact.startsWith(ex + ',') || btnNorm.startsWith(ex + ' '))) {
+                            continue;
+                        }
+                        const isExplicit = EXPLICIT_CONFIRM_LABELS.includes(btnCompact);
+                        const isShortConfirm = hasStopContext && CONTEXTUAL_SHORT_CONFIRM_LABELS.includes(btnCompact);
+                        if (isExplicit || isShortConfirm) {
+                            btn.click();
+                            return { status: 'confirmed', text: rawLabel };
+                        }
+                    }
+                }
+                return { status: sawIgnored ? 'ignored_dialog' : 'no_confirm_button' };
+            })()"#.to_string()
 }
 
 // Assumption: GEMINI-A02 (see docs/ORCA_ASSUMPTIONS.md)
@@ -2580,13 +2854,73 @@ pub fn build_capture_dom_snapshot_expr(
                     : null;
                 const isGenerating = turnFailed ? !!stopBtn : !!(stopBtn || streamInd || turnNotSettled || awaitingBody);
 
+                const mergeRequiredFirst = (configured, required) => {{
+                    const out = [];
+                    for (const s of configured || []) {{
+                        if (s && !out.includes(s)) out.push(s);
+                    }}
+                    for (let i = (required || []).length - 1; i >= 0; i--) {{
+                        const req = required[i];
+                        if (req && !out.includes(req)) out.unshift(req);
+                    }}
+                    return out;
+                }};
+
+                // Always include both legacy and newer Angular thinking container/header/step selectors
+                // even if an older user selectors.json override omitted them.
+                const thinkingContainerSelectors = mergeRequiredFirst(
+                    cfg.thinking_container,
+                    [
+                        "[data-testid='spark-thinking-steps']",
+                        "[data-test-id='spark-thinking-steps']",
+                        "spark-thinking-steps",
+                        ".spark-thinking-container"
+                    ]
+                );
+                const thinkingHeadingSelectors = mergeRequiredFirst(
+                    cfg.thinking_heading,
+                    [
+                        "[data-testid='spark-thinking-steps-header']",
+                        "[data-test-id='spark-thinking-steps-header']",
+                        ".thinking-header"
+                    ]
+                );
+                const stepSelectors = mergeRequiredFirst(
+                    cfg.thinking_steps,
+                    [
+                        "[data-testid='spark-thinking-step']",
+                        "[data-test-id='spark-thinking-step']",
+                        ".steps-list .step-row",
+                        ".step-row"
+                    ]
+                );
+                const completeMarkersRaw = mergeRequiredFirst(
+                    cfg.thinking_complete_markers,
+                    ['Complete', 'Completed', '已完成', '完成']
+                );
+                const TOOL_ICON_NAMES = new Set(['build', 'handyman', 'construction', 'extension']);
+                const COMPLETE_ICON_NAMES = new Set(['check_circle', 'check_circle_outline', 'task_alt']);
+                const getStepIconNames = (el) => {{
+                    const names = [];
+                    if (!el || !el.querySelectorAll) return names;
+                    for (const ic of el.querySelectorAll('mat-icon, .material-symbols-outlined, .google-symbols')) {{
+                        const fi = (ic.getAttribute('fonticon') || '').trim().toLowerCase();
+                        const dm = (ic.getAttribute('data-mat-icon-name') || '').trim().toLowerCase();
+                        const tc = (ic.textContent || '').trim().toLowerCase();
+                        if (fi) names.push(fi);
+                        if (dm) names.push(dm);
+                        if (tc && tc.length <= 32) names.push(tc);
+                    }}
+                    return names;
+                }};
+
                 // 4. Phase 1: Thinking / hidden tool timeline (strictly scoped to newTurn!)
                 let thoughtHeading = null;
                 const thoughtItems = [];
                 let thoughtComplete = false;
                 if (newTurn) {{
                     let thoughtRoot = null;
-                    for (const s of cfg.thinking_container || []) {{
+                    for (const s of thinkingContainerSelectors) {{
                         try {{
                             const els = newTurn.querySelectorAll(s);
                             if (els.length > 0) {{
@@ -2597,32 +2931,27 @@ pub fn build_capture_dom_snapshot_expr(
                     }}
 
                     if (thoughtRoot) {{
-                        for (const s of cfg.thinking_heading || []) {{
+                        for (const s of thinkingHeadingSelectors) {{
                             try {{
                                 const h = thoughtRoot.querySelector(s);
                                 if (h) {{
-                                    const t = cleanText(h)
+                                    if (h.classList && h.classList.contains('done')) {{
+                                        thoughtComplete = true;
+                                    }}
+                                    const normalizeHeading = (raw) => (raw || '')
                                         .replace(/\b(?:keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less)\b/gi, '')
                                         .replace(/\s+/g, ' ')
                                         .trim();
+                                    const t = normalizeHeading(cleanText(h))
+                                        || normalizeHeading((h.getAttribute && h.getAttribute('aria-label')) || '');
                                     if (t) {{ thoughtHeading = t; break; }}
                                 }}
                             }} catch (_) {{}}
                         }}
 
-                        const completeMarkersLower = (cfg.thinking_complete_markers || ['Complete', 'Completed', '完成'])
+                        const completeMarkersLower = completeMarkersRaw
                             .map(m => (m || '').trim().toLowerCase())
                             .filter(Boolean);
-
-                        // Always prioritize Task-mode ordered timeline steps (`[data-testid='spark-thinking-step']`),
-                        // even if an older user selectors.json override omitted them.
-                        const stepSelectors = [];
-                        for (const s of (cfg.thinking_steps || [])) {{
-                            if (s && !stepSelectors.includes(s)) stepSelectors.push(s);
-                        }}
-                        for (const req of ["[data-testid='spark-thinking-step']", "[data-test-id='spark-thinking-step']"]) {{
-                            if (!stepSelectors.includes(req)) stepSelectors.unshift(req);
-                        }}
 
                         let hasStructuredSteps = false;
                         let hasStructuredToolSteps = false;
@@ -2632,15 +2961,26 @@ pub fn build_capture_dom_snapshot_expr(
                                 if (steps.length > 0) {{
                                     for (const st of steps) {{
                                         const rawStepType = (st.getAttribute('data-step-type') || '').trim().toUpperCase();
-                                        if (rawStepType) hasStructuredSteps = true;
-                                        const t = cleanText(st);
-                                        if (!t) continue;
+                                        const iconNames = getStepIconNames(st);
+                                        const hasToolIcon = iconNames.some(n => TOOL_ICON_NAMES.has(n));
+                                        const hasCompleteIcon = iconNames.some(n => COMPLETE_ICON_NAMES.has(n));
+                                        const isRowStep = !!(st.classList && st.classList.contains('step-row'));
+                                        if (rawStepType || hasToolIcon || hasCompleteIcon || isRowStep) {{
+                                            hasStructuredSteps = true;
+                                        }}
+                                        const stepTextEl = (st.querySelector && st.querySelector('.step-text')) || st;
+                                        const t = cleanText(stepTextEl);
                                         const normalizedMarker = t.replace(/^[✓✔☑•\-–—\s]+/, '').trim().toLowerCase();
-                                        if (rawStepType === 'COMPLETE' || completeMarkersLower.includes(normalizedMarker)) {{
+                                        if (
+                                            rawStepType === 'COMPLETE'
+                                            || hasCompleteIcon
+                                            || (normalizedMarker && completeMarkersLower.includes(normalizedMarker))
+                                        ) {{
                                             thoughtComplete = true;
                                             continue;
                                         }}
-                                        if (rawStepType === 'TOOL_CALL') {{
+                                        if (!t) continue;
+                                        if (rawStepType === 'TOOL_CALL' || hasToolIcon) {{
                                             hasStructuredToolSteps = true;
                                             thoughtItems.push(t.startsWith('[Tool] ') ? t : ('[Tool] ' + t));
                                         }} else {{
@@ -2660,7 +3000,7 @@ pub fn build_capture_dom_snapshot_expr(
                                 try {{
                                     const badges = thoughtRoot.querySelectorAll(s);
                                     for (const b of badges) {{
-                                        if (b.closest("[data-testid='spark-thinking-step'], [data-test-id='spark-thinking-step']")) continue;
+                                        if (b.closest("[data-testid='spark-thinking-step'], [data-test-id='spark-thinking-step'], .step-row")) continue;
                                         const t = cleanText(b);
                                         if (t) badgeItems.push('[Tool] ' + t);
                                     }}
@@ -2673,7 +3013,7 @@ pub fn build_capture_dom_snapshot_expr(
 
                         if (!thoughtComplete && !hasStructuredSteps) {{
                             const fullThoughtText = cleanText(thoughtRoot);
-                            for (const marker of cfg.thinking_complete_markers || []) {{
+                            for (const marker of completeMarkersRaw) {{
                                 if (fullThoughtText.includes(marker)) {{
                                     thoughtComplete = true;
                                     break;
@@ -2691,12 +3031,21 @@ pub fn build_capture_dom_snapshot_expr(
                 // 5. Phase 2: Latest model response HTML & ordered top-level block HTMLs
                 // Always exclude interactive/historical confirmation action cards from Phase 2
                 // response extraction (cloned subtree only; live DOM stays intact for step 6!).
+                const confirmationCardContainers = mergeRequiredFirst(
+                    cfg.confirmation_card_containers,
+                    [
+                        "section[data-test-id='confirmation-action-card']",
+                        "section[data-testid='confirmation-action-card']",
+                        "[data-test-id='confirmation-action-card']",
+                        "[data-testid='confirmation-action-card']",
+                        "[data-test-id='gem-banner-description-slot']",
+                        "[data-testid='gem-banner-description-slot']",
+                        ".v2-body-content:has(.button-row)",
+                        ".v2-body-content:has(.button-group)"
+                    ]
+                );
                 const confirmationExcludeSelectors = [
-                    ...(cfg.confirmation_card_containers || []),
-                    "section[data-test-id='confirmation-action-card']",
-                    "section[data-testid='confirmation-action-card']",
-                    "[data-test-id='confirmation-action-card']",
-                    "[data-testid='confirmation-action-card']",
+                    ...confirmationCardContainers,
                     "[data-card-style='permission']",
                     "[data-card-style='draftApproval']",
                     "[data-test-id='confirmation-buttons-row']",
@@ -2704,6 +3053,8 @@ pub fn build_capture_dom_snapshot_expr(
                 ];
                 const allResponseExcludeSelectors = [
                     ...(cfg.response_exclude_selectors || []),
+                    "spark-thinking-steps",
+                    ".spark-thinking-container",
                     ...confirmationExcludeSelectors
                 ];
                 const matchesAnySelector = (el, list) => {{
@@ -2998,7 +3349,7 @@ pub fn build_capture_dom_snapshot_expr(
                     for (const s of cfg.confirmation_exclude_containers || []) {{
                         try {{ if (el.closest(s)) return true; }} catch (_) {{}}
                     }}
-                    for (const s of cfg.thinking_container || []) {{
+                    for (const s of thinkingContainerSelectors) {{
                         try {{ if (el.closest(s)) return true; }} catch (_) {{}}
                     }}
                     return false;
@@ -3054,7 +3405,7 @@ pub fn build_capture_dom_snapshot_expr(
                     }}
                     if (!summaryText && !summaryHtml) {{
                         const clone = container.cloneNode(true);
-                        clone.querySelectorAll('button, [aria-hidden="true"], mat-icon, svg').forEach(n => n.remove());
+                        clone.querySelectorAll('button, gem-button, .button-row, .button-group, [aria-hidden="true"], mat-icon, svg').forEach(n => n.remove());
                         for (const s of cfg.confirmation_card_titles || []) {{
                             try {{ clone.querySelectorAll(s).forEach(n => n.remove()); }} catch (_) {{}}
                         }}
@@ -3078,7 +3429,7 @@ pub fn build_capture_dom_snapshot_expr(
                 let activeConfirmationCard = null;
                 if (newTurn) {{
                     // Pass 1: Explicit confirmation action card containers (newest first, preserving DOM cardIndex)
-                    for (const s of cfg.confirmation_card_containers || []) {{
+                    for (const s of confirmationCardContainers) {{
                         try {{
                             const allCards = Array.from(newTurn.querySelectorAll(s));
                             for (let idx = allCards.length - 1; idx >= 0; idx--) {{
@@ -3135,7 +3486,7 @@ pub fn build_capture_dom_snapshot_expr(
                                 if (cb === xb) continue;
                                 let lca = cb.parentElement;
                                 let foundLca = null;
-                                for (let depth = 0; depth < 4 && lca && lca !== newTurn; depth++) {{
+                                for (let depth = 0; depth < 6 && lca && lca !== newTurn; depth++) {{
                                     if (lca.contains(xb)) {{ foundLca = lca; break; }}
                                     lca = lca.parentElement;
                                 }}
@@ -3970,12 +4321,45 @@ pub fn build_click_confirmation_button_expr(
                     clone.querySelectorAll("[aria-hidden='true'], mat-icon, svg").forEach(n => n.remove());
                     return (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
                 }};
+                const mergeRequiredFirst = (configured, required) => {{
+                    const out = [];
+                    for (const s of configured || []) {{
+                        if (s && !out.includes(s)) out.push(s);
+                    }}
+                    for (let i = (required || []).length - 1; i >= 0; i--) {{
+                        const req = required[i];
+                        if (req && !out.includes(req)) out.unshift(req);
+                    }}
+                    return out;
+                }};
+                const thinkingContainerSelectors = mergeRequiredFirst(
+                    cfg.thinking_container,
+                    [
+                        "[data-testid='spark-thinking-steps']",
+                        "[data-test-id='spark-thinking-steps']",
+                        "spark-thinking-steps",
+                        ".spark-thinking-container"
+                    ]
+                );
+                const confirmationCardContainers = mergeRequiredFirst(
+                    cfg.confirmation_card_containers,
+                    [
+                        "section[data-test-id='confirmation-action-card']",
+                        "section[data-testid='confirmation-action-card']",
+                        "[data-test-id='confirmation-action-card']",
+                        "[data-testid='confirmation-action-card']",
+                        "[data-test-id='gem-banner-description-slot']",
+                        "[data-testid='gem-banner-description-slot']",
+                        ".v2-body-content:has(.button-row)",
+                        ".v2-body-content:has(.button-group)"
+                    ]
+                );
                 const isExcluded = (el) => {{
                     if (!el) return true;
                     for (const s of cfg.confirmation_exclude_containers || []) {{
                         try {{ if (el.closest(s)) return true; }} catch (_) {{}}
                     }}
-                    for (const s of cfg.thinking_container || []) {{
+                    for (const s of thinkingContainerSelectors) {{
                         try {{ if (el.closest(s)) return true; }} catch (_) {{}}
                     }}
                     return false;
@@ -4022,7 +4406,7 @@ pub fn build_click_confirmation_button_expr(
                 }};
 
                 // Pass 1: Explicit confirmation card containers (newest first)
-                for (const s of cfg.confirmation_card_containers || []) {{
+                for (const s of confirmationCardContainers) {{
                     try {{
                         const cards = Array.from(latestTurn.querySelectorAll(s)).reverse();
                         for (const cardEl of cards) {{
@@ -4089,7 +4473,7 @@ pub fn build_click_confirmation_button_expr(
                         if (cb === xb) continue;
                         let p = cb.parentElement;
                         let foundLca = null;
-                        for (let depth = 0; depth < 4 && p && p !== latestTurn; depth++) {{
+                        for (let depth = 0; depth < 6 && p && p !== latestTurn; depth++) {{
                             if (p.contains(xb)) {{ foundLca = p; break; }}
                             p = p.parentElement;
                         }}
