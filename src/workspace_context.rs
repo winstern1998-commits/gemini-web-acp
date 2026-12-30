@@ -1,8 +1,11 @@
 use crate::skills_index::SkillsIndex;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PER_TURN_PREFIX: &str = "@Http Only Sandbox Bridge";
+pub const DEFAULT_MAX_GEMINI_MD_BYTES: usize = 32 * 1024;
+pub const GEMINI_MD_SECTION_HEADING: &str = "### Workspace instructions (GEMINI.md)";
 
 // Assumption: ORCA-A05 (see docs/ORCA_ASSUMPTIONS.md)
 /// Strict allowlist of non-sensitive Orca host process environment variables.
@@ -78,6 +81,8 @@ pub struct WorkspaceContextDefaults {
     #[serde(default)]
     pub inject_skills_index: Option<bool>,
     #[serde(default)]
+    pub inject_gemini_md: Option<bool>,
+    #[serde(default)]
     pub include_cwd: Option<bool>,
     #[serde(default)]
     pub bot_mode: Option<bool>,
@@ -100,6 +105,8 @@ pub struct WorkspaceContextRule {
     pub inject_orca_host_env: Option<bool>,
     #[serde(default)]
     pub inject_skills_index: Option<bool>,
+    #[serde(default)]
+    pub inject_gemini_md: Option<bool>,
     #[serde(default)]
     pub include_cwd: Option<bool>,
     #[serde(default)]
@@ -131,6 +138,7 @@ pub struct ResolvedWorkspaceContext {
     pub first_turn_prefix: Option<String>,
     pub inject_orca_host_env: bool,
     pub inject_skills_index: bool,
+    pub inject_gemini_md: bool,
     pub include_cwd: bool,
     pub bot_mode: bool,
 }
@@ -608,6 +616,7 @@ impl WorkspaceContextsConfig {
                     None
                 },
                 inject_skills_index: None,
+                inject_gemini_md: None,
                 include_cwd: if clean_node.is_some() {
                     Some(true)
                 } else {
@@ -789,6 +798,7 @@ impl WorkspaceContextsConfig {
         let first_turn_prefix = non_empty_trimmed(acc.first_turn_prefix.as_deref());
         let inject_orca_host_env = acc.inject_orca_host_env.unwrap_or(false);
         let inject_skills_index = inject_orca_host_env && acc.inject_skills_index.unwrap_or(true);
+        let inject_gemini_md = acc.inject_gemini_md.unwrap_or(true);
         let include_cwd = acc.include_cwd.unwrap_or(inject_orca_host_env);
         let trimmed_cwd = cwd.trim().to_string();
         let bot_mode = acc
@@ -807,6 +817,7 @@ impl WorkspaceContextsConfig {
             first_turn_prefix,
             inject_orca_host_env,
             inject_skills_index,
+            inject_gemini_md,
             include_cwd,
             bot_mode,
         })
@@ -842,7 +853,10 @@ impl WorkspaceContextsConfig {
         orca_env: &OrcaHostEnv,
         skills_index: Option<&SkillsIndex>,
     ) -> ComposedPrompt {
-        let Some(resolved) = self.resolve_for_cwd(cwd) else {
+        let Some(resolved) = self
+            .resolve_for_cwd(cwd)
+            .or_else(|| ResolvedWorkspaceContext::gemini_md_only(cwd))
+        else {
             return ComposedPrompt {
                 effective_text: payload_text.to_string(),
                 injected_first_turn_context: false,
@@ -860,6 +874,31 @@ impl WorkspaceContextsConfig {
 }
 
 impl ResolvedWorkspaceContext {
+    /// Minimal resolved context used when no workspace-contexts rule matched (or no config file exists),
+    /// enabling Turn-1 `<cwd>/GEMINI.md` injection while skipping `acp-tool-free` directories.
+    pub fn gemini_md_only(cwd: &str) -> Option<Self> {
+        let trimmed = cwd.trim();
+        if trimmed.is_empty() || is_orca_tool_free_cwd(Path::new(trimmed)) {
+            return None;
+        }
+        Some(Self {
+            cwd: trimmed.to_string(),
+            bridge_node: None,
+            local_bridge_node: None,
+            target_alias: None,
+            remote_cwd: None,
+            remote_os: None,
+            targets: Vec::new(),
+            per_turn_prefix: None,
+            first_turn_prefix: None,
+            inject_orca_host_env: false,
+            inject_skills_index: false,
+            inject_gemini_md: true,
+            include_cwd: false,
+            bot_mode: false,
+        })
+    }
+
     pub fn is_cross_machine(&self) -> bool {
         if self.target_alias.is_some() || self.remote_cwd.is_some() {
             return true;
@@ -878,7 +917,27 @@ impl ResolvedWorkspaceContext {
         orca_env: &OrcaHostEnv,
         skills_index: Option<&SkillsIndex>,
     ) -> Option<String> {
+        self.build_first_turn_context_for_payload(orca_env, skills_index, None)
+    }
+
+    fn build_first_turn_context_for_payload(
+        &self,
+        orca_env: &OrcaHostEnv,
+        skills_index: Option<&SkillsIndex>,
+        payload_text: Option<&str>,
+    ) -> Option<String> {
         let mut blocks: Vec<String> = Vec::new();
+        let gemini_md_subsection = if self.inject_gemini_md && !self.cwd.is_empty() {
+            read_workspace_gemini_md(Path::new(&self.cwd), DEFAULT_MAX_GEMINI_MD_BYTES)
+                .filter(|body| {
+                    !payload_text.is_some_and(|p| {
+                        p.contains(GEMINI_MD_SECTION_HEADING) || p.contains(body.as_str())
+                    })
+                })
+                .and_then(|body| format_gemini_md_subsection(&body))
+        } else {
+            None
+        };
 
         if self.inject_orca_host_env {
             let mut lines: Vec<String> = Vec::new();
@@ -1013,9 +1072,7 @@ impl ResolvedWorkspaceContext {
                 }
             }
 
-            blocks.push(lines.join("\n"));
-
-            if let Some(custom) = self.first_turn_prefix.as_deref() {
+            let expanded_custom = self.first_turn_prefix.as_deref().and_then(|custom| {
                 let expanded = expand_template_full(
                     custom,
                     &self.cwd,
@@ -1023,9 +1080,27 @@ impl ResolvedWorkspaceContext {
                     self.remote_cwd.as_deref(),
                 );
                 let trimmed = expanded.trim();
-                if !trimmed.is_empty() {
-                    blocks.push(trimmed.to_string());
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
                 }
+            });
+
+            if let Some(gemini_md) = gemini_md_subsection {
+                let already_in_custom = expanded_custom
+                    .as_deref()
+                    .is_some_and(|c| c.contains(GEMINI_MD_SECTION_HEADING));
+                if !already_in_custom {
+                    lines.push(String::new());
+                    lines.push(gemini_md);
+                }
+            }
+
+            blocks.push(lines.join("\n"));
+
+            if let Some(custom_block) = expanded_custom {
+                blocks.push(custom_block);
             }
         } else {
             let mut legacy_lines: Vec<String> = Vec::new();
@@ -1046,6 +1121,11 @@ impl ResolvedWorkspaceContext {
             }
             if !legacy_lines.is_empty() {
                 blocks.push(legacy_lines.join("\n"));
+            }
+            if let Some(gemini_md) = gemini_md_subsection {
+                if !blocks.iter().any(|b| b.contains(GEMINI_MD_SECTION_HEADING)) {
+                    blocks.push(gemini_md);
+                }
             }
         }
 
@@ -1093,7 +1173,7 @@ impl ResolvedWorkspaceContext {
         }
 
         let first_turn_ctx = if is_first_turn {
-            self.build_first_turn_context(orca_env, skills_index)
+            self.build_first_turn_context_for_payload(orca_env, skills_index, Some(payload_text))
         } else {
             None
         };
@@ -1191,6 +1271,76 @@ fn append_whitelisted_orca_env_lines(lines: &mut Vec<String>, orca_env: &OrcaHos
             sh_assignments.join(" "),
         ));
     }
+}
+
+/// Safely read `<cwd>/GEMINI.md` as UTF-8 with a strict byte cap (`max_bytes`).
+/// Returns `None` if `cwd` is empty, `GEMINI.md` is missing/not a regular file,
+/// unreadable, invalid UTF-8, or contains only whitespace.
+/// If the file exceeds `max_bytes`, truncates safely on a UTF-8 char/line boundary
+/// and appends a concise truncation note.
+pub fn read_workspace_gemini_md(cwd: &Path, max_bytes: usize) -> Option<String> {
+    if cwd.as_os_str().is_empty() || max_bytes == 0 {
+        return None;
+    }
+    let path = cwd.join("GEMINI.md");
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+
+    let file = std::fs::File::open(&path).ok()?;
+    let mut buf = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+
+    let raw_str = match std::str::from_utf8(&buf) {
+        Ok(s) => s,
+        Err(e) if truncated && e.error_len().is_none() => {
+            std::str::from_utf8(&buf[..e.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+
+    let mut normalized = raw_str
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+
+    if truncated {
+        if let Some(nl) = normalized.rfind('\n') {
+            if nl >= normalized.len() / 2 {
+                normalized.truncate(nl);
+            }
+        }
+        let body = normalized.trim();
+        if body.is_empty() {
+            return None;
+        }
+        return Some(format!(
+            "{}\n\n[GEMINI.md truncated at {} bytes limit; read GEMINI.md for full content]",
+            body, max_bytes
+        ));
+    }
+
+    let body = normalized.trim();
+    if body.is_empty() {
+        return None;
+    }
+    Some(body.to_string())
+}
+
+pub fn format_gemini_md_subsection(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!("{}\n\n{}", GEMINI_MD_SECTION_HEADING, trimmed))
 }
 
 fn format_bridge_targets_subsection(targets: &[BridgeTarget]) -> Option<String> {
@@ -1309,6 +1459,7 @@ fn merge_defaults(
             .or_else(|| base.first_turn_prefix.clone()),
         inject_orca_host_env: overlay.inject_orca_host_env.or(base.inject_orca_host_env),
         inject_skills_index: overlay.inject_skills_index.or(base.inject_skills_index),
+        inject_gemini_md: overlay.inject_gemini_md.or(base.inject_gemini_md),
         include_cwd,
         bot_mode: overlay.bot_mode.or(base.bot_mode),
     }
@@ -1337,6 +1488,7 @@ fn merge_rule_into_defaults(
             .or_else(|| base.first_turn_prefix.clone()),
         inject_orca_host_env: rule.inject_orca_host_env.or(base.inject_orca_host_env),
         inject_skills_index: rule.inject_skills_index.or(base.inject_skills_index),
+        inject_gemini_md: rule.inject_gemini_md.or(base.inject_gemini_md),
         include_cwd,
         bot_mode: rule.bot_mode.or(base.bot_mode),
     }

@@ -16,7 +16,7 @@ use crate::state_machine::{CaptureEvent, ConfirmationCard, PermissionDecision};
 use crate::workspace_context::{
     augment_orca_tidy_up_prompt, is_orca_tidy_up_prompt, is_orca_tool_free_cwd,
     looks_like_orca_tidy_up_reply, normalize_orca_tidy_up_reply, OrcaHostEnv,
-    WorkspaceContextsConfig,
+    ResolvedWorkspaceContext, WorkspaceContextsConfig,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -1174,11 +1174,31 @@ impl AcpServer {
                         skills_index.as_ref(),
                     )
                 }
-                None => crate::workspace_context::ComposedPrompt {
-                    effective_text: payload.text.clone(),
-                    injected_first_turn_context: false,
-                    injected_per_turn_prefix: false,
-                },
+                None => {
+                    if self.config.workspace_context_enabled {
+                        if let Some(resolved) = ResolvedWorkspaceContext::gemini_md_only(&rec.cwd) {
+                            resolved.compose_prompt_with_skills(
+                                &payload.text,
+                                needs_first_turn_context,
+                                !payload.images.is_empty(),
+                                &self.orca_host_env,
+                                None,
+                            )
+                        } else {
+                            crate::workspace_context::ComposedPrompt {
+                                effective_text: payload.text.clone(),
+                                injected_first_turn_context: false,
+                                injected_per_turn_prefix: false,
+                            }
+                        }
+                    } else {
+                        crate::workspace_context::ComposedPrompt {
+                            effective_text: payload.text.clone(),
+                            injected_first_turn_context: false,
+                            injected_per_turn_prefix: false,
+                        }
+                    }
+                }
             }
         };
         let injected_first_turn_context = composed.injected_first_turn_context;
