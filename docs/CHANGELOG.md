@@ -2,6 +2,13 @@
 
 本文件记录 `gemini-web-acp` 各版本的主要功能与修复历史。自 `v26.1226.1` 起采用 **CalVer (`YY.(M)DD.R`)** 版本号规范（如 `26.1226.1` 表示 2026 年 12 月 26 日第 1 个发布版本）。
 
+## [26.1230.1] - 2026-12-30
+
+### Fixed
+- **Dual-version Gemini Web thinking & tool timeline**: Added support for newer Angular `<spark-thinking-steps>`, `.thinking-header` (including `aria-label` fallback when inner span is `aria-hidden`), `.steps-list .step-row`, and `mat-icon` tool/completion markers alongside legacy `data-testid` selectors.
+- **Post-stop cancel confirmation dialog**: Automatically confirms the Task-mode cancellation modal (`要取消生成回答吗?` -> `是，取消` / `Yes, cancel`) after clicking Stop, with strict guards against dismiss and unrelated/delete dialogs.
+- **Dual-version Angular MCP permission cards**: Added detection, response exclusion, and 3-button click handling for newer `gem-banner-description-slot` / `.button-row` / `<gem-button>` confirmation cards (`Don't allow` / `Allow once` / `Always allow` and Chinese equivalents).
+
 ## [26.1229.1] - 2026-12-29
 
 - **历史失败回合不再污染 `streaming` / `isGenerating` 状态**：
